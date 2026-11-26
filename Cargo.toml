@@ -12,8 +12,8 @@ version = "0.1.0"
 edition = "2021"
 authors = ["North-Zen"]
 license = "MIT OR Apache-2.0"
-homepage = "https://github.com/North-Zen/KodkodJS"
-repository = "https://github.com/North-Zen/KodkodJS"
+homepage = "https://github.com/North-Zen/KodKodJS"
+repository = "https://github.com/North-Zen/KodKodJS"
 
 [workspace.dependencies]
 kod_core = { path = "crates/kod_core" }

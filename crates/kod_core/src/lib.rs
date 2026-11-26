@@ -1,4 +1,4 @@
-//! KodkodJS Core Runtime
+//! KodKodJS Core Runtime
 //!
 //! Provides SpiderMonkey isolate lifecycle management, JS execution context,
 //! and event loop abstractions via `mozjs`.

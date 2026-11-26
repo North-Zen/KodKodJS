@@ -1,4 +1,4 @@
-// Example script for KodkodJS on SpiderMonkey
+// Example script for KodKodJS on SpiderMonkey
 print(1337);
 const x = 10;
 const y = 32;

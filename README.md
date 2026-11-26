@@ -1,12 +1,12 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="KodkodJS logo" width="160">
+  <img src="assets/logo.svg" alt="KodKodJS logo" width="160">
 </p>
 
-# KodkodJS
+# KodKodJS
 
 > **Self-Tuning JavaScript Runtime powered by SpiderMonkey and Rust.**
 
-KodkodJS is a Node-compatible JavaScript runtime built in Rust on top of Mozilla's SpiderMonkey engine. Instead of competing purely on raw engine micro-benchmarks against V8 or JavaScriptCore, KodkodJS focuses on **automated runtime concurrency** that tunes itself out of the box with zero manual configuration.
+KodKodJS is a Node-compatible JavaScript runtime built in Rust on top of Mozilla's SpiderMonkey engine. Instead of competing purely on raw engine micro-benchmarks against V8 or JavaScriptCore, KodKodJS focuses on **automated runtime concurrency** that tunes itself out of the box with zero manual configuration.
 
 ---
 
@@ -27,7 +27,7 @@ Following standard modern runtime engineering conventions (such as Deno and Serv
 The codebase is organized as a Cargo workspace:
 
 ```text
-KodkodJS/
+KodKodJS/
 ├── Cargo.toml              # Workspace root definition
 ├── crates/
 │   ├── kod_cli/            # Binary crate: CLI entrypoint `kod`, flags & REPL
@@ -53,8 +53,8 @@ KodkodJS/
 
 ```bash
 # Clone the repository
-git clone git@github.com:North-Zen/KodkodJS.git
-cd KodkodJS
+git clone git@github.com:North-Zen/KodKodJS.git
+cd KodKodJS
 
 # Check workspace compilation
 cargo check
@@ -62,7 +62,7 @@ cargo check
 # Build release binary
 cargo build --release
 
-# Run KodkodJS
+# Run KodKodJS
 ./target/release/kod main.js
 ```
 
@@ -70,7 +70,7 @@ cargo build --release
 
 ## Research & Design Specifications
 
-Comprehensive research documentation, design rationales, hypothesis falsification plans (H1–H6), and evaluation criteria are maintained in the **ARCHMAGE** knowledge repository (`codedhims/Atelier/RND/KodkodJS/README.md`).
+Comprehensive research documentation, design rationales, hypothesis falsification plans (H1–H6), and evaluation criteria are maintained in the **ARCHMAGE** knowledge repository (`codedhims/Atelier/RND/KodKodJS/README.md`).
 
 ---
 

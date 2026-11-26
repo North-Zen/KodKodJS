@@ -33,7 +33,7 @@ fn main() -> anyhow::Result<()> {
 
     let args = Cli::parse();
 
-    tracing::debug!("Starting KodkodJS runtime (pid: {})", std::process::id());
+    tracing::debug!("Starting KodKodJS runtime (pid: {})", std::process::id());
 
     let config = RuntimeConfig::default();
     let mut runtime = Runtime::new(config)?;
@@ -49,7 +49,7 @@ fn main() -> anyhow::Result<()> {
 
         tracing::debug!("Execution finished with result: {:?}", result);
     } else {
-        println!("KodkodJS (SpiderMonkey engine)");
+        println!("KodKodJS (SpiderMonkey engine)");
         println!("Usage: kod <script.js>");
     }
 

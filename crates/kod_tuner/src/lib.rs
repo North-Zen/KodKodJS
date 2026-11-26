@@ -1,4 +1,4 @@
-//! KodkodJS Concurrency Auto-Tuning Subsystem
+//! KodKodJS Concurrency Auto-Tuning Subsystem
 //!
 //! Handles adaptive threadpool allocation per workload class, container memory
 //! awareness (cgroups), and event-loop lag load shedding.
