@@ -24,9 +24,15 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use thiserror::Error;
 
+pub mod http;
+
 const PATH_JS: &str = include_str!("../../../js/path.js");
 const EVENTS_JS: &str = include_str!("../../../js/events.js");
 const FS_JS: &str = include_str!("../../../js/fs.js");
+const BUFFER_JS: &str = include_str!("../../../js/buffer.js");
+const UTIL_JS: &str = include_str!("../../../js/util.js");
+const OS_JS: &str = include_str!("../../../js/os.js");
+const HTTP_JS: &str = include_str!("../../../js/http.js");
 const LOADER_JS: &str = include_str!("../../../js/loader.js");
 
 #[derive(Error, Debug)]
@@ -357,6 +363,196 @@ unsafe extern "C" fn native_print(
     true
 }
 
+unsafe extern "C" fn native_os_cpus(
+    _cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    *vp = Int32Value(count as i32);
+    true
+}
+
+unsafe extern "C" fn native_os_memory(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let mut total = 0u64;
+    let mut free = 0u64;
+    if let Ok(info) = std::fs::read_to_string("/proc/meminfo") {
+        for line in info.lines() {
+            if line.starts_with("MemTotal:") {
+                if let Some(val) = line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    total = val * 1024;
+                }
+            } else if line.starts_with("MemAvailable:") || line.starts_with("MemFree:") {
+                if free == 0 {
+                    if let Some(val) = line
+                        .split_whitespace()
+                        .nth(1)
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
+                        free = val * 1024;
+                    }
+                }
+            }
+        }
+    }
+    let json = format!(r#"{{"total":{},"free":{}}}"#, total, free);
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_os_homedir(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| "/".into());
+    set_string_rval(cx, vp, &home);
+    true
+}
+
+unsafe extern "C" fn native_os_hostname(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let hostname = std::fs::read_to_string("/etc/hostname")
+        .map(|s| s.trim().to_string())
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "localhost".into());
+    set_string_rval(cx, vp, &hostname);
+    true
+}
+
+unsafe extern "C" fn native_http_listen(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let port = if args.argc_ >= 1 && (*args.argv_.add(0)).is_int32() {
+        (*args.argv_.add(0)).to_int32() as u16
+    } else {
+        3000
+    };
+
+    let host = if args.argc_ >= 2 && (*args.argv_.add(1)).is_string() {
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(1)).to_string()).unwrap())
+        } else {
+            "0.0.0.0".to_string()
+        }
+    } else {
+        "0.0.0.0".to_string()
+    };
+
+    match http::start_listener(port, &host) {
+        Ok(id) => {
+            *vp = Int32Value(id as i32);
+        }
+        Err(err) => {
+            tracing::error!("Failed to start HTTP server: {}", err);
+            *vp = Int32Value(-1);
+        }
+    }
+    true
+}
+
+unsafe extern "C" fn native_http_poll_requests(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let json = http::poll_requests();
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_http_respond(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 4 {
+        let req_id_val = *args.argv_.add(0);
+        let status_val = *args.argv_.add(1);
+        let headers_val = *args.argv_.add(2);
+        let body_val = *args.argv_.add(3);
+
+        let req_id = if req_id_val.is_int32() {
+            req_id_val.to_int32() as u64
+        } else if req_id_val.is_double() {
+            req_id_val.to_double() as u64
+        } else {
+            0
+        };
+
+        let status = if status_val.is_int32() {
+            status_val.to_int32() as u16
+        } else {
+            200
+        };
+
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            let headers_json = if headers_val.is_string() {
+                jsstr_to_string(&cx_wrapped, NonNull::new(headers_val.to_string()).unwrap())
+            } else {
+                "{}".to_string()
+            };
+
+            let body = if body_val.is_string() {
+                jsstr_to_string(&cx_wrapped, NonNull::new(body_val.to_string()).unwrap())
+            } else {
+                String::new()
+            };
+
+            let headers: HashMap<String, String> =
+                serde_json::from_str(&headers_json).unwrap_or_default();
+
+            let ok = http::send_response(req_id, status, headers, body);
+            *vp = BooleanValue(ok);
+            return true;
+        }
+    }
+    *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_http_close(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let id_val = *args.argv_.add(0);
+        let server_id = if id_val.is_int32() {
+            id_val.to_int32() as u64
+        } else if id_val.is_double() {
+            id_val.to_double() as u64
+        } else {
+            0
+        };
+        http::stop_server(server_id);
+    }
+    *vp = BooleanValue(true);
+    true
+}
+
 impl Runtime {
     pub fn new(config: RuntimeConfig) -> Result<Self, CoreError> {
         tracing::debug!("Initializing SpiderMonkey JSEngine");
@@ -400,7 +596,7 @@ impl Runtime {
                 let mut realm = AutoRealm::new_from_handle(cx, global.handle());
                 let realm_cx = &mut realm;
 
-                let native_funcs: [(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32); 14] = [
+                let native_funcs: [(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32); 22] = [
                     ("print", native_print, 1),
                     ("__kod_now", native_now, 0),
                     ("__kod_bench_noop", native_bench_noop, 0),
@@ -415,6 +611,14 @@ impl Runtime {
                     ("__kod_get_argv", native_get_argv, 0),
                     ("__kod_platform", native_platform, 0),
                     ("__kod_arch", native_arch, 0),
+                    ("__kod_os_cpus", native_os_cpus, 0),
+                    ("__kod_os_memory", native_os_memory, 0),
+                    ("__kod_os_homedir", native_os_homedir, 0),
+                    ("__kod_os_hostname", native_os_hostname, 0),
+                    ("__kod_http_listen", native_http_listen, 2),
+                    ("__kod_http_poll_requests", native_http_poll_requests, 0),
+                    ("__kod_http_respond", native_http_respond, 4),
+                    ("__kod_http_close", native_http_close, 1),
                 ];
 
                 for (name, func, nargs) in native_funcs {
@@ -445,6 +649,15 @@ impl Runtime {
 
                 let __timer_counter = 0;
                 const __active_timers = new Map();
+                globalThis.__kod_active_http_servers = new Map();
+
+                globalThis.__kod_register_http_server = (id, server) => {{
+                    globalThis.__kod_active_http_servers.set(id, server);
+                }};
+
+                globalThis.__kod_unregister_http_server = (id) => {{
+                    globalThis.__kod_active_http_servers.delete(id);
+                }};
 
                 globalThis.setTimeout = (callback, delay = 0) => {{
                     const id = ++__timer_counter;
@@ -473,21 +686,48 @@ impl Runtime {
                             console.error(err);
                         }}
                     }}
-                    if (__active_timers.size === 0) return -1;
+
+                    if (typeof __kod_http_poll_requests === 'function' && globalThis.__kod_active_http_servers.size > 0) {{
+                        const raw = __kod_http_poll_requests();
+                        if (raw && raw !== '[]') {{
+                            try {{
+                                const requests = JSON.parse(raw);
+                                for (const item of requests) {{
+                                    const server = globalThis.__kod_active_http_servers.get(item.server_id);
+                                    if (server) {{
+                                        server._handleRequest(item);
+                                    }}
+                                }}
+                            }} catch (err) {{
+                                console.error('HTTP dispatch error:', err);
+                            }}
+                        }}
+                    }}
+
+                    const hasTimers = __active_timers.size > 0;
+                    const hasServers = globalThis.__kod_active_http_servers.size > 0;
+
+                    if (!hasTimers && !hasServers) return -1;
+                    if (!hasTimers && hasServers) return 5;
+
                     let minDelay = Infinity;
                     for (const timer of __active_timers.values()) {{
                         const d = timer.targetTime - now;
                         if (d < minDelay) minDelay = d;
                     }}
-                    return Math.max(0, minDelay);
+                    return Math.max(0, Math.min(minDelay, hasServers ? 5 : minDelay));
                 }};
 
                 globalThis.__kod_builtin_path = {:?};
                 globalThis.__kod_builtin_events = {:?};
                 globalThis.__kod_builtin_fs = {:?};
+                globalThis.__kod_builtin_buffer = {:?};
+                globalThis.__kod_builtin_util = {:?};
+                globalThis.__kod_builtin_os = {:?};
+                globalThis.__kod_builtin_http = {:?};
                 {}
                 "#,
-                PATH_JS, EVENTS_JS, FS_JS, LOADER_JS
+                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, LOADER_JS
             );
             let prelude_opts = CompileOptionsWrapper::new(cx, CString::new("<prelude>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?, 1);
             let _ = evaluate_script(cx, global.handle(), &prelude, rval.handle_mut(), prelude_opts);

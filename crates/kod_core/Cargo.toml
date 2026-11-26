@@ -7,7 +7,9 @@ license.workspace = true
 
 [dependencies]
 mozjs = { workspace = true }
+tokio = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
+serde = { workspace = true }
 serde_json = { workspace = true }

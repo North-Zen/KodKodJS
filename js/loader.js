@@ -154,6 +154,19 @@
   if (typeof __kod_builtin_fs === 'string') {
     defineBuiltin('fs', __kod_builtin_fs);
   }
+  if (typeof __kod_builtin_buffer === 'string') {
+    const bufferMod = defineBuiltin('buffer', __kod_builtin_buffer);
+    global.Buffer = bufferMod.Buffer;
+  }
+  if (typeof __kod_builtin_util === 'string') {
+    defineBuiltin('util', __kod_builtin_util);
+  }
+  if (typeof __kod_builtin_os === 'string') {
+    defineBuiltin('os', __kod_builtin_os);
+  }
+  if (typeof __kod_builtin_http === 'string') {
+    defineBuiltin('http', __kod_builtin_http);
+  }
 
   // Runner for CLI main entrypoint
   global.__kod_run_main = function(mainPath) {
