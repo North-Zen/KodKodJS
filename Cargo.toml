@@ -1,0 +1,28 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/kod_cli",
+    "crates/kod_core",
+    "crates/kod_tuner",
+    "crates/kod_compat",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["North-Zen"]
+license = "MIT OR Apache-2.0"
+homepage = "https://github.com/North-Zen/KodkodJS"
+repository = "https://github.com/North-Zen/KodkodJS"
+
+[workspace.dependencies]
+kod_core = { path = "crates/kod_core" }
+kod_tuner = { path = "crates/kod_tuner" }
+kod_compat = { path = "crates/kod_compat" }
+
+tokio = { version = "1", features = ["full"] }
+clap = { version = "4", features = ["derive"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+anyhow = "1.0"
+thiserror = "1.0"

@@ -1,0 +1,21 @@
+[package]
+name = "kod_cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kod"
+path = "src/main.rs"
+
+[dependencies]
+kod_core = { workspace = true }
+kod_tuner = { workspace = true }
+kod_compat = { workspace = true }
+
+clap = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }

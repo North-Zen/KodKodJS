@@ -1,0 +1,11 @@
+[package]
+name = "kod_compat"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+
+[dependencies]
+kod_core = { workspace = true }
+anyhow = { workspace = true }
+tracing = { workspace = true }
