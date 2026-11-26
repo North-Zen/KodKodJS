@@ -16,6 +16,15 @@
       kod: '0.1.0',
       spidermonkey: '153.8.0',
       node: '20.0.0'
+    },
+    tuner: {
+      getMetrics: () => {
+        try {
+          return typeof __kod_tuner_get_metrics === 'function' ? JSON.parse(__kod_tuner_get_metrics()) : {};
+        } catch (_) {
+          return {};
+        }
+      }
     }
   };
 
@@ -166,6 +175,9 @@
   }
   if (typeof __kod_builtin_http === 'string') {
     defineBuiltin('http', __kod_builtin_http);
+  }
+  if (typeof __kod_builtin_crypto === 'string') {
+    defineBuiltin('crypto', __kod_builtin_crypto);
   }
 
   // Runner for CLI main entrypoint

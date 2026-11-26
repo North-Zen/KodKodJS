@@ -45,6 +45,20 @@ fn main() -> anyhow::Result<()> {
         let result = runtime.execute_script(&source, filename)?;
 
         tracing::debug!("Execution finished with result: {:?}", result);
+
+        if args.stats {
+            let metrics = kod_core::http::SUPERVISOR.metrics();
+            println!("\n==================================================");
+            println!("  KodKodJS Auto-Tuning Concurrency Telemetry");
+            println!("==================================================");
+            println!("Total HTTP Requests:       {}", metrics.total_requests);
+            println!("Active Concurrent Sockets: {}", metrics.active_requests);
+            println!("Rejected (Load Shedding):  {}", metrics.rejected_requests);
+            println!("Event Loop Lag (EMA):      {:.2} ms", metrics.event_loop_lag_ms);
+            println!("Event Loop Total Ticks:    {}", metrics.event_loop_ticks);
+            println!("Container Heap Limit:      {} MB", metrics.heap_limit_bytes / (1024 * 1024));
+            println!("==================================================");
+        }
     } else {
         println!("KodKodJS (SpiderMonkey engine)");
         println!("Usage: kod <script.js>");

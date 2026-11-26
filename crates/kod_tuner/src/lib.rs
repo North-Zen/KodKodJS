@@ -10,5 +10,5 @@ pub mod supervisor;
 
 pub use governor::HeapGovernor;
 pub use load_shedder::LoadShedder;
-pub use pools::WorkloadClass;
-pub use supervisor::TunerMetrics;
+pub use pools::{AdaptivePool, WorkloadClass};
+pub use supervisor::{ConcurrencySupervisor, TunerMetrics};

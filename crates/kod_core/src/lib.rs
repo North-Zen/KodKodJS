@@ -24,6 +24,11 @@ use std::sync::OnceLock;
 use std::time::Instant;
 use thiserror::Error;
 
+use md5::Md5;
+use rand::RngCore;
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use uuid::Uuid;
+
 pub mod http;
 
 const PATH_JS: &str = include_str!("../../../js/path.js");
@@ -33,6 +38,7 @@ const BUFFER_JS: &str = include_str!("../../../js/buffer.js");
 const UTIL_JS: &str = include_str!("../../../js/util.js");
 const OS_JS: &str = include_str!("../../../js/os.js");
 const HTTP_JS: &str = include_str!("../../../js/http.js");
+const CRYPTO_JS: &str = include_str!("../../../js/crypto.js");
 const LOADER_JS: &str = include_str!("../../../js/loader.js");
 
 #[derive(Error, Debug)]
@@ -553,6 +559,186 @@ unsafe extern "C" fn native_http_close(
     true
 }
 
+unsafe extern "C" fn native_crypto_hash(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 2 {
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            let algo_arg = *args.argv_.add(0);
+            let data_arg = *args.argv_.add(1);
+
+            let algo = if algo_arg.is_string() {
+                jsstr_to_string(&cx_wrapped, NonNull::new(algo_arg.to_string()).unwrap())
+            } else {
+                "sha256".to_string()
+            };
+
+            let data = if data_arg.is_string() {
+                jsstr_to_string(&cx_wrapped, NonNull::new(data_arg.to_string()).unwrap())
+            } else {
+                String::new()
+            };
+
+            let digest_hex = match algo.to_lowercase().as_str() {
+                "sha256" => {
+                    let mut hasher = Sha256::new();
+                    hasher.update(data.as_bytes());
+                    format!("{:x}", hasher.finalize())
+                }
+                "sha512" => {
+                    let mut hasher = Sha512::new();
+                    hasher.update(data.as_bytes());
+                    format!("{:x}", hasher.finalize())
+                }
+                "sha384" => {
+                    let mut hasher = Sha384::new();
+                    hasher.update(data.as_bytes());
+                    format!("{:x}", hasher.finalize())
+                }
+                "md5" => {
+                    let mut hasher = Md5::new();
+                    hasher.update(data.as_bytes());
+                    format!("{:x}", hasher.finalize())
+                }
+                _ => {
+                    let mut hasher = Sha256::new();
+                    hasher.update(data.as_bytes());
+                    format!("{:x}", hasher.finalize())
+                }
+            };
+
+            set_string_rval(cx, vp, &digest_hex);
+            return true;
+        }
+    }
+    *vp = NullValue();
+    true
+}
+
+unsafe extern "C" fn native_crypto_random_bytes(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let size = if args.argc_ >= 1 && (*args.argv_.add(0)).is_int32() {
+        (*args.argv_.add(0)).to_int32().max(0) as usize
+    } else {
+        16
+    };
+
+    let mut bytes = vec![0u8; size];
+    rand::thread_rng().fill_bytes(&mut bytes);
+    let mut hex = String::with_capacity(size * 2);
+    for b in bytes {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    set_string_rval(cx, vp, &hex);
+    true
+}
+
+unsafe extern "C" fn native_crypto_random_uuid(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let id = Uuid::new_v4().to_string();
+    set_string_rval(cx, vp, &id);
+    true
+}
+
+unsafe extern "C" fn native_http_client_request(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 4 {
+        let id_val = *args.argv_.add(0);
+        let method_val = *args.argv_.add(1);
+        let url_val = *args.argv_.add(2);
+        let headers_val = *args.argv_.add(3);
+        let body_val = if args.argc_ >= 5 {
+            *args.argv_.add(4)
+        } else {
+            UndefinedValue()
+        };
+
+        let id = if id_val.is_int32() {
+            id_val.to_int32() as u64
+        } else if id_val.is_double() {
+            id_val.to_double() as u64
+        } else {
+            0
+        };
+
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            let method = if method_val.is_string() {
+                jsstr_to_string(&cx_wrapped, NonNull::new(method_val.to_string()).unwrap())
+            } else {
+                "GET".to_string()
+            };
+
+            let url_str = if url_val.is_string() {
+                jsstr_to_string(&cx_wrapped, NonNull::new(url_val.to_string()).unwrap())
+            } else {
+                String::new()
+            };
+
+            let headers_json = if headers_val.is_string() {
+                jsstr_to_string(&cx_wrapped, NonNull::new(headers_val.to_string()).unwrap())
+            } else {
+                "{}".to_string()
+            };
+
+            let body = if body_val.is_string() {
+                Some(jsstr_to_string(
+                    &cx_wrapped,
+                    NonNull::new(body_val.to_string()).unwrap(),
+                ))
+            } else {
+                None
+            };
+
+            let headers: HashMap<String, String> =
+                serde_json::from_str(&headers_json).unwrap_or_default();
+
+            http::send_client_request(id, method, url_str, headers, body);
+            *vp = BooleanValue(true);
+            return true;
+        }
+    }
+    *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_http_poll_client_responses(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let json = http::poll_client_responses();
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_tuner_get_metrics(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let metrics = http::SUPERVISOR.metrics();
+    let json = serde_json::to_string(&metrics).unwrap_or_else(|_| "{}".to_string());
+    set_string_rval(cx, vp, &json);
+    true
+}
+
 impl Runtime {
     pub fn new(config: RuntimeConfig) -> Result<Self, CoreError> {
         tracing::debug!("Initializing SpiderMonkey JSEngine");
@@ -596,7 +782,7 @@ impl Runtime {
                 let mut realm = AutoRealm::new_from_handle(cx, global.handle());
                 let realm_cx = &mut realm;
 
-                let native_funcs: [(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32); 22] = [
+                let native_funcs: [(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32); 28] = [
                     ("print", native_print, 1),
                     ("__kod_now", native_now, 0),
                     ("__kod_bench_noop", native_bench_noop, 0),
@@ -619,6 +805,12 @@ impl Runtime {
                     ("__kod_http_poll_requests", native_http_poll_requests, 0),
                     ("__kod_http_respond", native_http_respond, 4),
                     ("__kod_http_close", native_http_close, 1),
+                    ("__kod_http_client_request", native_http_client_request, 5),
+                    ("__kod_http_poll_client_responses", native_http_poll_client_responses, 0),
+                    ("__kod_crypto_hash", native_crypto_hash, 2),
+                    ("__kod_crypto_random_bytes", native_crypto_random_bytes, 1),
+                    ("__kod_crypto_random_uuid", native_crypto_random_uuid, 0),
+                    ("__kod_tuner_get_metrics", native_tuner_get_metrics, 0),
                 ];
 
                 for (name, func, nargs) in native_funcs {
@@ -646,6 +838,115 @@ impl Runtime {
                     info: (...args) => print(...args)
                 }};
                 globalThis.performance = {{ now: () => __kod_now() }};
+
+                class KodPromise {{
+                    constructor(executor) {{
+                        this._state = 'pending';
+                        this._value = undefined;
+                        this._handlers = [];
+
+                        const resolve = (val) => {{
+                            if (this._state !== 'pending') return;
+                            if (val && typeof val.then === 'function') {{
+                                return val.then(resolve, reject);
+                            }}
+                            this._state = 'fulfilled';
+                            this._value = val;
+                            this._executeHandlers();
+                        }};
+
+                        const reject = (reason) => {{
+                            if (this._state !== 'pending') return;
+                            this._state = 'rejected';
+                            this._value = reason;
+                            this._executeHandlers();
+                        }};
+
+                        try {{
+                            executor(resolve, reject);
+                        }} catch (err) {{
+                            reject(err);
+                        }}
+                    }}
+
+                    _executeHandlers() {{
+                        if (this._state === 'pending') return;
+                        setTimeout(() => {{
+                            for (const {{ onFulfilled, onRejected, resolve, reject }} of this._handlers) {{
+                                try {{
+                                    if (this._state === 'fulfilled') {{
+                                        if (typeof onFulfilled === 'function') {{
+                                            resolve(onFulfilled(this._value));
+                                        }} else {{
+                                            resolve(this._value);
+                                        }}
+                                    }} else {{
+                                        if (typeof onRejected === 'function') {{
+                                            resolve(onRejected(this._value));
+                                        }} else {{
+                                            reject(this._value);
+                                        }}
+                                    }}
+                                }} catch (err) {{
+                                    reject(err);
+                                }}
+                            }}
+                            this._handlers = [];
+                        }}, 0);
+                    }}
+
+                    then(onFulfilled, onRejected) {{
+                        return new KodPromise((resolve, reject) => {{
+                            this._handlers.push({{ onFulfilled, onRejected, resolve, reject }});
+                            this._executeHandlers();
+                        }});
+                    }}
+
+                    catch(onRejected) {{
+                        return this.then(null, onRejected);
+                    }}
+
+                    finally(callback) {{
+                        return this.then(
+                            value => KodPromise.resolve(callback()).then(() => value),
+                            reason => KodPromise.resolve(callback()).then(() => {{ throw reason; }})
+                        );
+                    }}
+
+                    static resolve(val) {{
+                        return new KodPromise(resolve => resolve(val));
+                    }}
+
+                    static reject(err) {{
+                        return new KodPromise((_, reject) => reject(err));
+                    }}
+
+                    static all(iterable) {{
+                        return new KodPromise((resolve, reject) => {{
+                            const items = Array.from(iterable);
+                            if (items.length === 0) return resolve([]);
+                            const results = new Array(items.length);
+                            let completed = 0;
+                            items.forEach((item, index) => {{
+                                KodPromise.resolve(item).then(res => {{
+                                    results[index] = res;
+                                    completed++;
+                                    if (completed === items.length) resolve(results);
+                                }}, reject);
+                            }});
+                        }});
+                    }}
+
+                    static race(iterable) {{
+                        return new KodPromise((resolve, reject) => {{
+                            for (const item of iterable) {{
+                                KodPromise.resolve(item).then(resolve, reject);
+                            }}
+                        }});
+                    }}
+                }}
+
+                globalThis.Promise = KodPromise;
 
                 let __timer_counter = 0;
                 const __active_timers = new Map();
@@ -704,18 +1005,33 @@ impl Runtime {
                         }}
                     }}
 
+                    if (typeof __kod_http_poll_client_responses === 'function' && globalThis.__pending_client_requests && globalThis.__pending_client_requests.size > 0) {{
+                        const rawClient = __kod_http_poll_client_responses();
+                        if (rawClient && rawClient !== '[]') {{
+                            try {{
+                                const clientItems = JSON.parse(rawClient);
+                                for (const item of clientItems) {{
+                                    globalThis.__kod_dispatch_client_response(item);
+                                }}
+                            }} catch (e) {{
+                                console.error('HTTP client dispatch error:', e);
+                            }}
+                        }}
+                    }}
+
                     const hasTimers = __active_timers.size > 0;
                     const hasServers = globalThis.__kod_active_http_servers.size > 0;
+                    const hasClients = globalThis.__pending_client_requests && globalThis.__pending_client_requests.size > 0;
 
-                    if (!hasTimers && !hasServers) return -1;
-                    if (!hasTimers && hasServers) return 5;
+                    if (!hasTimers && !hasServers && !hasClients) return -1;
+                    if (!hasTimers && (hasServers || hasClients)) return 5;
 
                     let minDelay = Infinity;
                     for (const timer of __active_timers.values()) {{
                         const d = timer.targetTime - now;
                         if (d < minDelay) minDelay = d;
                     }}
-                    return Math.max(0, Math.min(minDelay, hasServers ? 5 : minDelay));
+                    return Math.max(0, Math.min(minDelay, (hasServers || hasClients) ? 5 : minDelay));
                 }};
 
                 globalThis.__kod_builtin_path = {:?};
@@ -725,9 +1041,10 @@ impl Runtime {
                 globalThis.__kod_builtin_util = {:?};
                 globalThis.__kod_builtin_os = {:?};
                 globalThis.__kod_builtin_http = {:?};
+                globalThis.__kod_builtin_crypto = {:?};
                 {}
                 "#,
-                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, LOADER_JS
+                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, CRYPTO_JS, LOADER_JS
             );
             let prelude_opts = CompileOptionsWrapper::new(cx, CString::new("<prelude>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?, 1);
             let _ = evaluate_script(cx, global.handle(), &prelude, rval.handle_mut(), prelude_opts);
@@ -755,7 +1072,7 @@ impl Runtime {
 {}
   }})(exports, localRequire, module, __filename, __dirname);
   return module.exports;
-}})()"#,
+}})( )"#,
                 filename_str, dirname_str, source
             );
 
@@ -772,7 +1089,11 @@ impl Runtime {
                 rooted!(in(raw_cx) let mut step_rval = UndefinedValue());
                 let loop_name = CString::new("<loop>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
                 let loop_opts = CompileOptionsWrapper::new(cx, loop_name, 1);
+                let tick_start = Instant::now();
                 let _ = evaluate_script(cx, global.handle(), "__kod_step_event_loop();", step_rval.handle_mut(), loop_opts);
+                let tick_lag = tick_start.elapsed();
+                http::SUPERVISOR.record_tick(tick_lag);
+
                 let val = step_rval.get();
                 let delay_ms = if val.is_double() {
                     val.to_double()

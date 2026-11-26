@@ -1,11 +1,13 @@
-//! HTTP Server implementation for KodKodJS
+//! HTTP Server and Client implementation for KodKodJS
 //!
-//! Provides Tokio-based async TCP listening, HTTP/1.1 request parsing,
-//! and response dispatching for `node:http`.
+//! Provides Tokio-based async TCP listening, HTTP/1.1 request/response parsing,
+//! response dispatching for `node:http`, and outbound client HTTP requests (`fetch`).
 
+use kod_tuner::{ConcurrencySupervisor, HeapGovernor, LoadShedder};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
@@ -26,6 +28,16 @@ pub struct HttpResponseItem {
     pub body: String,
 }
 
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct HttpClientResponseItem {
+    pub id: u64,
+    pub status: u16,
+    pub status_text: String,
+    pub headers: HashMap<String, String>,
+    pub body: String,
+    pub error: Option<String>,
+}
+
 static NEXT_SERVER_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_SERVERS: AtomicU64 = AtomicU64::new(0);
@@ -36,6 +48,19 @@ static PENDING_RESPONSES: LazyLock<Mutex<HashMap<u64, oneshot::Sender<HttpRespon
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, tokio::sync::broadcast::Sender<()>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+static CLIENT_RESPONSES: LazyLock<Mutex<Vec<HttpClientResponseItem>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
+static ACTIVE_CLIENT_REQUESTS: AtomicU64 = AtomicU64::new(0);
+
+pub static SUPERVISOR: LazyLock<ConcurrencySupervisor> = LazyLock::new(|| {
+    let gov = HeapGovernor::detect();
+    ConcurrencySupervisor::new(gov.recommended_max_old_space())
+});
+
+pub static LOAD_SHEDDER: LazyLock<LoadShedder> = LazyLock::new(|| {
+    LoadShedder::new(Duration::from_millis(200)) // 200ms lag threshold for load shedding
+});
 
 static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
@@ -119,13 +144,29 @@ fn find_header_end(bytes: &[u8]) -> Option<(usize, usize)> {
 }
 
 async fn handle_connection(server_id: u64, socket: &mut tokio::net::TcpStream) {
+    SUPERVISOR.record_request_start();
+
+    // Check load shedder against current moving average lag
+    let metrics = SUPERVISOR.metrics();
+    if LOAD_SHEDDER.should_shed(Duration::from_secs_f64(metrics.event_loop_lag_ms / 1000.0)) {
+        SUPERVISOR.record_request_shed();
+        let wire = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 43\r\n\r\nService Overloaded (KodKodJS Load Shedding)\n";
+        let _ = socket.write_all(wire.as_bytes()).await;
+        let _ = socket.flush().await;
+        SUPERVISOR.record_request_end();
+        return;
+    }
+
     let mut buf = vec![0u8; 8192];
     let mut total_read = 0;
     let mut header_end = None;
 
     while total_read < buf.len() {
         match socket.read(&mut buf[total_read..]).await {
-            Ok(0) => return,
+            Ok(0) => {
+                SUPERVISOR.record_request_end();
+                return;
+            }
             Ok(n) => {
                 total_read += n;
                 if let Some(pos) = find_header_end(&buf[..total_read]) {
@@ -133,24 +174,36 @@ async fn handle_connection(server_id: u64, socket: &mut tokio::net::TcpStream) {
                     break;
                 }
             }
-            Err(_) => return,
+            Err(_) => {
+                SUPERVISOR.record_request_end();
+                return;
+            }
         }
     }
 
     let (header_bytes_len, body_start_offset) = match header_end {
         Some(pair) => pair,
-        None => return,
+        None => {
+            SUPERVISOR.record_request_end();
+            return;
+        }
     };
 
     let header_str = match std::str::from_utf8(&buf[..header_bytes_len]) {
         Ok(s) => s,
-        Err(_) => return,
+        Err(_) => {
+            SUPERVISOR.record_request_end();
+            return;
+        }
     };
 
     let mut lines = header_str.lines();
     let req_line = match lines.next() {
         Some(l) => l,
-        None => return,
+        None => {
+            SUPERVISOR.record_request_end();
+            return;
+        }
     };
 
     let mut parts = req_line.split_whitespace();
@@ -245,6 +298,8 @@ async fn handle_connection(server_id: u64, socket: &mut tokio::net::TcpStream) {
         let _ = socket.write_all(&out).await;
         let _ = socket.flush().await;
     }
+
+    SUPERVISOR.record_request_end();
 }
 
 pub fn poll_requests() -> String {
@@ -284,4 +339,154 @@ pub fn stop_server(server_id: u64) {
 
 pub fn has_active_servers() -> bool {
     ACTIVE_SERVERS.load(Ordering::SeqCst) > 0
+}
+
+// ==========================================
+// HTTP Client Implementation (fetch / request)
+// ==========================================
+
+pub fn send_client_request(
+    id: u64,
+    method: String,
+    url_str: String,
+    headers: HashMap<String, String>,
+    body: Option<String>,
+) {
+    ACTIVE_CLIENT_REQUESTS.fetch_add(1, Ordering::SeqCst);
+    get_runtime().spawn(async move {
+        let res = execute_client_request(&method, &url_str, headers, body).await;
+        let mut item = match res {
+            Ok(resp) => resp,
+            Err(err) => HttpClientResponseItem {
+                id,
+                status: 0,
+                status_text: String::new(),
+                headers: HashMap::new(),
+                body: String::new(),
+                error: Some(err),
+            },
+        };
+        item.id = id;
+        CLIENT_RESPONSES.lock().unwrap().push(item);
+        ACTIVE_CLIENT_REQUESTS.fetch_sub(1, Ordering::SeqCst);
+    });
+}
+
+async fn execute_client_request(
+    method: &str,
+    url_str: &str,
+    custom_headers: HashMap<String, String>,
+    body: Option<String>,
+) -> Result<HttpClientResponseItem, String> {
+    let url_without_scheme = if let Some(stripped) = url_str.strip_prefix("http://") {
+        stripped
+    } else {
+        return Err("Only http:// URLs are supported by native client".to_string());
+    };
+
+    let (host_port, path) = match url_without_scheme.find('/') {
+        Some(idx) => (&url_without_scheme[..idx], &url_without_scheme[idx..]),
+        None => (url_without_scheme, "/"),
+    };
+
+    let (host, port) = match host_port.find(':') {
+        Some(idx) => (
+            &host_port[..idx],
+            host_port[idx + 1..]
+                .parse::<u16>()
+                .map_err(|e| e.to_string())?,
+        ),
+        None => (host_port, 80),
+    };
+
+    let addr = format!("{}:{}", host, port);
+    let mut socket = tokio::net::TcpStream::connect(&addr)
+        .await
+        .map_err(|e| format!("Connect error {}: {}", addr, e))?;
+
+    let mut req_wire = format!(
+        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: KodKodJS/0.1.0\r\nConnection: close\r\n",
+        method, path, host
+    );
+
+    for (k, v) in &custom_headers {
+        req_wire.push_str(&format!("{}: {}\r\n", k, v));
+    }
+
+    if let Some(ref b) = body {
+        if !custom_headers.contains_key("content-length") {
+            req_wire.push_str(&format!("Content-Length: {}\r\n", b.len()));
+        }
+        req_wire.push_str("\r\n");
+        req_wire.push_str(b);
+    } else {
+        req_wire.push_str("\r\n");
+    }
+
+    socket
+        .write_all(req_wire.as_bytes())
+        .await
+        .map_err(|e| format!("Write error: {}", e))?;
+    socket
+        .flush()
+        .await
+        .map_err(|e| format!("Flush error: {}", e))?;
+
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 4096];
+    loop {
+        match socket.read(&mut tmp).await {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) => return Err(format!("Read error: {}", e)),
+        }
+    }
+
+    let (header_len, body_start) = find_header_end(&buf)
+        .ok_or_else(|| "Malformed HTTP response: no header end delimiter".to_string())?;
+
+    let header_str = std::str::from_utf8(&buf[..header_len])
+        .map_err(|_| "Invalid UTF-8 in HTTP response headers".to_string())?;
+
+    let mut lines = header_str.lines();
+    let status_line = lines.next().unwrap_or("HTTP/1.1 200 OK");
+    let mut status_parts = status_line.split_whitespace();
+    let _version = status_parts.next().unwrap_or("HTTP/1.1");
+    let status_code = status_parts
+        .next()
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(200);
+    let status_text = status_parts.collect::<Vec<_>>().join(" ");
+
+    let mut resp_headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            resp_headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+        }
+    }
+
+    let body_str = String::from_utf8_lossy(&buf[body_start..]).to_string();
+
+    Ok(HttpClientResponseItem {
+        id: 0,
+        status: status_code,
+        status_text,
+        headers: resp_headers,
+        body: body_str,
+        error: None,
+    })
+}
+
+pub fn poll_client_responses() -> String {
+    let mut resps = CLIENT_RESPONSES.lock().unwrap();
+    if resps.is_empty() {
+        "[]".to_string()
+    } else {
+        let drained: Vec<HttpClientResponseItem> = resps.drain(..).collect();
+        serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
+    }
+}
+
+pub fn has_active_client_requests() -> bool {
+    ACTIVE_CLIENT_REQUESTS.load(Ordering::SeqCst) > 0
 }

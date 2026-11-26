@@ -6,6 +6,7 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
+kod_tuner = { workspace = true }
 mozjs = { workspace = true }
 tokio = { workspace = true }
 anyhow = { workspace = true }
@@ -13,3 +14,7 @@ thiserror = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
+md-5 = { workspace = true }
+rand = { workspace = true }
+uuid = { workspace = true }

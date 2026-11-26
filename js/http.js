@@ -11,8 +11,8 @@ class IncomingMessage extends EventEmitter {
     for (const [k, v] of Object.entries(this.headers)) {
       this.rawHeaders.push(k, v);
     }
-    this.statusCode = null;
-    this.statusMessage = null;
+    this.statusCode = data.statusCode || null;
+    this.statusMessage = data.statusMessage || null;
     this.complete = true;
     this.socket = {
       remoteAddress: '127.0.0.1',
@@ -97,11 +97,13 @@ class ServerResponse extends EventEmitter {
 
     let finalBody = '';
     if (this._bodyChunks.length > 0) {
-      finalBody = this._bodyChunks.map(c => {
-        if (typeof c === 'string') return c;
-        if (typeof Buffer !== 'undefined' && Buffer.isBuffer(c)) return c.toString('utf8');
-        return String(c);
-      }).join('');
+      finalBody = this._bodyChunks
+        .map(c => {
+          if (typeof c === 'string') return c;
+          if (typeof Buffer !== 'undefined' && Buffer.isBuffer(c)) return c.toString('utf8');
+          return String(c);
+        })
+        .join('');
     }
 
     if (typeof __kod_http_respond === 'function') {
@@ -201,6 +203,132 @@ function createServer(requestListener) {
   return new Server(requestListener);
 }
 
+// ==========================================
+// Client Requests: fetch, http.request, http.get
+// ==========================================
+
+let __client_req_id = 0;
+if (!globalThis.__pending_client_requests) {
+  globalThis.__pending_client_requests = new Map();
+}
+
+globalThis.__kod_dispatch_client_response = function(item) {
+  const handler = globalThis.__pending_client_requests.get(item.id);
+  if (handler) {
+    globalThis.__pending_client_requests.delete(item.id);
+    if (item.error) {
+      handler.reject(new Error(item.error));
+    } else {
+      handler.resolve(item);
+    }
+  }
+};
+
+globalThis.fetch = function(url, options = {}) {
+  return new Promise((resolve, reject) => {
+    const id = ++__client_req_id;
+    const method = (options.method || 'GET').toUpperCase();
+    const headers = options.headers || {};
+    const body = options.body ? String(options.body) : null;
+
+    globalThis.__pending_client_requests.set(id, {
+      resolve: (data) => {
+        resolve({
+          status: data.status,
+          statusText: data.status_text,
+          ok: data.status >= 200 && data.status < 300,
+          headers: {
+            get: (name) => data.headers[name.toLowerCase()] || null,
+            raw: () => Object.assign({}, data.headers)
+          },
+          text: () => Promise.resolve(data.body),
+          json: () => {
+            try {
+              return Promise.resolve(JSON.parse(data.body));
+            } catch (e) {
+              return Promise.reject(e);
+            }
+          }
+        });
+      },
+      reject
+    });
+
+    if (typeof __kod_http_client_request === 'function') {
+      __kod_http_client_request(id, method, String(url), JSON.stringify(headers), body || '');
+    } else {
+      reject(new Error('Native HTTP client is not available'));
+    }
+  });
+};
+
+class ClientRequest extends EventEmitter {
+  constructor(url, options, callback) {
+    super();
+    this.url = typeof url === 'string' ? url : (options.url || `http://${options.host || 'localhost'}:${options.port || 80}${options.path || '/'}`);
+    this.options = typeof url === 'object' ? url : (options || {});
+    this.method = (this.options.method || 'GET').toUpperCase();
+    this.headers = this.options.headers || {};
+    this.body = '';
+
+    if (typeof callback === 'function') {
+      this.on('response', callback);
+    }
+  }
+
+  write(chunk) {
+    if (chunk) this.body += chunk;
+    return true;
+  }
+
+  end(chunk) {
+    if (chunk) this.body += chunk;
+
+    globalThis.fetch(this.url, {
+      method: this.method,
+      headers: this.headers,
+      body: this.body || undefined
+    })
+      .then(res => {
+        const im = new IncomingMessage({
+          method: this.method,
+          url: this.url,
+          headers: res.headers.raw(),
+          statusCode: res.status,
+          statusMessage: res.statusText
+        });
+
+        this.emit('response', im);
+
+        res.text().then(text => {
+          if (text) {
+            im.emit('data', typeof Buffer !== 'undefined' ? Buffer.from(text) : text);
+          }
+          im.emit('end');
+        });
+      })
+      .catch(err => {
+        this.emit('error', err);
+      });
+
+    return this;
+  }
+}
+
+function request(url, options, callback) {
+  if (typeof options === 'function') {
+    callback = options;
+    options = {};
+  }
+  return new ClientRequest(url, options, callback);
+}
+
+function get(url, options, callback) {
+  const req = request(url, options, callback);
+  req.end();
+  return req;
+}
+
 const STATUS_CODES = {
   200: 'OK',
   201: 'Created',
@@ -214,7 +342,8 @@ const STATUS_CODES = {
   403: 'Forbidden',
   404: 'Not Found',
   405: 'Method Not Allowed',
-  500: 'Internal Server Error'
+  500: 'Internal Server Error',
+  503: 'Service Unavailable'
 };
 
 const http = {
@@ -222,8 +351,20 @@ const http = {
   createServer,
   IncomingMessage,
   ServerResponse,
+  ClientRequest,
+  request,
+  get,
   STATUS_CODES,
-  default: { Server, createServer, IncomingMessage, ServerResponse, STATUS_CODES }
+  default: {
+    Server,
+    createServer,
+    IncomingMessage,
+    ServerResponse,
+    ClientRequest,
+    request,
+    get,
+    STATUS_CODES
+  }
 };
 
 module.exports = http;
