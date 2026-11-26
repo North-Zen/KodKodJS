@@ -232,6 +232,17 @@ unsafe extern "C" fn native_cwd(
     true
 }
 
+unsafe extern "C" fn native_pid(
+    _cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let pid = std::process::id() as i32;
+    let args = JS_CallArgsFromVp(0, vp);
+    args.rval().set(mozjs::jsval::Int32Value(pid));
+    true
+}
+
 unsafe extern "C" fn native_exit(
     _cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,
@@ -1041,7 +1052,7 @@ impl Runtime {
                 let mut realm = AutoRealm::new_from_handle(cx, global.handle());
                 let realm_cx = &mut realm;
 
-                let native_funcs: [(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32); 38] = [
+                let native_funcs: [(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32); 39] = [
                     ("print", native_print, 1),
                     ("__kod_now", native_now, 0),
                     ("__kod_bench_noop", native_bench_noop, 0),
@@ -1051,6 +1062,7 @@ impl Runtime {
                     ("__kod_file_exists", native_file_exists, 1),
                     ("__kod_stat_sync", native_stat_sync, 1),
                     ("__kod_cwd", native_cwd, 0),
+                    ("__kod_pid", native_pid, 0),
                     ("__kod_exit", native_exit, 1),
                     ("__kod_get_env", native_get_env, 0),
                     ("__kod_get_argv", native_get_argv, 0),

@@ -1,0 +1,20 @@
+{
+  "name": "real_npm_test",
+  "version": "1.0.0",
+  "description": "",
+  "main": "index.js",
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "is-plain-obj": "^4.1.0",
+    "mime-types": "^3.0.2",
+    "minimist": "^1.2.8",
+    "ms": "^2.1.3"
+  }
+}

@@ -13,14 +13,23 @@ import time
 import statistics
 
 def get_peak_rss(pid):
+    total = 0.0
+    pids = [pid]
     try:
-        with open(f"/proc/{pid}/status") as f:
-            for line in f:
-                if line.startswith("VmHWM:"):
-                    return int(line.split()[1]) / 1024.0 # in MB
+        with open(f"/proc/{pid}/task/{pid}/children") as f:
+            pids += [int(p) for p in f.read().split()]
     except Exception:
         pass
-    return 0.0
+
+    for p in pids:
+        try:
+            with open(f"/proc/{p}/status") as f:
+                for line in f:
+                    if line.startswith("VmHWM:"):
+                        total += int(line.split()[1]) / 1024.0 # in MB
+        except Exception:
+            pass
+    return total
 
 def send_request(port):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
@@ -114,8 +123,11 @@ def main():
     # Benchmark Node.js
     node_res = benchmark_runtime("Node.js", ["node", app_path], port=5001, total_requests=1000, concurrency=25)
 
-    # Benchmark KodKodJS
-    kod_res = benchmark_runtime("KodKodJS", [kod_bin, app_path], port=5002, total_requests=1000, concurrency=25)
+    # Benchmark KodKodJS (Single worker)
+    kod_res = benchmark_runtime("KodKod (1w)", [kod_bin, app_path], port=5002, total_requests=1000, concurrency=25)
+
+    # Benchmark KodKodJS (4 Workers Cluster)
+    kod_4w_res = benchmark_runtime("KodKod (4w)", [kod_bin, "--workers", "4", app_path], port=5003, total_requests=1000, concurrency=25)
 
     print("\n" + "=" * 80)
     print("  SCENARIO S1 RESULTS")
@@ -123,7 +135,7 @@ def main():
     print(f"{'Runtime':<12} | {'Req/sec':<10} | {'Mean (ms)':<10} | {'p50 (ms)':<10} | {'p95 (ms)':<10} | {'p99 (ms)':<10} | {'RSS (MB)':<10}")
     print("-" * 80)
     
-    for r in [node_res, kod_res]:
+    for r in [node_res, kod_res, kod_4w_res]:
         if r:
             print(f"{r['name']:<12} | {r['throughput']:<10.1f} | {r['mean']:<10.2f} | {r['p50']:<10.2f} | {r['p95']:<10.2f} | {r['p99']:<10.2f} | {r['rss']:<10.1f}")
     print("=" * 80)

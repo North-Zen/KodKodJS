@@ -5,12 +5,32 @@
 
 use kod_tuner::{ConcurrencySupervisor, HeapGovernor, LoadShedder};
 use std::collections::HashMap;
+use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+use socket2::{Domain, Protocol, Socket, Type};
+
+pub fn bind_reuseport_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
+    let domain = if addr.is_ipv6() {
+        Domain::IPV6
+    } else {
+        Domain::IPV4
+    };
+    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
+    socket.set_reuse_address(true)?;
+    #[cfg(unix)]
+    {
+        let _ = socket.set_reuse_port(true);
+    }
+    socket.set_nonblocking(true)?;
+    socket.bind(&socket2::SockAddr::from(addr))?;
+    socket.listen(1024)?;
+    Ok(socket.into())
+}
 
 #[derive(serde::Serialize, Clone, Debug)]
 pub struct HttpRequestItem {
@@ -80,11 +100,12 @@ pub fn start_listener(port: u16, host: &str) -> Result<u64, String> {
     } else {
         host
     };
-    let addr = format!("{}:{}", bind_host, port);
-    let std_listener = std::net::TcpListener::bind(&addr).map_err(|e| e.to_string())?;
-    std_listener
-        .set_nonblocking(true)
-        .map_err(|e| e.to_string())?;
+    let addr_str = format!("{}:{}", bind_host, port);
+    let socket_addr: SocketAddr = addr_str
+        .parse()
+        .map_err(|e| format!("Invalid address {}: {}", addr_str, e))?;
+
+    let std_listener = bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
 
     let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::SeqCst);
     ACTIVE_SERVERS.fetch_add(1, Ordering::SeqCst);

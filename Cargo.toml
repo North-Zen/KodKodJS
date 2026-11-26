@@ -35,3 +35,4 @@ md-5 = "0.10"
 rand = "0.8"
 uuid = { version = "1.6", features = ["v4"] }
 flate2 = "1.0"
+socket2 = { version = "0.5", features = ["all"] }

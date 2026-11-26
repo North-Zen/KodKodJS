@@ -8,6 +8,7 @@
     argv: argvArr,
     env: envObj,
     cwd: () => __kod_cwd(),
+    pid: typeof __kod_pid === 'function' ? __kod_pid() : 0,
     exit: (code = 0) => __kod_exit(Number(code) || 0),
     platform: typeof __kod_platform === 'function' ? __kod_platform() : 'linux',
     arch: typeof __kod_arch === 'function' ? __kod_arch() : 'x64',
@@ -17,6 +18,8 @@
       spidermonkey: '153.8.0',
       node: '20.0.0'
     },
+    isWorker: !!envObj.KOD_WORKER_CHILD,
+    workerId: envObj.KOD_WORKER_ID !== undefined ? Number(envObj.KOD_WORKER_ID) : null,
     tuner: {
       getMetrics: () => {
         try {
@@ -68,6 +71,67 @@
     return (p.startsWith('/') ? '/' : '') + res.join('/');
   }
 
+  function resolveFileWithExtensions(base) {
+    // 1. Try exact file
+    if (__kod_file_exists(base)) {
+      const st = typeof __kod_stat_sync === 'function' ? JSON.parse(__kod_stat_sync(base) || '{}') : {};
+      if (st.isFile) return base;
+    }
+    // 2. Try .js, .json
+    if (__kod_file_exists(base + '.js')) return base + '.js';
+    if (__kod_file_exists(base + '.json')) return base + '.json';
+
+    // 3. Try directory with package.json
+    const pkgPath = base + '/package.json';
+    if (__kod_file_exists(pkgPath)) {
+      try {
+        const pkgContent = __kod_read_file_sync(pkgPath);
+        if (pkgContent) {
+          const pkg = JSON.parse(pkgContent);
+          let target = pkg.main;
+          if (!target && pkg.exports) {
+            if (typeof pkg.exports === 'string') {
+              target = pkg.exports;
+            } else if (typeof pkg.exports === 'object') {
+              if (typeof pkg.exports['.'] === 'string') {
+                target = pkg.exports['.'];
+              } else if (pkg.exports['.'] && typeof pkg.exports['.'] === 'object') {
+                target = pkg.exports['.']['require'] || pkg.exports['.']['default'] || pkg.exports['.']['import'];
+              } else if (pkg.exports['require']) {
+                target = pkg.exports['require'];
+              } else if (pkg.exports['default']) {
+                target = pkg.exports['default'];
+              }
+            }
+          }
+          if (!target) target = 'index.js';
+          const resolved = resolveFileWithExtensions(normalizePath(base + '/' + target));
+          if (resolved) return resolved;
+        }
+      } catch (_) {}
+    }
+
+    // 4. Try directory index files
+    if (__kod_file_exists(base + '/index.js')) return base + '/index.js';
+    if (__kod_file_exists(base + '/index.json')) return base + '/index.json';
+
+    return null;
+  }
+
+  function findNodeModulesPackage(startDir, id) {
+    let curr = startDir;
+    while (true) {
+      const candidate = normalizePath(curr + '/node_modules/' + id);
+      const resolved = resolveFileWithExtensions(candidate);
+      if (resolved) return resolved;
+
+      const parent = dirname(curr);
+      if (!parent || parent === curr || parent === '/') break;
+      curr = parent;
+    }
+    return null;
+  }
+
   const moduleCache = Object.create(null);
 
   function createRequire(currentDir) {
@@ -81,24 +145,13 @@
         return builtins.get(id);
       }
 
-      // Relative or absolute path resolution
-      let candidatePath = null;
-      if (id.startsWith('./') || id.startsWith('../') || id.startsWith('/')) {
-        candidatePath = resolvePath(currentDir, id);
-      } else {
-        // Fallback or node_modules lookup
-        candidatePath = resolvePath(currentDir, id);
-      }
-
-      // Try extensions: exact, .js, /index.js
       let finalPath = null;
-      const extensionsToTry = ['', '.js', '/index.js'];
-      for (const ext of extensionsToTry) {
-        const testPath = candidatePath + ext;
-        if (__kod_file_exists(testPath)) {
-          finalPath = testPath;
-          break;
-        }
+      if (id.startsWith('./') || id.startsWith('../') || id.startsWith('/')) {
+        const candidate = resolvePath(currentDir, id);
+        finalPath = resolveFileWithExtensions(candidate);
+      } else {
+        // node_modules lookup
+        finalPath = findNodeModulesPackage(currentDir, id);
       }
 
       if (!finalPath) {
@@ -127,6 +180,17 @@
 
       const fileDir = dirname(finalPath);
       const localRequire = createRequire(fileDir);
+
+      if (finalPath.endsWith('.json')) {
+        try {
+          module.exports = JSON.parse(source);
+          module.loaded = true;
+          return module.exports;
+        } catch (err) {
+          delete moduleCache[finalPath];
+          throw err;
+        }
+      }
 
       try {
         const wrapper = new Function('exports', 'require', 'module', '__filename', '__dirname', source);

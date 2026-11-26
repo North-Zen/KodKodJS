@@ -65,11 +65,11 @@ pub fn start_net_server(port: u16, host: &str) -> Result<u64, String> {
     } else {
         host
     };
-    let addr = format!("{}:{}", bind_host, port);
-    let std_listener = std::net::TcpListener::bind(&addr).map_err(|e| e.to_string())?;
-    std_listener
-        .set_nonblocking(true)
-        .map_err(|e| e.to_string())?;
+    let addr_str = format!("{}:{}", bind_host, port);
+    let socket_addr: std::net::SocketAddr = addr_str
+        .parse()
+        .map_err(|e| format!("Invalid address {}: {}", addr_str, e))?;
+    let std_listener = crate::http::bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
 
     let server_id = NEXT_NET_SERVER_ID.fetch_add(1, Ordering::SeqCst);
     ACTIVE_NET_SERVERS.fetch_add(1, Ordering::SeqCst);
