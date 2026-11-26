@@ -250,6 +250,10 @@ class Buffer extends Uint8Array {
   }
 }
 
+for (const key of ['byteLength', 'from', 'alloc', 'allocUnsafe', 'isBuffer', 'concat']) {
+  Object.defineProperty(Buffer, key, { enumerable: true });
+}
+
 module.exports = {
   Buffer,
   bytesToBase64,

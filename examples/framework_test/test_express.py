@@ -44,6 +44,24 @@ try:
     assert data2.get("query", {}).get("role") == "admin", f"Expected role admin, got {data2.get('query')}"
     assert data2.get("intercepted") is True, "Expected intercepted middleware to run"
 
+    # 3. Test POST /api/echo with JSON body
+    print("Testing POST /api/echo ...")
+    payload = json.dumps({"hello": "world", "count": 42}).encode('utf-8')
+    post_req = urllib.request.Request(
+        f"http://127.0.0.1:{PORT}/api/echo",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST"
+    )
+    req3 = urllib.request.urlopen(post_req, timeout=3)
+    body3 = req3.read().decode('utf-8')
+    status3 = req3.status
+    print(f"Status: {status3}, Body: {body3}")
+    assert status3 == 200, f"Expected 200, got {status3}"
+    data3 = json.loads(body3)
+    assert data3.get("received") == {"hello": "world", "count": 42}, f"Unexpected received body: {data3}"
+    assert data3.get("intercepted") is True, "Expected intercepted middleware to run"
+
     print("\n>>> ALL EXPRESS TESTS PASSED CLEANLY ON KODKODJS! <<<")
 except Exception as e:
     print(f"Test failed with error: {e}")

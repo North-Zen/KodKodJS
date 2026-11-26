@@ -5,19 +5,26 @@
 
 use mozjs::context::JSContext;
 use mozjs::conversions::{jsstr_to_string, ToJSValConvertible};
+use mozjs::glue::{CreateJobQueue, DeleteJobQueue, JobQueueTraps, RustJobQueue};
 use mozjs::jsapi::{
-    self, JS_CallArgsFromVp, JS_NewGlobalObject, OnNewGlobalHookOption,
+    self, GetExecutionGlobalFromJSMicroTask, JS_CallArgsFromVp, JS_ClearPendingException,
+    JS_NewGlobalObject, JSTracer, MutableHandleObject, OnNewGlobalHookOption,
+    ToMaybeWrappedJSMicroTask,
 };
 use mozjs::jsval::{BooleanValue, DoubleValue, Int32Value, JSVal, NullValue, UndefinedValue};
 use mozjs::realm::AutoRealm;
 use mozjs::rooted;
-use mozjs::rust::wrappers2::JS_DefineFunction;
+use mozjs::rust::wrappers2::{
+    HasAnyMicroTasks, JS_DefineFunction, JS_DequeueNextMicroTask, JobQueueIsEmpty, RunJSMicroTask,
+    RunJobs, SetJobQueue,
+};
 use mozjs::rust::{
     evaluate_script, CompileOptionsWrapper, JSEngine, RealmOptions, Runtime as MozRuntime,
     SIMPLE_GLOBAL_CLASS,
 };
 use std::collections::HashMap;
 use std::ffi::CString;
+use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
@@ -91,10 +98,78 @@ impl Default for RuntimeConfig {
     }
 }
 
+unsafe extern "C" fn jq_get_host_defined_data(
+    _cx: *mut jsapi::JSContext,
+    incumbent_global: MutableHandleObject,
+    optional_host_defined_data: MutableHandleObject,
+) -> bool {
+    incumbent_global.set(ptr::null_mut());
+    optional_host_defined_data.set(ptr::null_mut());
+    true
+}
+
+unsafe extern "C" fn jq_get_host_defined_global(
+    _cx: *mut jsapi::JSContext,
+    _data: MutableHandleObject,
+) -> bool {
+    true
+}
+
+unsafe extern "C" fn jq_trace_non_gc_thing_microtask(
+    _trc: *mut JSTracer,
+    _value_ptr: *mut JSVal,
+) {
+}
+
+unsafe extern "C" fn jq_run_jobs(raw_cx: *mut jsapi::JSContext) {
+    let Some(cx_ptr) = NonNull::new(raw_cx) else {
+        return;
+    };
+    let mut cx = JSContext::from_ptr(cx_ptr);
+
+    while HasAnyMicroTasks(&cx) {
+        rooted!(in(raw_cx) let mut dequeued = UndefinedValue());
+        JS_DequeueNextMicroTask(&cx, dequeued.handle_mut().into());
+
+        let raw_job = ToMaybeWrappedJSMicroTask(&dequeued.get());
+        if !HasAnyMicroTasks(&cx) {
+            JobQueueIsEmpty(&cx);
+        }
+        if raw_job.is_null() {
+            continue;
+        }
+
+        let raw_global = GetExecutionGlobalFromJSMicroTask(raw_job);
+        if raw_global.is_null() {
+            continue;
+        }
+
+        rooted!(in(raw_cx) let job = raw_job);
+        rooted!(in(raw_cx) let global = raw_global);
+        let mut realm = AutoRealm::new_from_handle(&mut cx, global.handle());
+        if !RunJSMicroTask(&mut realm, job.handle()) {
+            JS_ClearPendingException(raw_cx);
+        }
+    }
+}
+
 pub struct Runtime {
-    moz_runtime: MozRuntime,
+    moz_runtime: ManuallyDrop<MozRuntime>,
+    job_queue: *mut RustJobQueue,
     _engine: JSEngine,
     config: RuntimeConfig,
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        unsafe {
+            ManuallyDrop::drop(&mut self.moz_runtime);
+            if !self.job_queue.is_null() {
+                DeleteJobQueue(self.job_queue);
+                self.job_queue = ptr::null_mut();
+            }
+        }
+    }
 }
 
 unsafe fn set_string_rval(cx: *mut jsapi::JSContext, vp: *mut JSVal, s: &str) {
@@ -1150,11 +1225,19 @@ impl Runtime {
         })?;
 
         let moz_runtime = MozRuntime::new(engine.handle());
-        // UseInternalJobQueues requires active compartment or specific init
+        let traps = JobQueueTraps {
+            getHostDefinedData: Some(jq_get_host_defined_data),
+            getHostDefinedGlobal: Some(jq_get_host_defined_global),
+            runJobs: Some(jq_run_jobs),
+            traceNonGCThingMicroTask: Some(jq_trace_non_gc_thing_microtask),
+        };
+        let job_queue = unsafe { CreateJobQueue(&traps) };
+        unsafe { SetJobQueue(moz_runtime.cx_no_gc(), job_queue as *mut jsapi::JobQueue) };
 
         Ok(Self {
             _engine: engine,
-            moz_runtime,
+            moz_runtime: ManuallyDrop::new(moz_runtime),
+            job_queue,
             config,
         })
     }
@@ -1261,115 +1344,6 @@ impl Runtime {
                     info: (...args) => print(...args.map(formatArg))
                 }};
                 globalThis.performance = {{ now: () => __kod_now() }};
-
-                class KodPromise {{
-                    constructor(executor) {{
-                        this._state = 'pending';
-                        this._value = undefined;
-                        this._handlers = [];
-
-                        const resolve = (val) => {{
-                            if (this._state !== 'pending') return;
-                            if (val && typeof val.then === 'function') {{
-                                return val.then(resolve, reject);
-                            }}
-                            this._state = 'fulfilled';
-                            this._value = val;
-                            this._executeHandlers();
-                        }};
-
-                        const reject = (reason) => {{
-                            if (this._state !== 'pending') return;
-                            this._state = 'rejected';
-                            this._value = reason;
-                            this._executeHandlers();
-                        }};
-
-                        try {{
-                            executor(resolve, reject);
-                        }} catch (err) {{
-                            reject(err);
-                        }}
-                    }}
-
-                    _executeHandlers() {{
-                        if (this._state === 'pending') return;
-                        setTimeout(() => {{
-                            for (const {{ onFulfilled, onRejected, resolve, reject }} of this._handlers) {{
-                                try {{
-                                    if (this._state === 'fulfilled') {{
-                                        if (typeof onFulfilled === 'function') {{
-                                            resolve(onFulfilled(this._value));
-                                        }} else {{
-                                            resolve(this._value);
-                                        }}
-                                    }} else {{
-                                        if (typeof onRejected === 'function') {{
-                                            resolve(onRejected(this._value));
-                                        }} else {{
-                                            reject(this._value);
-                                        }}
-                                    }}
-                                }} catch (err) {{
-                                    reject(err);
-                                }}
-                            }}
-                            this._handlers = [];
-                        }}, 0);
-                    }}
-
-                    then(onFulfilled, onRejected) {{
-                        return new KodPromise((resolve, reject) => {{
-                            this._handlers.push({{ onFulfilled, onRejected, resolve, reject }});
-                            this._executeHandlers();
-                        }});
-                    }}
-
-                    catch(onRejected) {{
-                        return this.then(null, onRejected);
-                    }}
-
-                    finally(callback) {{
-                        return this.then(
-                            value => KodPromise.resolve(callback()).then(() => value),
-                            reason => KodPromise.resolve(callback()).then(() => {{ throw reason; }})
-                        );
-                    }}
-
-                    static resolve(val) {{
-                        return new KodPromise(resolve => resolve(val));
-                    }}
-
-                    static reject(err) {{
-                        return new KodPromise((_, reject) => reject(err));
-                    }}
-
-                    static all(iterable) {{
-                        return new KodPromise((resolve, reject) => {{
-                            const items = Array.from(iterable);
-                            if (items.length === 0) return resolve([]);
-                            const results = new Array(items.length);
-                            let completed = 0;
-                            items.forEach((item, index) => {{
-                                KodPromise.resolve(item).then(res => {{
-                                    results[index] = res;
-                                    completed++;
-                                    if (completed === items.length) resolve(results);
-                                }}, reject);
-                            }});
-                        }});
-                    }}
-
-                    static race(iterable) {{
-                        return new KodPromise((resolve, reject) => {{
-                            for (const item of iterable) {{
-                                KodPromise.resolve(item).then(resolve, reject);
-                            }}
-                        }});
-                    }}
-                }}
-
-                globalThis.Promise = KodPromise;
 
                 let __timer_counter = 0;
                 const __active_timers = new Map();
@@ -1606,14 +1580,17 @@ impl Runtime {
                 rval.handle_mut(),
                 options,
             );
+            RunJobs(cx);
 
             // Drive Event Loop while there are active pending timers
             loop {
+                RunJobs(cx);
                 rooted!(in(raw_cx) let mut step_rval = UndefinedValue());
                 let loop_name = CString::new("<loop>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
                 let loop_opts = CompileOptionsWrapper::new(cx, loop_name, 1);
                 let tick_start = Instant::now();
                 let _ = evaluate_script(cx, global.handle(), "__kod_step_event_loop();", step_rval.handle_mut(), loop_opts);
+                RunJobs(cx);
                 let tick_lag = tick_start.elapsed();
                 http::SUPERVISOR.record_tick(tick_lag);
 

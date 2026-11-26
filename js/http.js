@@ -1,9 +1,23 @@
 // Built-in node:http implementation for KodKodJS
 const EventEmitter = require('events');
+const { Readable } = require('stream');
 
-class IncomingMessage extends EventEmitter {
-  constructor(data) {
+function createSocket() {
+  const socket = new EventEmitter();
+  socket.readable = true;
+  socket.writable = true;
+  socket.remoteAddress = '127.0.0.1';
+  socket.remotePort = 0;
+  socket.encrypted = false;
+  socket.destroy = () => {};
+  socket.setTimeout = () => {};
+  return socket;
+}
+
+class IncomingMessage extends Readable {
+  constructor(data = {}) {
     super();
+    this.httpVersion = data.httpVersion || '1.1';
     this.method = data.method || 'GET';
     this.url = data.url || '/';
     this.headers = data.headers || {};
@@ -13,24 +27,26 @@ class IncomingMessage extends EventEmitter {
     }
     this.statusCode = data.statusCode || null;
     this.statusMessage = data.statusMessage || null;
-    this.complete = true;
-    this.socket = {
-      remoteAddress: '127.0.0.1',
-      remotePort: 0,
-      encrypted: false,
-      destroy: () => {}
-    };
+    this.complete = false;
+    this.aborted = false;
+    this.upgrade = false;
+    this.socket = data.socket || createSocket();
   }
 }
 
 class ServerResponse extends EventEmitter {
-  constructor(reqId) {
+  constructor(reqId, socket) {
     super();
     this.reqId = reqId;
     this.statusCode = 200;
     this.statusMessage = 'OK';
     this._headers = {};
     this.headersSent = false;
+    this.writable = true;
+    this.writableEnded = false;
+    this.writableFinished = false;
+    this.finished = false;
+    this.socket = socket || createSocket();
     this._bodyChunks = [];
   }
 
@@ -90,6 +106,9 @@ class ServerResponse extends EventEmitter {
 
     if (this.headersSent) return this;
     this.headersSent = true;
+    this.writableEnded = true;
+    this.writableFinished = true;
+    this.finished = true;
 
     if (data !== null && data !== undefined) {
       this._bodyChunks.push(data);
@@ -161,15 +180,23 @@ class Server extends EventEmitter {
   }
 
   _handleRequest(data) {
-    const req = new IncomingMessage(data);
-    const res = new ServerResponse(data.id);
+    const socket = createSocket();
+    const req = new IncomingMessage(Object.assign({}, data, { socket }));
+    const res = new ServerResponse(data.id, socket);
+
+    const schedule = typeof setImmediate === 'function'
+      ? setImmediate
+      : (fn) => setTimeout(fn, 0);
 
     try {
       this.emit('request', req, res);
-      if (data.body) {
-        req.emit('data', typeof Buffer !== 'undefined' ? Buffer.from(data.body) : data.body);
-      }
-      req.emit('end');
+      schedule(() => {
+        if (data.body) {
+          req.push(typeof Buffer !== 'undefined' ? Buffer.from(data.body) : data.body);
+        }
+        req.complete = true;
+        req.push(null);
+      });
     } catch (err) {
       console.error('Unhandled error in HTTP request listener:', err);
       if (!res.headersSent) {
@@ -302,9 +329,10 @@ class ClientRequest extends EventEmitter {
 
         res.text().then(text => {
           if (text) {
-            im.emit('data', typeof Buffer !== 'undefined' ? Buffer.from(text) : text);
+            im.push(typeof Buffer !== 'undefined' ? Buffer.from(text) : text);
           }
-          im.emit('end');
+          im.complete = true;
+          im.push(null);
         });
       })
       .catch(err => {

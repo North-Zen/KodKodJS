@@ -73,10 +73,13 @@ assert.deepStrictEqual(dcReceived, { msg: { event: 'ping' }, name: 'test:channel
 console.log('7. Checking tty...');
 assert.strictEqual(typeof tty.isatty, 'function');
 
-// 8. Timers Promises
-console.log('8. Checking timers/promises...');
-timersPromises.setTimeout(20, 'timer_ok').then(val => {
+// 8. Timers Promises (with native async/await!)
+console.log('8. Checking timers/promises with async/await...');
+async function testTimers() {
+  const val = await timersPromises.setTimeout(20, 'timer_ok');
   assert.strictEqual(val, 'timer_ok');
-  console.log('Timers promises completed successfully!');
+  console.log('Timers promises + async/await completed successfully!');
   console.log('\n>>> ALL 8 CORE PARITY MODULES VERIFIED 100% CLEAN! <<<');
-});
+}
+
+testTimers();
