@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.svg" alt="KodKodJS logo" width="160">
+  <img width="666" height="208" alt="image" src="https://github.com/user-attachments/assets/6ad58da1-91ba-44cb-b37c-d1af02c85a80" />
 </p>
 
 # KodKodJS
