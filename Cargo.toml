@@ -20,6 +20,7 @@ kod_core = { path = "crates/kod_core" }
 kod_tuner = { path = "crates/kod_tuner" }
 kod_compat = { path = "crates/kod_compat" }
 
+mozjs = "0.28.0"
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"

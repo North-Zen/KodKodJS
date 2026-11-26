@@ -1,4 +1,6 @@
 use clap::Parser;
+use kod_core::{Runtime, RuntimeConfig};
+use std::fs;
 use std::path::PathBuf;
 
 #[derive(Parser, Debug)]
@@ -26,20 +28,29 @@ struct Cli {
     workers: Option<usize>,
 }
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     let args = Cli::parse();
 
-    tracing::info!("Starting KodkodJS runtime (pid: {})", std::process::id());
+    tracing::debug!("Starting KodkodJS runtime (pid: {})", std::process::id());
 
-    if let Some(script) = &args.script {
-        println!("Running: {}", script.display());
-        // Core initialization & script execution will be hooked here
+    let config = RuntimeConfig::default();
+    let mut runtime = Runtime::new(config)?;
+
+    if let Some(script_path) = &args.script {
+        let filename = script_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("script.js");
+
+        let source = fs::read_to_string(script_path)?;
+        let result = runtime.execute_script(&source, filename)?;
+
+        tracing::debug!("Execution finished with result: {:?}", result);
     } else {
-        println!("KodkodJS REPL (interactive mode)");
-        println!("Type .exit to quit");
+        println!("KodkodJS (SpiderMonkey engine)");
+        println!("Usage: kod <script.js>");
     }
 
     Ok(())
