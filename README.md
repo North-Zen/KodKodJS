@@ -4,19 +4,22 @@
 
 # KodKodJS
 
-> **Self-Tuning JavaScript Runtime powered by SpiderMonkey and Rust.**
-
-KodKodJS is a Node-compatible JavaScript runtime built in Rust on top of Mozilla's SpiderMonkey engine. Instead of competing purely on raw engine micro-benchmarks against V8 or JavaScriptCore, KodKodJS focuses on **automated runtime concurrency** that tunes itself out of the box with zero manual configuration.
+KodKodJS is a JavaScript runtime built in Rust using Mozilla's SpiderMonkey (Firefox) engine, targeting Node.js compatibility with adaptive concurrency management.
 
 ---
 
-## Key Features
+## Overview
 
-- **Adaptive Threadpools per Workload Class**: Dedicated pools for blocking I/O, CPU-intensive tasks (`crypto`, `zlib`), and DNS resolution to eliminate queue starvation.
-- **Automatic Multi-Worker Scaling**: Shared-nothing multi-core HTTP scaling without needing manual `cluster` or `worker_threads` setup.
-- **Container-Aware Heap Governor**: Automatically detects cgroup v1/v2 memory limits and manages heap boundaries to prevent OOM kills.
-- **Event Loop Lag Load Shedding**: Monitors scheduled latency lag and sheds excess load (fast HTTP 503) to guarantee p99 tail latency under extreme load.
-- **Single Static Binary**: CLI executable `kod` (`kod main.js`).
+KodKodJS focuses on runtime-level concurrency and resource management for server workloads:
+
+- **Engine**: Mozilla SpiderMonkey (via `mozjs`).
+- **Compatibility**: Targets Node.js built-in APIs (`node:*`) and Node-API (N-API).
+- **Concurrency & Scheduling**:
+  - Class-based threadpools (separate pools for blocking I/O, CPU tasks, and DNS).
+  - Multi-worker distribution (`SO_REUSEPORT` / IOCP).
+  - Container-aware memory boundaries (cgroups v1/v2).
+  - Event loop lag monitoring and load shedding.
+- **Binary**: Standalone executable `kod` (`kod <file.js>`).
 
 ---
 

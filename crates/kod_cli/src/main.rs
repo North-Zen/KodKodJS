@@ -8,7 +8,7 @@ use std::path::PathBuf;
     name = "kod",
     author = "North-Zen",
     version,
-    about = "Self-Tuning JavaScript Runtime powered by SpiderMonkey and Rust"
+    about = "A JavaScript runtime built in Rust using SpiderMonkey (Firefox)"
 )]
 struct Cli {
     /// JavaScript file to execute
