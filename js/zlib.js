@@ -53,6 +53,86 @@ function gunzip(buf, cb) {
   }
 }
 
+function createGzip() {
+  const { Transform } = require('node:stream');
+  const chunks = [];
+  return new Transform({
+    transform(chunk, encoding, callback) {
+      chunks.push(chunk);
+      callback(null);
+    },
+    flush(callback) {
+      try {
+        const full = Buffer.concat(chunks.map(c => Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        const compressed = gzipSync(full);
+        callback(null, compressed);
+      } catch (err) {
+        callback(err);
+      }
+    }
+  });
+}
+
+function createGunzip() {
+  const { Transform } = require('node:stream');
+  const chunks = [];
+  return new Transform({
+    transform(chunk, encoding, callback) {
+      chunks.push(chunk);
+      callback(null);
+    },
+    flush(callback) {
+      try {
+        const full = Buffer.concat(chunks.map(c => Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        const decompressed = gunzipSync(full);
+        callback(null, decompressed);
+      } catch (err) {
+        callback(err);
+      }
+    }
+  });
+}
+
+function createDeflate() {
+  const { Transform } = require('node:stream');
+  const chunks = [];
+  return new Transform({
+    transform(chunk, encoding, callback) {
+      chunks.push(chunk);
+      callback(null);
+    },
+    flush(callback) {
+      try {
+        const full = Buffer.concat(chunks.map(c => Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        const compressed = deflateSync(full);
+        callback(null, compressed);
+      } catch (err) {
+        callback(err);
+      }
+    }
+  });
+}
+
+function createInflate() {
+  const { Transform } = require('node:stream');
+  const chunks = [];
+  return new Transform({
+    transform(chunk, encoding, callback) {
+      chunks.push(chunk);
+      callback(null);
+    },
+    flush(callback) {
+      try {
+        const full = Buffer.concat(chunks.map(c => Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        const decompressed = inflateSync(full);
+        callback(null, decompressed);
+      } catch (err) {
+        callback(err);
+      }
+    }
+  });
+}
+
 const zlib = {
   gzipSync,
   gunzipSync,
@@ -60,13 +140,21 @@ const zlib = {
   inflateSync,
   gzip,
   gunzip,
+  createGzip,
+  createGunzip,
+  createDeflate,
+  createInflate,
   default: {
     gzipSync,
     gunzipSync,
     deflateSync,
     inflateSync,
     gzip,
-    gunzip
+    gunzip,
+    createGzip,
+    createGunzip,
+    createDeflate,
+    createInflate
   }
 };
 

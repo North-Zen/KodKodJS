@@ -26,3 +26,4 @@ __pycache__/
 *.swo
 .DS_Store
 benchmarks/mock_salt.txt
+examples/stream_test_*

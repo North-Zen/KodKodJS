@@ -1,7 +1,7 @@
 use clap::Parser;
 use kod_core::{Runtime, RuntimeConfig};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -15,6 +15,14 @@ struct Cli {
     #[arg(value_name = "SCRIPT")]
     script: Option<PathBuf>,
 
+    /// Evaluate inline JavaScript code
+    #[arg(short = 'e', long = "eval", value_name = "CODE")]
+    eval: Option<String>,
+
+    /// Path to an environment file to load
+    #[arg(long = "env-file", value_name = "FILE")]
+    env_file: Option<PathBuf>,
+
     /// Display live auto-tuning metrics
     #[arg(long, default_value_t = false)]
     stats: bool,
@@ -26,6 +34,40 @@ struct Cli {
     /// Number of worker processes (e.g. --workers 4 or --workers auto)
     #[arg(long, value_name = "COUNT", num_args = 0..=1, default_missing_value = "auto")]
     workers: Option<String>,
+}
+
+fn load_env_file(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let content = fs::read_to_string(path)?;
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((key, val)) = line.split_once('=') {
+            let key = key.trim();
+            let mut val = val.trim();
+            if (val.starts_with('"') && val.ends_with('"'))
+                || (val.starts_with('\'') && val.ends_with('\''))
+            {
+                if val.len() >= 2 {
+                    val = &val[1..val.len() - 1];
+                }
+            }
+            if !key.is_empty() {
+                std::env::set_var(key, val);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_repl(mut runtime: Runtime) -> anyhow::Result<()> {
+    const REPL_JS: &str = include_str!("../../../js/repl.js");
+    let _ = runtime.execute_script(REPL_JS, "<repl>")?;
+    Ok(())
 }
 
 fn get_worker_count(workers_opt: &Option<String>) -> usize {
@@ -109,6 +151,16 @@ fn main() -> anyhow::Result<()> {
 
     let args = Cli::parse();
 
+    // 1. Handle .env loading
+    if let Some(env_path) = &args.env_file {
+        let _ = load_env_file(env_path);
+    } else {
+        let default_env = Path::new(".env");
+        if default_env.exists() {
+            let _ = load_env_file(default_env);
+        }
+    }
+
     let worker_count = get_worker_count(&args.workers);
     let is_child = std::env::var("KOD_WORKER_CHILD").is_ok();
 
@@ -120,6 +172,12 @@ fn main() -> anyhow::Result<()> {
 
     let config = RuntimeConfig::default();
     let mut runtime = Runtime::new(config)?;
+
+    if let Some(eval_code) = &args.eval {
+        let result = runtime.execute_script(eval_code, "[eval]")?;
+        tracing::debug!("Eval finished with result: {:?}", result);
+        return Ok(());
+    }
 
     if let Some(script_path) = &args.script {
         let filename = script_path.to_str().unwrap_or("script.js");
@@ -143,8 +201,7 @@ fn main() -> anyhow::Result<()> {
             println!("==================================================");
         }
     } else {
-        println!("KodKodJS (SpiderMonkey engine)");
-        println!("Usage: kod <script.js>");
+        run_repl(runtime)?;
     }
 
     Ok(())

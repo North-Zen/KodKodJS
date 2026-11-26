@@ -32,6 +32,7 @@ use uuid::Uuid;
 pub mod http;
 pub mod net;
 pub mod zlib;
+pub mod dns;
 
 const PATH_JS: &str = include_str!("../../../js/path.js");
 const EVENTS_JS: &str = include_str!("../../../js/events.js");
@@ -43,6 +44,8 @@ const HTTP_JS: &str = include_str!("../../../js/http.js");
 const CRYPTO_JS: &str = include_str!("../../../js/crypto.js");
 const ZLIB_JS: &str = include_str!("../../../js/zlib.js");
 const NET_JS: &str = include_str!("../../../js/net.js");
+const STREAM_JS: &str = include_str!("../../../js/stream.js");
+const DNS_JS: &str = include_str!("../../../js/dns.js");
 const LOADER_JS: &str = include_str!("../../../js/loader.js");
 
 #[derive(Error, Debug)]
@@ -107,20 +110,50 @@ unsafe extern "C" fn native_read_file_sync(
     let args = JS_CallArgsFromVp(argc, vp);
     if args.argc_ >= 1 {
         let arg = *args.argv_.add(0);
+        let is_binary = if args.argc_ >= 2 {
+            let b_arg = *args.argv_.add(1);
+            b_arg.is_boolean() && b_arg.to_boolean()
+        } else {
+            false
+        };
+
         if arg.is_string() {
             let jsstr = arg.to_string();
             if let Some(non_null) = NonNull::new(jsstr) {
                 if let Some(cx_non_null) = NonNull::new(cx) {
                     let cx_wrapped = JSContext::from_ptr(cx_non_null);
                     let path = jsstr_to_string(&cx_wrapped, non_null);
-                    match std::fs::read_to_string(&path) {
-                        Ok(content) => {
-                            set_string_rval(cx, vp, &content);
-                            return true;
+                    if is_binary {
+                        match std::fs::read(&path) {
+                            Ok(bytes) => {
+                                let hex = crate::zlib::bytes_to_hex(&bytes);
+                                set_string_rval(cx, vp, &hex);
+                                return true;
+                            }
+                            Err(_) => {
+                                *vp = NullValue();
+                                return true;
+                            }
                         }
-                        Err(_) => {
-                            *vp = NullValue();
-                            return true;
+                    } else {
+                        match std::fs::read_to_string(&path) {
+                            Ok(content) => {
+                                set_string_rval(cx, vp, &content);
+                                return true;
+                            }
+                            Err(_) => {
+                                match std::fs::read(&path) {
+                                    Ok(bytes) => {
+                                        let hex = crate::zlib::bytes_to_hex(&bytes);
+                                        set_string_rval(cx, vp, &hex);
+                                        return true;
+                                    }
+                                    Err(_) => {
+                                        *vp = NullValue();
+                                        return true;
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -140,10 +173,34 @@ unsafe extern "C" fn native_write_file_sync(
     if args.argc_ >= 2 {
         let path_arg = *args.argv_.add(0);
         let data_arg = *args.argv_.add(1);
+        let is_hex = if args.argc_ >= 3 {
+            let h_arg = *args.argv_.add(2);
+            h_arg.is_boolean() && h_arg.to_boolean()
+        } else {
+            false
+        };
+
         if path_arg.is_string() {
             if let Some(cx_non_null) = NonNull::new(cx) {
                 let cx_wrapped = JSContext::from_ptr(cx_non_null);
                 let path = jsstr_to_string(&cx_wrapped, NonNull::new(path_arg.to_string()).unwrap());
+
+                if is_hex && data_arg.is_string() {
+                    let hex = jsstr_to_string(&cx_wrapped, NonNull::new(data_arg.to_string()).unwrap());
+                    if let Some(bytes) = crate::zlib::hex_to_bytes(&hex) {
+                        match std::fs::write(&path, &bytes) {
+                            Ok(_) => {
+                                *vp = BooleanValue(true);
+                                return true;
+                            }
+                            Err(_) => {
+                                *vp = BooleanValue(false);
+                                return true;
+                            }
+                        }
+                    }
+                }
+
                 let data = if data_arg.is_string() {
                     jsstr_to_string(&cx_wrapped, NonNull::new(data_arg.to_string()).unwrap())
                 } else if data_arg.is_int32() {
@@ -240,6 +297,26 @@ unsafe extern "C" fn native_pid(
     let pid = std::process::id() as i32;
     let args = JS_CallArgsFromVp(0, vp);
     args.rval().set(mozjs::jsval::Int32Value(pid));
+    true
+}
+
+unsafe extern "C" fn native_read_line(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let mut line = String::new();
+    match std::io::stdin().read_line(&mut line) {
+        Ok(0) => {
+            *vp = NullValue();
+        }
+        Ok(_) => {
+            set_string_rval(cx, vp, &line);
+        }
+        Err(_) => {
+            *vp = NullValue();
+        }
+    }
     true
 }
 
@@ -1009,6 +1086,56 @@ unsafe extern "C" fn native_net_poll_events(
     true
 }
 
+unsafe extern "C" fn native_dns_lookup(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let host = if args.argc_ >= 1 {
+        let arg = *args.argv_.add(0);
+        if arg.is_string() {
+            let jsstr = arg.to_string();
+            if let Some(non_null) = NonNull::new(jsstr) {
+                if let Some(cx_non_null) = NonNull::new(cx) {
+                    let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                    jsstr_to_string(&cx_wrapped, non_null)
+                } else {
+                    String::new()
+                }
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let family = if args.argc_ >= 2 {
+        let arg1 = *args.argv_.add(1);
+        if arg1.is_int32() {
+            arg1.to_int32() as u8
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+
+    match crate::dns::lookup_sync(&host, family) {
+        Ok(entries) => {
+            let json = serde_json::to_string(&entries).unwrap_or_else(|_| "[]".to_string());
+            set_string_rval(cx, vp, &json);
+        }
+        Err(_) => {
+            *vp = NullValue();
+        }
+    }
+    true
+}
+
 impl Runtime {
     pub fn new(config: RuntimeConfig) -> Result<Self, CoreError> {
         tracing::debug!("Initializing SpiderMonkey JSEngine");
@@ -1052,7 +1179,7 @@ impl Runtime {
                 let mut realm = AutoRealm::new_from_handle(cx, global.handle());
                 let realm_cx = &mut realm;
 
-                let native_funcs: [(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32); 39] = [
+                let native_funcs: [(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32); 41] = [
                     ("print", native_print, 1),
                     ("__kod_now", native_now, 0),
                     ("__kod_bench_noop", native_bench_noop, 0),
@@ -1063,6 +1190,7 @@ impl Runtime {
                     ("__kod_stat_sync", native_stat_sync, 1),
                     ("__kod_cwd", native_cwd, 0),
                     ("__kod_pid", native_pid, 0),
+                    ("__kod_read_line", native_read_line, 0),
                     ("__kod_exit", native_exit, 1),
                     ("__kod_get_env", native_get_env, 0),
                     ("__kod_get_argv", native_get_argv, 0),
@@ -1092,6 +1220,7 @@ impl Runtime {
                     ("__kod_net_write", native_net_write, 2),
                     ("__kod_net_close", native_net_close, 1),
                     ("__kod_net_poll_events", native_net_poll_events, 0),
+                    ("__kod_dns_lookup", native_dns_lookup, 2),
                 ];
 
                 for (name, func, nargs) in native_funcs {
@@ -1379,9 +1508,11 @@ impl Runtime {
                 globalThis.__kod_builtin_crypto = {:?};
                 globalThis.__kod_builtin_zlib = {:?};
                 globalThis.__kod_builtin_net = {:?};
+                globalThis.__kod_builtin_stream = {:?};
+                globalThis.__kod_builtin_dns = {:?};
                 {}
                 "#,
-                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, CRYPTO_JS, ZLIB_JS, NET_JS, LOADER_JS
+                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, CRYPTO_JS, ZLIB_JS, NET_JS, STREAM_JS, DNS_JS, LOADER_JS
             );
             let prelude_opts = CompileOptionsWrapper::new(cx, CString::new("<prelude>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?, 1);
             let _ = evaluate_script(cx, global.handle(), &prelude, rval.handle_mut(), prelude_opts);

@@ -10,22 +10,39 @@ function resolvePath(p) {
 }
 
 const fs = {
-  readFileSync(path, encoding = 'utf8') {
+  readFileSync(path, options) {
     const fullPath = resolvePath(path);
-    const content = __kod_read_file_sync(fullPath);
-    if (content === null || content === undefined) {
+    let encoding = typeof options === 'string' ? options : (options && options.encoding);
+    const isBinary = !encoding || encoding === 'buffer';
+    const raw = __kod_read_file_sync(fullPath, isBinary);
+    if (raw === null || raw === undefined) {
       const err = new Error(`ENOENT: no such file or directory, open '${path}'`);
       err.code = 'ENOENT';
       err.path = path;
       throw err;
     }
-    return content;
+    if (isBinary) {
+      const { Buffer } = require('node:buffer');
+      return Buffer.from(raw, 'hex');
+    }
+    return raw;
   },
 
   writeFileSync(path, data) {
     const fullPath = resolvePath(path);
-    const str = typeof data === 'string' ? data : String(data);
-    const ok = __kod_write_file_sync(fullPath, str);
+    let isHex = false;
+    let payload = data;
+    if (typeof Buffer !== 'undefined' && Buffer.isBuffer(data)) {
+      isHex = true;
+      payload = data.toString('hex');
+    } else if (data instanceof Uint8Array) {
+      const { Buffer } = require('node:buffer');
+      isHex = true;
+      payload = Buffer.from(data).toString('hex');
+    } else {
+      payload = typeof data === 'string' ? data : String(data);
+    }
+    const ok = __kod_write_file_sync(fullPath, payload, isHex);
     if (!ok) {
       throw new Error(`Failed to write file '${path}'`);
     }
@@ -87,6 +104,65 @@ const fs = {
         callback(err);
       }
     }, 0);
+  },
+
+  createReadStream(path, options = {}) {
+    const streamModule = require('node:stream');
+    const fullPath = resolvePath(path);
+    const readStream = new streamModule.Readable({
+      encoding: options.encoding || null,
+      highWaterMark: options.highWaterMark || 64 * 1024
+    });
+
+    readStream.path = fullPath;
+    readStream.bytesRead = 0;
+
+    setTimeout(() => {
+      try {
+        if (!fs.existsSync(fullPath)) {
+          const err = new Error(`ENOENT: no such file or directory, open '${fullPath}'`);
+          err.code = 'ENOENT';
+          readStream.destroy(err);
+          return;
+        }
+        const data = fs.readFileSync(fullPath, options.encoding);
+        readStream.bytesRead = data.length;
+        readStream.push(data);
+        readStream.push(null);
+      } catch (err) {
+        readStream.destroy(err);
+      }
+    }, 0);
+
+    return readStream;
+  },
+
+  createWriteStream(path, options = {}) {
+    const streamModule = require('node:stream');
+    const fullPath = resolvePath(path);
+    const chunks = [];
+
+    const writeStream = new streamModule.Writable({
+      defaultEncoding: options.encoding || 'utf8',
+      write(chunk, encoding, callback) {
+        chunks.push(chunk);
+        callback(null);
+      },
+      final(callback) {
+        try {
+          const { Buffer } = require('node:buffer');
+          const totalBuffer = Buffer.concat(chunks.map(c => Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          fs.writeFileSync(fullPath, totalBuffer);
+          callback(null);
+        } catch (err) {
+          callback(err);
+        }
+      }
+    });
+
+    writeStream.path = fullPath;
+    writeStream.bytesWritten = 0;
+    return writeStream;
   }
 };
 

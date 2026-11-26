@@ -246,6 +246,12 @@
   if (typeof __kod_builtin_zlib === 'string') {
     defineBuiltin('zlib', __kod_builtin_zlib);
   }
+  if (typeof __kod_builtin_stream === 'string') {
+    defineBuiltin('stream', __kod_builtin_stream);
+  }
+  if (typeof __kod_builtin_dns === 'string') {
+    defineBuiltin('dns', __kod_builtin_dns);
+  }
   if (typeof __kod_builtin_net === 'string') {
     defineBuiltin('net', __kod_builtin_net);
   }

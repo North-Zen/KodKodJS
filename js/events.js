@@ -42,7 +42,7 @@ class EventEmitter {
         listener.apply(this, args);
       } catch (err) {
         if (event === 'error') throw err;
-        console.error('Unhandled error in event listener:', err);
+        console.error('Unhandled error in event listener:', err ? ((err.name || 'Error') + ': ' + (err.message || '') + '\n' + (err.stack || '')) : err);
       }
     }
     return true;
