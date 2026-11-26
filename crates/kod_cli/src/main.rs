@@ -39,10 +39,7 @@ fn main() -> anyhow::Result<()> {
     let mut runtime = Runtime::new(config)?;
 
     if let Some(script_path) = &args.script {
-        let filename = script_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("script.js");
+        let filename = script_path.to_str().unwrap_or("script.js");
 
         let source = fs::read_to_string(script_path)?;
         let result = runtime.execute_script(&source, filename)?;

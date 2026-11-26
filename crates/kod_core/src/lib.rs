@@ -4,11 +4,11 @@
 //! and event loop abstractions via `mozjs`.
 
 use mozjs::context::JSContext;
-use mozjs::conversions::jsstr_to_string;
+use mozjs::conversions::{jsstr_to_string, ToJSValConvertible};
 use mozjs::jsapi::{
     self, JS_CallArgsFromVp, JS_NewGlobalObject, OnNewGlobalHookOption,
 };
-use mozjs::jsval::{DoubleValue, Int32Value, JSVal, UndefinedValue};
+use mozjs::jsval::{BooleanValue, DoubleValue, Int32Value, JSVal, NullValue, UndefinedValue};
 use mozjs::realm::AutoRealm;
 use mozjs::rooted;
 use mozjs::rust::wrappers2::JS_DefineFunction;
@@ -16,11 +16,18 @@ use mozjs::rust::{
     evaluate_script, CompileOptionsWrapper, JSEngine, RealmOptions, Runtime as MozRuntime,
     SIMPLE_GLOBAL_CLASS,
 };
+use std::collections::HashMap;
 use std::ffi::CString;
+use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::OnceLock;
 use std::time::Instant;
 use thiserror::Error;
+
+const PATH_JS: &str = include_str!("../../../js/path.js");
+const EVENTS_JS: &str = include_str!("../../../js/events.js");
+const FS_JS: &str = include_str!("../../../js/fs.js");
+const LOADER_JS: &str = include_str!("../../../js/loader.js");
 
 #[derive(Error, Debug)]
 pub enum CoreError {
@@ -63,6 +70,209 @@ pub struct Runtime {
     moz_runtime: MozRuntime,
     _engine: JSEngine,
     config: RuntimeConfig,
+}
+
+unsafe fn set_string_rval(cx: *mut jsapi::JSContext, vp: *mut JSVal, s: &str) {
+    if let Some(cx_non_null) = NonNull::new(cx) {
+        let mut cx_wrapped = JSContext::from_ptr(cx_non_null);
+        rooted!(in(cx) let mut rval = UndefinedValue());
+        s.to_jsval(&mut cx_wrapped, rval.handle_mut());
+        *vp = rval.get();
+    } else {
+        *vp = UndefinedValue();
+    }
+}
+
+unsafe extern "C" fn native_read_file_sync(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let arg = *args.argv_.add(0);
+        if arg.is_string() {
+            let jsstr = arg.to_string();
+            if let Some(non_null) = NonNull::new(jsstr) {
+                if let Some(cx_non_null) = NonNull::new(cx) {
+                    let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                    let path = jsstr_to_string(&cx_wrapped, non_null);
+                    match std::fs::read_to_string(&path) {
+                        Ok(content) => {
+                            set_string_rval(cx, vp, &content);
+                            return true;
+                        }
+                        Err(_) => {
+                            *vp = NullValue();
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    *vp = NullValue();
+    true
+}
+
+unsafe extern "C" fn native_write_file_sync(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 2 {
+        let path_arg = *args.argv_.add(0);
+        let data_arg = *args.argv_.add(1);
+        if path_arg.is_string() {
+            if let Some(cx_non_null) = NonNull::new(cx) {
+                let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                let path = jsstr_to_string(&cx_wrapped, NonNull::new(path_arg.to_string()).unwrap());
+                let data = if data_arg.is_string() {
+                    jsstr_to_string(&cx_wrapped, NonNull::new(data_arg.to_string()).unwrap())
+                } else if data_arg.is_int32() {
+                    format!("{}", data_arg.to_int32())
+                } else {
+                    String::new()
+                };
+                match std::fs::write(&path, data) {
+                    Ok(_) => {
+                        *vp = BooleanValue(true);
+                        return true;
+                    }
+                    Err(_) => {
+                        *vp = BooleanValue(false);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_stat_sync(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let path_arg = *args.argv_.add(0);
+        if path_arg.is_string() {
+            if let Some(cx_non_null) = NonNull::new(cx) {
+                let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                let path = jsstr_to_string(&cx_wrapped, NonNull::new(path_arg.to_string()).unwrap());
+                if let Ok(meta) = std::fs::metadata(&path) {
+                    let is_file = meta.is_file();
+                    let is_dir = meta.is_dir();
+                    let size = meta.len();
+                    let json = format!(r#"{{"isFile":{},"isDirectory":{},"size":{}}}"#, is_file, is_dir, size);
+                    set_string_rval(cx, vp, &json);
+                    return true;
+                }
+            }
+        }
+    }
+    *vp = NullValue();
+    true
+}
+
+unsafe extern "C" fn native_file_exists(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let arg = *args.argv_.add(0);
+        if arg.is_string() {
+            let jsstr = arg.to_string();
+            if let Some(non_null) = NonNull::new(jsstr) {
+                if let Some(cx_non_null) = NonNull::new(cx) {
+                    let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                    let path = jsstr_to_string(&cx_wrapped, non_null);
+                    let exists = Path::new(&path).exists();
+                    *vp = BooleanValue(exists);
+                    return true;
+                }
+            }
+        }
+    }
+    *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_cwd(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let cwd = std::env::current_dir()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|_| ".".to_string());
+    set_string_rval(cx, vp, &cwd);
+    true
+}
+
+unsafe extern "C" fn native_exit(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let code = if args.argc_ >= 1 {
+        let arg = *args.argv_.add(0);
+        if arg.is_int32() {
+            arg.to_int32()
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    std::process::exit(code);
+}
+
+unsafe extern "C" fn native_get_env(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let vars: HashMap<String, String> = std::env::vars().collect();
+    let json = serde_json::to_string(&vars).unwrap_or_else(|_| "{}".to_string());
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_get_argv(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args: Vec<String> = std::env::args().collect();
+    let json = serde_json::to_string(&args).unwrap_or_else(|_| "[]".to_string());
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_platform(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    set_string_rval(cx, vp, std::env::consts::OS);
+    true
+}
+
+unsafe extern "C" fn native_arch(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    set_string_rval(cx, vp, std::env::consts::ARCH);
+    true
 }
 
 static START_TIME: OnceLock<Instant> = OnceLock::new();
@@ -190,109 +400,129 @@ impl Runtime {
                 let mut realm = AutoRealm::new_from_handle(cx, global.handle());
                 let realm_cx = &mut realm;
 
-                let print_name = CString::new("print").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
-                JS_DefineFunction(
-                    realm_cx,
-                    global.handle(),
-                    print_name.as_ptr(),
-                    Some(native_print),
-                    1,
-                    0,
-                );
+                let native_funcs: [(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32); 14] = [
+                    ("print", native_print, 1),
+                    ("__kod_now", native_now, 0),
+                    ("__kod_bench_noop", native_bench_noop, 0),
+                    ("__kod_bench_add", native_bench_add, 2),
+                    ("__kod_read_file_sync", native_read_file_sync, 1),
+                    ("__kod_write_file_sync", native_write_file_sync, 2),
+                    ("__kod_file_exists", native_file_exists, 1),
+                    ("__kod_stat_sync", native_stat_sync, 1),
+                    ("__kod_cwd", native_cwd, 0),
+                    ("__kod_exit", native_exit, 1),
+                    ("__kod_get_env", native_get_env, 0),
+                    ("__kod_get_argv", native_get_argv, 0),
+                    ("__kod_platform", native_platform, 0),
+                    ("__kod_arch", native_arch, 0),
+                ];
 
-                let now_name = CString::new("__kod_now").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
-                JS_DefineFunction(
-                    realm_cx,
-                    global.handle(),
-                    now_name.as_ptr(),
-                    Some(native_now),
-                    0,
-                    0,
-                );
-
-                let bench_noop_name = CString::new("__kod_bench_noop").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
-                JS_DefineFunction(
-                    realm_cx,
-                    global.handle(),
-                    bench_noop_name.as_ptr(),
-                    Some(native_bench_noop),
-                    0,
-                    0,
-                );
-
-                let bench_add_name = CString::new("__kod_bench_add").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
-                JS_DefineFunction(
-                    realm_cx,
-                    global.handle(),
-                    bench_add_name.as_ptr(),
-                    Some(native_bench_add),
-                    2,
-                    0,
-                );
+                for (name, func, nargs) in native_funcs {
+                    let cname = CString::new(name).map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                    JS_DefineFunction(
+                        realm_cx,
+                        global.handle(),
+                        cname.as_ptr(),
+                        Some(func),
+                        nargs,
+                        0,
+                    );
+                }
             }
 
             rooted!(in(raw_cx) let mut rval = mozjs::jsval::UndefinedValue());
 
-            // Initialize standard JS environment prelude (console, performance, timers, etc.)
-            let prelude = r#"
-                globalThis.console = {
+            // Initialize standard JS environment prelude (console, performance, timers, loader, etc.)
+            let prelude = format!(
+                r#"
+                globalThis.console = {{
                     log: (...args) => print(...args),
                     error: (...args) => print('[ERROR]', ...args),
                     warn: (...args) => print('[WARN]', ...args),
                     info: (...args) => print(...args)
-                };
-                globalThis.performance = { now: () => __kod_now() };
+                }};
+                globalThis.performance = {{ now: () => __kod_now() }};
 
                 let __timer_counter = 0;
                 const __active_timers = new Map();
 
-                globalThis.setTimeout = (callback, delay = 0) => {
+                globalThis.setTimeout = (callback, delay = 0) => {{
                     const id = ++__timer_counter;
                     const targetTime = __kod_now() + Math.max(0, Number(delay) || 0);
-                    __active_timers.set(id, { callback, targetTime });
+                    __active_timers.set(id, {{ callback, targetTime }});
                     return id;
-                };
+                }};
 
-                globalThis.clearTimeout = (id) => {
+                globalThis.clearTimeout = (id) => {{
                     __active_timers.delete(id);
-                };
+                }};
 
-                globalThis.__kod_step_event_loop = () => {
+                globalThis.__kod_step_event_loop = () => {{
                     const now = __kod_now();
                     const ready = [];
-                    for (const [id, timer] of __active_timers.entries()) {
-                        if (now >= timer.targetTime) {
+                    for (const [id, timer] of __active_timers.entries()) {{
+                        if (now >= timer.targetTime) {{
                             ready.push([id, timer.callback]);
-                        }
-                    }
-                    for (const [id, cb] of ready) {
+                        }}
+                    }}
+                    for (const [id, cb] of ready) {{
                         __active_timers.delete(id);
-                        try {
+                        try {{
                             cb();
-                        } catch (err) {
+                        }} catch (err) {{
                             console.error(err);
-                        }
-                    }
+                        }}
+                    }}
                     if (__active_timers.size === 0) return -1;
                     let minDelay = Infinity;
-                    for (const timer of __active_timers.values()) {
+                    for (const timer of __active_timers.values()) {{
                         const d = timer.targetTime - now;
                         if (d < minDelay) minDelay = d;
-                    }
+                    }}
                     return Math.max(0, minDelay);
-                };
-            "#;
+                }};
+
+                globalThis.__kod_builtin_path = {:?};
+                globalThis.__kod_builtin_events = {:?};
+                globalThis.__kod_builtin_fs = {:?};
+                {}
+                "#,
+                PATH_JS, EVENTS_JS, FS_JS, LOADER_JS
+            );
             let prelude_opts = CompileOptionsWrapper::new(cx, CString::new("<prelude>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?, 1);
-            let _ = evaluate_script(cx, global.handle(), prelude, rval.handle_mut(), prelude_opts);
+            let _ = evaluate_script(cx, global.handle(), &prelude, rval.handle_mut(), prelude_opts);
 
             let c_filename = CString::new(filename)
                 .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
             let options = CompileOptionsWrapper::new(cx, c_filename, 1);
 
+            let abs_path = std::fs::canonicalize(filename)
+                .unwrap_or_else(|_| Path::new(filename).to_path_buf());
+            let filename_str = abs_path.display().to_string();
+            let dirname_str = abs_path
+                .parent()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| ".".to_string());
+
+            let wrapped_source = format!(
+                r#"(function() {{
+  const __filename = {:?};
+  const __dirname = {:?};
+  const module = {{ exports: {{}}, id: __filename, filename: __filename, loaded: false }};
+  const exports = module.exports;
+  const localRequire = globalThis.createRequire ? globalThis.createRequire(__dirname) : globalThis.require;
+  (function(exports, require, module, __filename, __dirname) {{
+{}
+  }})(exports, localRequire, module, __filename, __dirname);
+  return module.exports;
+}})()"#,
+                filename_str, dirname_str, source
+            );
+
             let res = evaluate_script(
                 cx,
                 global.handle(),
-                source,
+                &wrapped_source,
                 rval.handle_mut(),
                 options,
             );

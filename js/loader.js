@@ -1,0 +1,166 @@
+// KodKodJS CommonJS Module Loader & Node.js Compat
+(function(global) {
+  // 1. Setup global process
+  const envObj = JSON.parse(__kod_get_env() || '{}');
+  const argvArr = JSON.parse(__kod_get_argv() || '[]');
+
+  global.process = {
+    argv: argvArr,
+    env: envObj,
+    cwd: () => __kod_cwd(),
+    exit: (code = 0) => __kod_exit(Number(code) || 0),
+    platform: typeof __kod_platform === 'function' ? __kod_platform() : 'linux',
+    arch: typeof __kod_arch === 'function' ? __kod_arch() : 'x64',
+    version: 'v0.1.0',
+    versions: {
+      kod: '0.1.0',
+      spidermonkey: '153.8.0',
+      node: '20.0.0'
+    }
+  };
+
+  // 2. Builtin modules table
+  const builtins = new Map();
+
+  // Helper to load a built-in module from source
+  function defineBuiltin(name, source) {
+    const module = { exports: {}, id: name, filename: `node:${name}`, loaded: false };
+    const fn = new Function('exports', 'require', 'module', '__filename', '__dirname', source);
+    fn(module.exports, global.require, module, module.filename, '');
+    module.loaded = true;
+    builtins.set(name, module.exports);
+    builtins.set(`node:${name}`, module.exports);
+    return module.exports;
+  }
+
+  // Path utilities for the loader
+  function dirname(p) {
+    const idx = p.lastIndexOf('/');
+    if (idx <= 0) return idx === 0 ? '/' : '.';
+    return p.slice(0, idx);
+  }
+
+  function resolvePath(baseDir, relative) {
+    if (relative.startsWith('/')) return normalizePath(relative);
+    return normalizePath(baseDir + '/' + relative);
+  }
+
+  function normalizePath(p) {
+    const parts = p.split('/');
+    const res = [];
+    for (const part of parts) {
+      if (!part || part === '.') continue;
+      if (part === '..') {
+        if (res.length > 0) res.pop();
+      } else {
+        res.push(part);
+      }
+    }
+    return (p.startsWith('/') ? '/' : '') + res.join('/');
+  }
+
+  const moduleCache = Object.create(null);
+
+  function createRequire(currentDir) {
+    function require(id) {
+      if (typeof id !== 'string') {
+        throw new TypeError('The "id" argument must be of type string.');
+      }
+
+      // Check builtins
+      if (builtins.has(id)) {
+        return builtins.get(id);
+      }
+
+      // Relative or absolute path resolution
+      let candidatePath = null;
+      if (id.startsWith('./') || id.startsWith('../') || id.startsWith('/')) {
+        candidatePath = resolvePath(currentDir, id);
+      } else {
+        // Fallback or node_modules lookup
+        candidatePath = resolvePath(currentDir, id);
+      }
+
+      // Try extensions: exact, .js, /index.js
+      let finalPath = null;
+      const extensionsToTry = ['', '.js', '/index.js'];
+      for (const ext of extensionsToTry) {
+        const testPath = candidatePath + ext;
+        if (__kod_file_exists(testPath)) {
+          finalPath = testPath;
+          break;
+        }
+      }
+
+      if (!finalPath) {
+        throw new Error(`Cannot find module '${id}' from '${currentDir}'`);
+      }
+
+      // Check cache
+      if (moduleCache[finalPath]) {
+        return moduleCache[finalPath].exports;
+      }
+
+      // Read file content
+      const source = __kod_read_file_sync(finalPath);
+      if (source === null || source === undefined) {
+        throw new Error(`Failed to read module '${finalPath}'`);
+      }
+
+      const module = {
+        exports: {},
+        id: finalPath,
+        filename: finalPath,
+        path: dirname(finalPath),
+        loaded: false
+      };
+      moduleCache[finalPath] = module;
+
+      const fileDir = dirname(finalPath);
+      const localRequire = createRequire(fileDir);
+
+      try {
+        const wrapper = new Function('exports', 'require', 'module', '__filename', '__dirname', source);
+        wrapper(module.exports, localRequire, module, finalPath, fileDir);
+        module.loaded = true;
+      } catch (err) {
+        delete moduleCache[finalPath];
+        throw err;
+      }
+
+      return module.exports;
+    }
+
+    require.cache = moduleCache;
+    require.resolve = (id) => resolvePath(currentDir, id);
+    return require;
+  }
+
+  // Setup initial require
+  global.createRequire = createRequire;
+  global.require = createRequire(global.process.cwd());
+
+  // Register built-in node:process
+  builtins.set('process', global.process);
+  builtins.set('node:process', global.process);
+
+  // Register builtins provided by Rust
+  if (typeof __kod_builtin_path === 'string') {
+    defineBuiltin('path', __kod_builtin_path);
+  }
+  if (typeof __kod_builtin_events === 'string') {
+    defineBuiltin('events', __kod_builtin_events);
+  }
+  if (typeof __kod_builtin_fs === 'string') {
+    defineBuiltin('fs', __kod_builtin_fs);
+  }
+
+  // Runner for CLI main entrypoint
+  global.__kod_run_main = function(mainPath) {
+    const absPath = resolvePath(global.process.cwd(), mainPath);
+    const mainDir = dirname(absPath);
+    const mainRequire = createRequire(mainDir);
+    return mainRequire(absPath);
+  };
+
+})(globalThis);
