@@ -179,6 +179,12 @@
   if (typeof __kod_builtin_crypto === 'string') {
     defineBuiltin('crypto', __kod_builtin_crypto);
   }
+  if (typeof __kod_builtin_zlib === 'string') {
+    defineBuiltin('zlib', __kod_builtin_zlib);
+  }
+  if (typeof __kod_builtin_net === 'string') {
+    defineBuiltin('net', __kod_builtin_net);
+  }
 
   // Runner for CLI main entrypoint
   global.__kod_run_main = function(mainPath) {

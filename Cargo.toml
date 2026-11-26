@@ -34,3 +34,4 @@ sha2 = "0.10"
 md-5 = "0.10"
 rand = "0.8"
 uuid = { version = "1.6", features = ["v4"] }
+flate2 = "1.0"

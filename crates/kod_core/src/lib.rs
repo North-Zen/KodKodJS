@@ -30,6 +30,8 @@ use sha2::{Digest, Sha256, Sha384, Sha512};
 use uuid::Uuid;
 
 pub mod http;
+pub mod net;
+pub mod zlib;
 
 const PATH_JS: &str = include_str!("../../../js/path.js");
 const EVENTS_JS: &str = include_str!("../../../js/events.js");
@@ -39,6 +41,8 @@ const UTIL_JS: &str = include_str!("../../../js/util.js");
 const OS_JS: &str = include_str!("../../../js/os.js");
 const HTTP_JS: &str = include_str!("../../../js/http.js");
 const CRYPTO_JS: &str = include_str!("../../../js/crypto.js");
+const ZLIB_JS: &str = include_str!("../../../js/zlib.js");
+const NET_JS: &str = include_str!("../../../js/net.js");
 const LOADER_JS: &str = include_str!("../../../js/loader.js");
 
 #[derive(Error, Debug)]
@@ -739,6 +743,261 @@ unsafe extern "C" fn native_tuner_get_metrics(
     true
 }
 
+unsafe extern "C" fn native_zlib_gzip(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let arg = *args.argv_.add(0);
+        if arg.is_string() {
+            if let Some(cx_non_null) = NonNull::new(cx) {
+                let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                let hex_in = jsstr_to_string(&cx_wrapped, NonNull::new(arg.to_string()).unwrap());
+                if let Some(bytes) = zlib::hex_to_bytes(&hex_in) {
+                    if let Ok(compressed) = zlib::gzip_compress(&bytes) {
+                        let hex_out = zlib::bytes_to_hex(&compressed);
+                        set_string_rval(cx, vp, &hex_out);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    set_string_rval(cx, vp, "");
+    true
+}
+
+unsafe extern "C" fn native_zlib_gunzip(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let arg = *args.argv_.add(0);
+        if arg.is_string() {
+            if let Some(cx_non_null) = NonNull::new(cx) {
+                let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                let hex_in = jsstr_to_string(&cx_wrapped, NonNull::new(arg.to_string()).unwrap());
+                if let Some(bytes) = zlib::hex_to_bytes(&hex_in) {
+                    if let Ok(decompressed) = zlib::gzip_decompress(&bytes) {
+                        let hex_out = zlib::bytes_to_hex(&decompressed);
+                        set_string_rval(cx, vp, &hex_out);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    set_string_rval(cx, vp, "");
+    true
+}
+
+unsafe extern "C" fn native_zlib_deflate(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let arg = *args.argv_.add(0);
+        if arg.is_string() {
+            if let Some(cx_non_null) = NonNull::new(cx) {
+                let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                let hex_in = jsstr_to_string(&cx_wrapped, NonNull::new(arg.to_string()).unwrap());
+                if let Some(bytes) = zlib::hex_to_bytes(&hex_in) {
+                    if let Ok(compressed) = zlib::deflate_compress(&bytes) {
+                        let hex_out = zlib::bytes_to_hex(&compressed);
+                        set_string_rval(cx, vp, &hex_out);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    set_string_rval(cx, vp, "");
+    true
+}
+
+unsafe extern "C" fn native_zlib_inflate(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let arg = *args.argv_.add(0);
+        if arg.is_string() {
+            if let Some(cx_non_null) = NonNull::new(cx) {
+                let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                let hex_in = jsstr_to_string(&cx_wrapped, NonNull::new(arg.to_string()).unwrap());
+                if let Some(bytes) = zlib::hex_to_bytes(&hex_in) {
+                    if let Ok(decompressed) = zlib::deflate_decompress(&bytes) {
+                        let hex_out = zlib::bytes_to_hex(&decompressed);
+                        set_string_rval(cx, vp, &hex_out);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    set_string_rval(cx, vp, "");
+    true
+}
+
+unsafe extern "C" fn native_net_server_listen(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let port = if args.argc_ >= 1 && (*args.argv_.add(0)).is_int32() {
+        (*args.argv_.add(0)).to_int32() as u16
+    } else {
+        0
+    };
+
+    let host = if args.argc_ >= 2 && (*args.argv_.add(1)).is_string() {
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            jsstr_to_string(
+                &cx_wrapped,
+                NonNull::new((*args.argv_.add(1)).to_string()).unwrap(),
+            )
+        } else {
+            "0.0.0.0".to_string()
+        }
+    } else {
+        "0.0.0.0".to_string()
+    };
+
+    match net::start_net_server(port, &host) {
+        Ok(id) => *vp = Int32Value(id as i32),
+        Err(_) => *vp = Int32Value(-1),
+    }
+    true
+}
+
+unsafe extern "C" fn native_net_server_close(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let id_val = *args.argv_.add(0);
+        let id = if id_val.is_int32() {
+            id_val.to_int32() as u64
+        } else if id_val.is_double() {
+            id_val.to_double() as u64
+        } else {
+            0
+        };
+        net::close_net_server(id);
+    }
+    *vp = BooleanValue(true);
+    true
+}
+
+unsafe extern "C" fn native_net_connect(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let port = if args.argc_ >= 1 && (*args.argv_.add(0)).is_int32() {
+        (*args.argv_.add(0)).to_int32() as u16
+    } else {
+        0
+    };
+
+    let host = if args.argc_ >= 2 && (*args.argv_.add(1)).is_string() {
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            jsstr_to_string(
+                &cx_wrapped,
+                NonNull::new((*args.argv_.add(1)).to_string()).unwrap(),
+            )
+        } else {
+            "127.0.0.1".to_string()
+        }
+    } else {
+        "127.0.0.1".to_string()
+    };
+
+    let socket_id = net::connect_net_socket(port, &host);
+    *vp = Int32Value(socket_id as i32);
+    true
+}
+
+unsafe extern "C" fn native_net_write(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 2 {
+        let id_val = *args.argv_.add(0);
+        let hex_val = *args.argv_.add(1);
+
+        let socket_id = if id_val.is_int32() {
+            id_val.to_int32() as u64
+        } else if id_val.is_double() {
+            id_val.to_double() as u64
+        } else {
+            0
+        };
+
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            if hex_val.is_string() {
+                let hex_str =
+                    jsstr_to_string(&cx_wrapped, NonNull::new(hex_val.to_string()).unwrap());
+                if let Some(bytes) = zlib::hex_to_bytes(&hex_str) {
+                    let ok = net::write_net_socket(socket_id, bytes);
+                    *vp = BooleanValue(ok);
+                    return true;
+                }
+            }
+        }
+    }
+    *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_net_close(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let id_val = *args.argv_.add(0);
+        let id = if id_val.is_int32() {
+            id_val.to_int32() as u64
+        } else if id_val.is_double() {
+            id_val.to_double() as u64
+        } else {
+            0
+        };
+        net::close_net_socket(id);
+    }
+    *vp = BooleanValue(true);
+    true
+}
+
+unsafe extern "C" fn native_net_poll_events(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let json = net::poll_net_events();
+    set_string_rval(cx, vp, &json);
+    true
+}
+
 impl Runtime {
     pub fn new(config: RuntimeConfig) -> Result<Self, CoreError> {
         tracing::debug!("Initializing SpiderMonkey JSEngine");
@@ -782,7 +1041,7 @@ impl Runtime {
                 let mut realm = AutoRealm::new_from_handle(cx, global.handle());
                 let realm_cx = &mut realm;
 
-                let native_funcs: [(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32); 28] = [
+                let native_funcs: [(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32); 38] = [
                     ("print", native_print, 1),
                     ("__kod_now", native_now, 0),
                     ("__kod_bench_noop", native_bench_noop, 0),
@@ -811,6 +1070,16 @@ impl Runtime {
                     ("__kod_crypto_random_bytes", native_crypto_random_bytes, 1),
                     ("__kod_crypto_random_uuid", native_crypto_random_uuid, 0),
                     ("__kod_tuner_get_metrics", native_tuner_get_metrics, 0),
+                    ("__kod_zlib_gzip", native_zlib_gzip, 1),
+                    ("__kod_zlib_gunzip", native_zlib_gunzip, 1),
+                    ("__kod_zlib_deflate", native_zlib_deflate, 1),
+                    ("__kod_zlib_inflate", native_zlib_inflate, 1),
+                    ("__kod_net_server_listen", native_net_server_listen, 2),
+                    ("__kod_net_server_close", native_net_server_close, 1),
+                    ("__kod_net_connect", native_net_connect, 2),
+                    ("__kod_net_write", native_net_write, 2),
+                    ("__kod_net_close", native_net_close, 1),
+                    ("__kod_net_poll_events", native_net_poll_events, 0),
                 ];
 
                 for (name, func, nargs) in native_funcs {
@@ -1019,19 +1288,73 @@ impl Runtime {
                         }}
                     }}
 
+                    if (typeof __kod_net_poll_events === 'function' && ((globalThis.__active_net_servers && globalThis.__active_net_servers.size > 0) || (globalThis.__active_net_sockets && globalThis.__active_net_sockets.size > 0))) {{
+                        const rawNet = __kod_net_poll_events();
+                        if (rawNet && rawNet !== '[]') {{
+                            try {{
+                                const netEvents = JSON.parse(rawNet);
+                                for (const ev of netEvents) {{
+                                    if (ev.type === 'connection') {{
+                                        const server = globalThis.__active_net_servers.get(ev.server_id);
+                                        if (server) {{
+                                            const netMod = globalThis.require ? globalThis.require('net') : null;
+                                            if (netMod) {{
+                                                const sock = new netMod.Socket({{
+                                                    socketId: ev.socket_id,
+                                                    remoteAddress: ev.remote_addr,
+                                                    remotePort: ev.remote_port
+                                                }});
+                                                server.emit('connection', sock);
+                                            }}
+                                        }}
+                                    }} else if (ev.type === 'connect') {{
+                                        const sock = globalThis.__active_net_sockets.get(ev.socket_id);
+                                        if (sock) {{
+                                            sock.connecting = false;
+                                            sock.emit('connect');
+                                        }}
+                                    }} else if (ev.type === 'data') {{
+                                        const sock = globalThis.__active_net_sockets.get(ev.socket_id);
+                                        if (sock) {{
+                                            const buf = typeof Buffer !== 'undefined' ? Buffer.from(ev.data_hex, 'hex') : ev.data_hex;
+                                            sock.bytesRead += buf.length;
+                                            sock.emit('data', buf);
+                                        }}
+                                    }} else if (ev.type === 'close') {{
+                                        const sock = globalThis.__active_net_sockets.get(ev.socket_id);
+                                        if (sock) {{
+                                            globalThis.__active_net_sockets.delete(ev.socket_id);
+                                            sock.emit('close');
+                                        }}
+                                    }} else if (ev.type === 'error') {{
+                                        const sock = globalThis.__active_net_sockets.get(ev.socket_id);
+                                        if (sock) {{
+                                            sock.emit('error', new Error(ev.error));
+                                        }}
+                                    }}
+                                }}
+                            }} catch (e) {{
+                                console.error('Net dispatch error:', e);
+                            }}
+                        }}
+                    }}
+
                     const hasTimers = __active_timers.size > 0;
                     const hasServers = globalThis.__kod_active_http_servers.size > 0;
                     const hasClients = globalThis.__pending_client_requests && globalThis.__pending_client_requests.size > 0;
+                    const hasNetServers = globalThis.__active_net_servers && globalThis.__active_net_servers.size > 0;
+                    const hasNetSockets = globalThis.__active_net_sockets && globalThis.__active_net_sockets.size > 0;
+                    const hasWork = hasServers || hasClients || hasNetServers || hasNetSockets;
 
-                    if (!hasTimers && !hasServers && !hasClients) return -1;
-                    if (!hasTimers && (hasServers || hasClients)) return 5;
+                    if (!hasTimers && !hasWork) return -1;
+                    if (!hasTimers && hasWork) return 5;
 
                     let minDelay = Infinity;
                     for (const timer of __active_timers.values()) {{
                         const d = timer.targetTime - now;
                         if (d < minDelay) minDelay = d;
                     }}
-                    return Math.max(0, Math.min(minDelay, (hasServers || hasClients) ? 5 : minDelay));
+                    return Math.max(0, Math.min(minDelay, hasWork ? 5 : minDelay));
                 }};
 
                 globalThis.__kod_builtin_path = {:?};
@@ -1042,9 +1365,11 @@ impl Runtime {
                 globalThis.__kod_builtin_os = {:?};
                 globalThis.__kod_builtin_http = {:?};
                 globalThis.__kod_builtin_crypto = {:?};
+                globalThis.__kod_builtin_zlib = {:?};
+                globalThis.__kod_builtin_net = {:?};
                 {}
                 "#,
-                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, CRYPTO_JS, LOADER_JS
+                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, CRYPTO_JS, ZLIB_JS, NET_JS, LOADER_JS
             );
             let prelude_opts = CompileOptionsWrapper::new(cx, CString::new("<prelude>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?, 1);
             let _ = evaluate_script(cx, global.handle(), &prelude, rval.handle_mut(), prelude_opts);
