@@ -20,6 +20,12 @@
     },
     isWorker: !!envObj.KOD_WORKER_CHILD,
     workerId: envObj.KOD_WORKER_ID !== undefined ? Number(envObj.KOD_WORKER_ID) : null,
+    nextTick: function(callback, ...args) {
+      if (typeof callback !== 'function') {
+        throw new TypeError('The "callback" argument must be of type function');
+      }
+      Promise.resolve().then(() => callback(...args));
+    },
     tuner: {
       getMetrics: () => {
         try {
@@ -29,6 +35,132 @@
         }
       }
     }
+  };
+
+  // WHATWG TextEncoder & TextDecoder
+  class TextEncoder {
+    get encoding() { return 'utf-8'; }
+    encode(input = '') {
+      const buf = global.Buffer ? global.Buffer.from(String(input), 'utf8') : new Uint8Array();
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
+    encodeInto(source, destination) {
+      const encoded = this.encode(source);
+      const written = Math.min(encoded.length, destination.length);
+      destination.set(encoded.subarray(0, written));
+      return { read: source.length, written };
+    }
+  }
+
+  class TextDecoder {
+    constructor(encoding = 'utf-8', options = {}) {
+      this._encoding = 'utf-8';
+      this.fatal = !!options.fatal;
+      this.ignoreBOM = !!options.ignoreBOM;
+    }
+    get encoding() { return this._encoding; }
+    decode(input, options = {}) {
+      if (!input) return '';
+      if (global.Buffer) {
+        if (global.Buffer.isBuffer(input)) return input.toString('utf8');
+        if (input instanceof Uint8Array || ArrayBuffer.isView(input)) {
+          return global.Buffer.from(input.buffer, input.byteOffset, input.byteLength).toString('utf8');
+        }
+        if (input instanceof ArrayBuffer) {
+          return global.Buffer.from(input).toString('utf8');
+        }
+      }
+      return String(input);
+    }
+  }
+
+  global.TextEncoder = TextEncoder;
+  global.TextDecoder = TextDecoder;
+
+  global.queueMicrotask = function(callback) {
+    if (typeof callback !== 'function') {
+      throw new TypeError('The "callback" argument must be of type function');
+    }
+    Promise.resolve().then(callback);
+  };
+
+  // V8 CallSite shim for Error.captureStackTrace and Error.prepareStackTrace
+  class CallSite {
+    constructor(fnName, file, line, col) {
+      this._fn = fnName || '';
+      this._file = file || '';
+      this._line = Number(line) || 0;
+      this._col = Number(col) || 0;
+    }
+    getFileName() { return this._file; }
+    getLineNumber() { return this._line; }
+    getColumnNumber() { return this._col; }
+    getFunctionName() { return this._fn; }
+    getMethodName() { return this._fn; }
+    getTypeName() { return null; }
+    isNative() { return false; }
+    isToplevel() { return false; }
+    isEval() { return false; }
+    toString() { return `${this._fn} (${this._file}:${this._line}:${this._col})`; }
+  }
+
+  function parseSpiderMonkeyStack(rawStack) {
+    if (typeof rawStack !== 'string') return [];
+    const lines = rawStack.split('\n');
+    const sites = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      const atIdx = trimmed.lastIndexOf('@');
+      let fn = '';
+      let loc = trimmed;
+      if (atIdx !== -1) {
+        fn = trimmed.slice(0, atIdx);
+        loc = trimmed.slice(atIdx + 1);
+      }
+      const lastColon = loc.lastIndexOf(':');
+      let col = 0;
+      let lineNum = 0;
+      let file = loc;
+      if (lastColon !== -1) {
+        col = loc.slice(lastColon + 1);
+        const secondColon = loc.lastIndexOf(':', lastColon - 1);
+        if (secondColon !== -1) {
+          lineNum = loc.slice(secondColon + 1, lastColon);
+          file = loc.slice(0, secondColon);
+        }
+      }
+      sites.push(new CallSite(fn, file, lineNum, col));
+    }
+    return sites;
+  }
+
+  if (typeof Error.stackTraceLimit === 'undefined') {
+    Error.stackTraceLimit = 10;
+  }
+
+  Error.captureStackTrace = function(targetObject, constructorOpt) {
+    const dummy = new Error();
+    let computedStack = null;
+
+    Object.defineProperty(targetObject, 'stack', {
+      configurable: true,
+      enumerable: false,
+      get() {
+        if (computedStack !== null) return computedStack;
+        let raw = dummy.stack;
+        if (typeof Error.prepareStackTrace === 'function') {
+          const sites = parseSpiderMonkeyStack(raw);
+          computedStack = Error.prepareStackTrace(targetObject, sites);
+          return computedStack;
+        }
+        computedStack = raw;
+        return computedStack;
+      },
+      set(val) {
+        computedStack = val;
+      }
+    });
   };
 
   // 2. Builtin modules table
@@ -222,7 +354,11 @@
     defineBuiltin('path', __kod_builtin_path);
   }
   if (typeof __kod_builtin_events === 'string') {
-    defineBuiltin('events', __kod_builtin_events);
+    const eventsMod = defineBuiltin('events', __kod_builtin_events);
+    if (eventsMod) {
+      Object.setPrototypeOf(global.process, eventsMod.prototype);
+      global.process._events = Object.create(null);
+    }
   }
   if (typeof __kod_builtin_fs === 'string') {
     defineBuiltin('fs', __kod_builtin_fs);
@@ -230,6 +366,8 @@
   if (typeof __kod_builtin_buffer === 'string') {
     const bufferMod = defineBuiltin('buffer', __kod_builtin_buffer);
     global.Buffer = bufferMod.Buffer;
+    global.btoa = (str) => bufferMod.Buffer.from(String(str), 'binary').toString('base64');
+    global.atob = (b64) => bufferMod.Buffer.from(String(b64), 'base64').toString('binary');
   }
   if (typeof __kod_builtin_util === 'string') {
     defineBuiltin('util', __kod_builtin_util);
@@ -254,6 +392,104 @@
   }
   if (typeof __kod_builtin_net === 'string') {
     defineBuiltin('net', __kod_builtin_net);
+  }
+  if (typeof __kod_builtin_url === 'string') {
+    const urlMod = defineBuiltin('url', __kod_builtin_url);
+    global.URL = urlMod.URL;
+    global.URLSearchParams = urlMod.URLSearchParams;
+  }
+  if (typeof __kod_builtin_string_decoder === 'string') {
+    defineBuiltin('string_decoder', __kod_builtin_string_decoder);
+  }
+  if (typeof __kod_builtin_querystring === 'string') {
+    defineBuiltin('querystring', __kod_builtin_querystring);
+  }
+  if (typeof __kod_builtin_tty === 'string') {
+    defineBuiltin('tty', __kod_builtin_tty);
+  }
+  if (typeof __kod_builtin_assert === 'string') {
+    defineBuiltin('assert', __kod_builtin_assert);
+  }
+  if (typeof __kod_builtin_diagnostics_channel === 'string') {
+    defineBuiltin('diagnostics_channel', __kod_builtin_diagnostics_channel);
+  }
+
+  const timersMod = {
+    setTimeout: global.setTimeout,
+    clearTimeout: global.clearTimeout,
+    setInterval: global.setInterval,
+    clearInterval: global.clearInterval,
+    setImmediate: global.setImmediate,
+    clearImmediate: global.clearImmediate,
+  };
+  builtins.set('timers', timersMod);
+  builtins.set('node:timers', timersMod);
+
+  const timersPromisesMod = {
+    setTimeout: (delay = 0, value) => new Promise(resolve => global.setTimeout(() => resolve(value), delay)),
+    setImmediate: (value) => new Promise(resolve => global.setImmediate(() => resolve(value))),
+    setInterval: async function*(delay = 0, value) {
+      while (true) {
+        await new Promise(resolve => global.setTimeout(resolve, delay));
+        yield value;
+      }
+    }
+  };
+  builtins.set('timers/promises', timersPromisesMod);
+  builtins.set('node:timers/promises', timersPromisesMod);
+
+  // Setup process.stdout, stderr, stdin as real Streams
+  const StreamModule = builtins.get('stream');
+  if (StreamModule) {
+    const stdoutStream = new StreamModule.Writable({
+      write(chunk, encoding, callback) {
+        if (global.Buffer && global.Buffer.isBuffer(chunk)) {
+          print(chunk.toString('utf8'));
+        } else {
+          print(String(chunk));
+        }
+        callback(null);
+      }
+    });
+    stdoutStream.isTTY = true;
+    stdoutStream.fd = 1;
+    stdoutStream._isStdio = true;
+
+    const stderrStream = new StreamModule.Writable({
+      write(chunk, encoding, callback) {
+        if (global.Buffer && global.Buffer.isBuffer(chunk)) {
+          print(chunk.toString('utf8'));
+        } else {
+          print(String(chunk));
+        }
+        callback(null);
+      }
+    });
+    stderrStream.isTTY = true;
+    stderrStream.fd = 2;
+    stderrStream._isStdio = true;
+
+    const stdinStream = new StreamModule.Readable({
+      read(size) {
+        if (typeof __kod_read_line === 'function') {
+          const line = __kod_read_line();
+          if (line === null) {
+            this.push(null);
+          } else {
+            this.push(line);
+          }
+        } else {
+          this.push(null);
+        }
+      }
+    });
+    stdinStream.isTTY = true;
+    stdinStream.fd = 0;
+    stdinStream._isStdio = true;
+
+    global.process.stdout = stdoutStream;
+    global.process.stderr = stderrStream;
+    global.process.stdin = stdinStream;
   }
 
   // Runner for CLI main entrypoint

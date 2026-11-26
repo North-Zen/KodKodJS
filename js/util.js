@@ -45,6 +45,50 @@ function promisify(orig) {
   return fn;
 }
 
+function inherits(ctor, superCtor) {
+  if (ctor === undefined || ctor === null)
+    throw new TypeError('The constructor to "inherits" must not be empty');
+  if (superCtor === undefined || superCtor === null)
+    throw new TypeError('The super constructor to "inherits" must not be empty');
+  if (superCtor.prototype === undefined)
+    throw new TypeError('The super constructor to "inherits" must have a prototype');
+
+  ctor.super_ = superCtor;
+  Object.setPrototypeOf(ctor.prototype, superCtor.prototype);
+}
+
+function deprecate(fn, msg, code) {
+  let warned = false;
+  return function deprecated(...args) {
+    if (!warned) {
+      warned = true;
+      if (code) {
+        console.warn(`[${code}] DeprecationWarning: ${msg}`);
+      } else {
+        console.warn(`DeprecationWarning: ${msg}`);
+      }
+    }
+    return fn.apply(this, args);
+  };
+}
+
+function callbackify(original) {
+  if (typeof original !== 'function') {
+    throw new TypeError('The "original" argument must be of type function');
+  }
+  return function(...args) {
+    const maybeCb = args[args.length - 1];
+    const cb = typeof maybeCb === 'function' ? args.pop() : null;
+    original.apply(this, args)
+      .then(res => {
+        if (cb) cb(null, res);
+      })
+      .catch(err => {
+        if (cb) cb(err);
+      });
+  };
+}
+
 const types = {
   isDate(v) { return Object.prototype.toString.call(v) === '[object Date]'; },
   isRegExp(v) { return Object.prototype.toString.call(v) === '[object RegExp]'; },
@@ -55,7 +99,12 @@ const types = {
 const util = {
   format,
   promisify,
+  inherits,
+  deprecate,
+  callbackify,
   types,
+  get TextEncoder() { return globalThis.TextEncoder; },
+  get TextDecoder() { return globalThis.TextDecoder; },
   inspect(obj) {
     if (typeof obj === 'string') return `'${obj}'`;
     if (typeof obj === 'object') {

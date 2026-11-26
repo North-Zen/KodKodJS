@@ -46,6 +46,12 @@ const ZLIB_JS: &str = include_str!("../../../js/zlib.js");
 const NET_JS: &str = include_str!("../../../js/net.js");
 const STREAM_JS: &str = include_str!("../../../js/stream.js");
 const DNS_JS: &str = include_str!("../../../js/dns.js");
+const URL_JS: &str = include_str!("../../../js/url.js");
+const STRING_DECODER_JS: &str = include_str!("../../../js/string_decoder.js");
+const QUERYSTRING_JS: &str = include_str!("../../../js/querystring.js");
+const TTY_JS: &str = include_str!("../../../js/tty.js");
+const ASSERT_JS: &str = include_str!("../../../js/assert.js");
+const DIAGNOSTICS_CHANNEL_JS: &str = include_str!("../../../js/diagnostics_channel.js");
 const LOADER_JS: &str = include_str!("../../../js/loader.js");
 
 #[derive(Error, Debug)]
@@ -1241,11 +1247,18 @@ impl Runtime {
             // Initialize standard JS environment prelude (console, performance, timers, loader, etc.)
             let prelude = format!(
                 r#"
+                const formatArg = (a) => {{
+                    if (a instanceof Error) return (a.name || 'Error') + ': ' + (a.message || '') + '\n' + (a.stack || '');
+                    if (typeof a === 'object' && a !== null) {{
+                        try {{ return JSON.stringify(a); }} catch (_) {{ return String(a); }}
+                    }}
+                    return a;
+                }};
                 globalThis.console = {{
-                    log: (...args) => print(...args),
-                    error: (...args) => print('[ERROR]', ...args),
-                    warn: (...args) => print('[WARN]', ...args),
-                    info: (...args) => print(...args)
+                    log: (...args) => print(...args.map(formatArg)),
+                    error: (...args) => print('[ERROR]', ...args.map(formatArg)),
+                    warn: (...args) => print('[WARN]', ...args.map(formatArg)),
+                    info: (...args) => print(...args.map(formatArg))
                 }};
                 globalThis.performance = {{ now: () => __kod_now() }};
 
@@ -1370,14 +1383,50 @@ impl Runtime {
                     globalThis.__kod_active_http_servers.delete(id);
                 }};
 
-                globalThis.setTimeout = (callback, delay = 0) => {{
+                globalThis.setTimeout = (callback, delay = 0, ...args) => {{
                     const id = ++__timer_counter;
                     const targetTime = __kod_now() + Math.max(0, Number(delay) || 0);
-                    __active_timers.set(id, {{ callback, targetTime }});
+                    __active_timers.set(id, {{ callback: () => callback(...args), targetTime }});
                     return id;
                 }};
 
                 globalThis.clearTimeout = (id) => {{
+                    __active_timers.delete(id);
+                }};
+
+                globalThis.setImmediate = (callback, ...args) => {{
+                    const id = ++__timer_counter;
+                    __active_timers.set(id, {{ callback: () => callback(...args), targetTime: 0 }});
+                    return id;
+                }};
+
+                globalThis.clearImmediate = (id) => {{
+                    __active_timers.delete(id);
+                }};
+
+                globalThis.setInterval = (callback, delay = 0, ...args) => {{
+                    const id = ++__timer_counter;
+                    const interval = Math.max(1, Number(delay) || 0);
+                    const runner = () => {{
+                        try {{
+                            callback(...args);
+                        }} finally {{
+                            if (__active_timers.has(id)) {{
+                                __active_timers.set(id, {{
+                                    callback: runner,
+                                    targetTime: __kod_now() + interval
+                                }});
+                            }}
+                        }}
+                    }};
+                    __active_timers.set(id, {{
+                        callback: runner,
+                        targetTime: __kod_now() + interval
+                    }});
+                    return id;
+                }};
+
+                globalThis.clearInterval = (id) => {{
                     __active_timers.delete(id);
                 }};
 
@@ -1510,9 +1559,15 @@ impl Runtime {
                 globalThis.__kod_builtin_net = {:?};
                 globalThis.__kod_builtin_stream = {:?};
                 globalThis.__kod_builtin_dns = {:?};
+                globalThis.__kod_builtin_url = {:?};
+                globalThis.__kod_builtin_string_decoder = {:?};
+                globalThis.__kod_builtin_querystring = {:?};
+                globalThis.__kod_builtin_tty = {:?};
+                globalThis.__kod_builtin_assert = {:?};
+                globalThis.__kod_builtin_diagnostics_channel = {:?};
                 {}
                 "#,
-                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, CRYPTO_JS, ZLIB_JS, NET_JS, STREAM_JS, DNS_JS, LOADER_JS
+                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, CRYPTO_JS, ZLIB_JS, NET_JS, STREAM_JS, DNS_JS, URL_JS, STRING_DECODER_JS, QUERYSTRING_JS, TTY_JS, ASSERT_JS, DIAGNOSTICS_CHANNEL_JS, LOADER_JS
             );
             let prelude_opts = CompileOptionsWrapper::new(cx, CString::new("<prelude>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?, 1);
             let _ = evaluate_script(cx, global.handle(), &prelude, rval.handle_mut(), prelude_opts);

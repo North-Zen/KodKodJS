@@ -346,6 +346,14 @@ const STATUS_CODES = {
   503: 'Service Unavailable'
 };
 
+const METHODS = [
+  'ACL', 'BIND', 'CHECKOUT', 'CONNECT', 'COPY', 'DELETE', 'GET', 'HEAD',
+  'LINK', 'LOCK', 'M-SEARCH', 'MERGE', 'MKACTIVITY', 'MKCALENDAR', 'MKCOL',
+  'MOVE', 'NOTIFY', 'OPTIONS', 'PATCH', 'POST', 'PROPFIND', 'PROPPATCH',
+  'PURGE', 'PUT', 'REBIND', 'REPORT', 'SEARCH', 'SOURCE', 'SUBSCRIBE',
+  'TRACE', 'UNBIND', 'UNLINK', 'UNLOCK', 'UNSUBSCRIBE'
+];
+
 const http = {
   Server,
   createServer,
@@ -354,6 +362,7 @@ const http = {
   ClientRequest,
   request,
   get,
+  METHODS,
   STATUS_CODES,
   default: {
     Server,
@@ -363,6 +372,7 @@ const http = {
     ClientRequest,
     request,
     get,
+    METHODS,
     STATUS_CODES
   }
 };

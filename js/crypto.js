@@ -18,16 +18,16 @@ class Hash {
     return this;
   }
 
-  digest(encoding = 'hex') {
+  digest(encoding) {
     const hex = typeof __kod_crypto_hash === 'function' ? __kod_crypto_hash(this.algorithm, this._data) : '';
+    if (!encoding) {
+      return Buffer.from(hex, 'hex');
+    }
     if (encoding === 'hex') {
       return hex;
     }
     const buf = Buffer.from(hex, 'hex');
-    if (encoding === 'binary') {
-      return buf.toString('utf8');
-    }
-    return buf;
+    return buf.toString(encoding);
   }
 }
 
