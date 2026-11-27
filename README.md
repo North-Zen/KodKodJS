@@ -4,7 +4,7 @@
 
 # KodKodJS
 
-KodKodJS is a JavaScript runtime built in Rust using Mozilla's SpiderMonkey (Firefox) engine, targeting Node.js compatibility with adaptive concurrency management.
+JavaScript Runtime powered by SpiderMonkey and Rust.
 
 ---
 
