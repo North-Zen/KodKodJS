@@ -12,6 +12,33 @@ enum Commands {
         #[arg(value_name = "PATH")]
         paths: Vec<PathBuf>,
     },
+    /// Bundle a JS/TS entry file and its dependencies into a single file
+    Build {
+        /// Entry JavaScript or TypeScript file
+        #[arg(value_name = "ENTRY")]
+        entry: PathBuf,
+        /// Write bundled output to a file (defaults to stdout)
+        #[arg(long, value_name = "FILE")]
+        outfile: Option<PathBuf>,
+        /// Write bundled output to a directory
+        #[arg(long, value_name = "DIR")]
+        outdir: Option<PathBuf>,
+        /// Minify the output bundle
+        #[arg(long, default_value_t = false)]
+        minify: bool,
+    },
+    /// Install dependencies from package.json
+    #[command(alias = "i")]
+    Install,
+    /// Add and install one or more npm packages
+    Add {
+        /// Package names (optionally with @version range)
+        #[arg(value_name = "PKG", required = true)]
+        packages: Vec<String>,
+        /// Save to devDependencies instead of dependencies
+        #[arg(long = "dev", short = 'D', default_value_t = false)]
+        dev: bool,
+    },
 }
 
 #[derive(Parser, Debug)]
@@ -294,8 +321,85 @@ fn main() -> anyhow::Result<()> {
         return run_master(worker_count);
     }
 
-    if let Some(Commands::Test { paths }) = &args.command {
-        return run_tests(paths);
+    match &args.command {
+        Some(Commands::Test { paths }) => {
+            return run_tests(paths);
+        }
+        Some(Commands::Build {
+            entry,
+            outfile,
+            outdir,
+            minify,
+        }) => {
+            let start = Instant::now();
+            let opts = kod_core::bundler::BundleOptions {
+                entry: entry.clone(),
+                outfile: outfile.clone(),
+                outdir: outdir.clone(),
+                minify: *minify,
+            };
+            match kod_core::bundler::build(&opts) {
+                Ok((code, Some(out_path))) => {
+                    eprintln!(
+                        "Bundled {} ({} bytes) in {:.2}ms",
+                        out_path.display(),
+                        code.len(),
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+                Ok((code, None)) => {
+                    print!("{}", code);
+                }
+                Err(e) => {
+                    eprintln!("Build failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        Some(Commands::Install) => {
+            let cwd = std::env::current_dir()?;
+            let start = Instant::now();
+            match kod_core::pkg::install_from_package_json(&cwd) {
+                Ok(installed) => {
+                    println!(
+                        "Installed {} package(s) in {:.2}ms",
+                        installed.len(),
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                    for (name, ver) in installed {
+                        println!("  + {}@{}", name, ver);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Install failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        Some(Commands::Add { packages, dev }) => {
+            let cwd = std::env::current_dir()?;
+            let start = Instant::now();
+            match kod_core::pkg::add_packages(&cwd, packages, *dev) {
+                Ok(installed) => {
+                    println!(
+                        "Added {} package(s) in {:.2}ms",
+                        installed.len(),
+                        start.elapsed().as_secs_f64() * 1000.0
+                    );
+                    for (name, ver) in installed {
+                        println!("  + {}@{}", name, ver);
+                    }
+                }
+                Err(e) => {
+                    eprintln!("Add failed: {}", e);
+                    std::process::exit(1);
+                }
+            }
+            return Ok(());
+        }
+        None => {}
     }
 
     tracing::debug!("Starting KodKodJS runtime (pid: {})", std::process::id());

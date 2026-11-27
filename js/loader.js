@@ -26,6 +26,25 @@
       }
       Promise.resolve().then(() => callback(...args));
     },
+    dlopen: function(module, filename) {
+      if (!module || typeof module !== 'object') {
+        throw new TypeError('module must be an object');
+      }
+      if (typeof filename !== 'string') {
+        throw new TypeError('filename must be a string');
+      }
+      if (!module.exports || typeof module.exports !== 'object') {
+        module.exports = {};
+      }
+      if (typeof __kod_dlopen !== 'function') {
+        throw new Error('Native addon loading (__kod_dlopen) is not available');
+      }
+      const res = __kod_dlopen(filename, module.exports);
+      if (res !== undefined && res !== null) {
+        module.exports = res;
+      }
+      return module.exports;
+    },
     tuner: {
       getMetrics: () => {
         try {
@@ -209,12 +228,13 @@
       const st = typeof __kod_stat_sync === 'function' ? JSON.parse(__kod_stat_sync(base) || '{}') : {};
       if (st.isFile) return base;
     }
-    // 2. Try .js, .ts, .tsx, .cts, .json
+    // 2. Try .js, .ts, .tsx, .cts, .json, .node
     if (__kod_file_exists(base + '.js')) return base + '.js';
     if (__kod_file_exists(base + '.ts')) return base + '.ts';
     if (__kod_file_exists(base + '.tsx')) return base + '.tsx';
     if (__kod_file_exists(base + '.cts')) return base + '.cts';
     if (__kod_file_exists(base + '.json')) return base + '.json';
+    if (__kod_file_exists(base + '.node')) return base + '.node';
 
     // 3. Try directory with package.json
     const pkgPath = base + '/package.json';
@@ -252,6 +272,7 @@
     if (__kod_file_exists(base + '/index.tsx')) return base + '/index.tsx';
     if (__kod_file_exists(base + '/index.cts')) return base + '/index.cts';
     if (__kod_file_exists(base + '/index.json')) return base + '/index.json';
+    if (__kod_file_exists(base + '/index.node')) return base + '/index.node';
 
     return null;
   }
@@ -299,6 +320,25 @@
       // Check cache
       if (moduleCache[finalPath]) {
         return moduleCache[finalPath].exports;
+      }
+
+      if (finalPath.endsWith('.node')) {
+        const module = {
+          exports: {},
+          id: finalPath,
+          filename: finalPath,
+          path: dirname(finalPath),
+          loaded: false
+        };
+        moduleCache[finalPath] = module;
+        try {
+          global.process.dlopen(module, finalPath);
+          module.loaded = true;
+          return module.exports;
+        } catch (err) {
+          delete moduleCache[finalPath];
+          throw err;
+        }
       }
 
       // Read file content
@@ -423,6 +463,9 @@
   }
   if (typeof __kod_builtin_net === 'string') {
     defineBuiltin('net', __kod_builtin_net);
+  }
+  if (typeof __kod_builtin_dgram === 'string') {
+    defineBuiltin('dgram', __kod_builtin_dgram);
   }
   if (typeof __kod_builtin_tls === 'string') {
     defineBuiltin('tls', __kod_builtin_tls);

@@ -37,6 +37,7 @@ const BUILTIN_MODULES: &[&str] = &[
     "zlib",
     "dns",
     "net",
+    "dgram",
     "tls",
     "https",
     "url",

@@ -267,9 +267,232 @@ function getRandomValues(typedArray) {
   return typedArray;
 }
 
+function toArrayBuffer(buf) {
+  const out = new Uint8Array(buf.length);
+  out.set(buf);
+  return out.buffer;
+}
+
+function normalizeHashName(alg) {
+  const raw = typeof alg === 'string' ? alg : (alg && alg.name ? String(alg.name) : '');
+  const upper = raw.toUpperCase();
+  if (upper === 'SHA-1' || upper === 'SHA1') return 'sha1';
+  if (upper === 'SHA-256' || upper === 'SHA256') return 'sha256';
+  if (upper === 'SHA-384' || upper === 'SHA384') return 'sha384';
+  if (upper === 'SHA-512' || upper === 'SHA512') return 'sha512';
+  throw new Error(`Unsupported digest algorithm: ${raw}`);
+}
+
+function normalizeAlgObj(alg) {
+  if (typeof alg === 'string') return { name: alg };
+  if (alg && typeof alg === 'object') return alg;
+  throw new TypeError('Algorithm must be a string or object');
+}
+
+class CryptoKey {
+  constructor(type, extractable, algorithm, usages, rawBytes) {
+    this.type = type;
+    this.extractable = Boolean(extractable);
+    this.algorithm = algorithm;
+    this.usages = Array.from(usages || []);
+    this._raw = rawBytes;
+  }
+}
+
+function aesCipherName(algName, keyBytesLen) {
+  const bits = keyBytesLen * 8;
+  if (algName === 'AES-GCM') {
+    if (bits !== 128 && bits !== 256) {
+      throw new Error(`Unsupported AES-GCM key length: ${bits} bits`);
+    }
+    return `aes-${bits}-gcm`;
+  }
+  if (algName === 'AES-CBC') {
+    if (bits !== 128 && bits !== 256) {
+      throw new Error(`Unsupported AES-CBC key length: ${bits} bits`);
+    }
+    return `aes-${bits}-cbc`;
+  }
+  throw new Error(`Unsupported cipher algorithm: ${algName}`);
+}
+
+const subtle = {
+  async digest(algorithm, data) {
+    const hashName = normalizeHashName(algorithm);
+    const dataHex = toHex(data);
+    const hex = typeof __kod_crypto_hash_hex === 'function'
+      ? __kod_crypto_hash_hex(hashName, dataHex)
+      : '';
+    return toArrayBuffer(Buffer.from(hex, 'hex'));
+  },
+
+  async importKey(format, keyData, algorithm, extractable, keyUsages) {
+    if (format !== 'raw') {
+      throw new Error(`Unsupported key format: ${format}`);
+    }
+    const alg = normalizeAlgObj(algorithm);
+    const name = String(alg.name).toUpperCase();
+    const rawBuf = toBuffer(keyData);
+    if (name === 'HMAC') {
+      const hashAlg = alg.hash ? normalizeAlgObj(alg.hash) : { name: 'SHA-256' };
+      return new CryptoKey(
+        'secret',
+        extractable,
+        { name: 'HMAC', hash: { name: String(hashAlg.name).toUpperCase() }, length: rawBuf.length * 8 },
+        keyUsages,
+        rawBuf
+      );
+    }
+    if (name === 'AES-GCM' || name === 'AES-CBC') {
+      return new CryptoKey(
+        'secret',
+        extractable,
+        { name, length: rawBuf.length * 8 },
+        keyUsages,
+        rawBuf
+      );
+    }
+    throw new Error(`Unsupported algorithm: ${alg.name}`);
+  },
+
+  async exportKey(format, key) {
+    if (format !== 'raw') {
+      throw new Error(`Unsupported key format: ${format}`);
+    }
+    if (!key || !key._raw) throw new TypeError('Invalid CryptoKey');
+    if (!key.extractable) throw new Error('Key is not extractable');
+    return toArrayBuffer(key._raw);
+  },
+
+  async generateKey(algorithm, extractable, keyUsages) {
+    const alg = normalizeAlgObj(algorithm);
+    const name = String(alg.name).toUpperCase();
+    if (name === 'HMAC') {
+      const hashAlg = alg.hash ? normalizeAlgObj(alg.hash) : { name: 'SHA-256' };
+      const byteLen = alg.length ? Math.ceil(Number(alg.length) / 8) : 32;
+      const rawBuf = randomBytes(byteLen);
+      return new CryptoKey(
+        'secret',
+        extractable,
+        { name: 'HMAC', hash: { name: String(hashAlg.name).toUpperCase() }, length: byteLen * 8 },
+        keyUsages,
+        rawBuf
+      );
+    }
+    if (name === 'AES-GCM' || name === 'AES-CBC') {
+      const bits = Number(alg.length) || 256;
+      const rawBuf = randomBytes(bits / 8);
+      return new CryptoKey(
+        'secret',
+        extractable,
+        { name, length: bits },
+        keyUsages,
+        rawBuf
+      );
+    }
+    throw new Error(`Unsupported algorithm: ${alg.name}`);
+  },
+
+  async sign(algorithm, key, data) {
+    const alg = normalizeAlgObj(algorithm);
+    const name = String(alg.name).toUpperCase();
+    if (name !== 'HMAC') {
+      throw new Error(`Unsupported sign algorithm: ${alg.name}`);
+    }
+    if (!key || !key._raw) throw new TypeError('Invalid CryptoKey');
+    const hashName = normalizeHashName(key.algorithm && key.algorithm.hash ? key.algorithm.hash : 'SHA-256');
+    const mac = createHmac(hashName, key._raw).update(toBuffer(data)).digest();
+    return toArrayBuffer(mac);
+  },
+
+  async verify(algorithm, key, signature, data) {
+    const alg = normalizeAlgObj(algorithm);
+    const name = String(alg.name).toUpperCase();
+    if (name !== 'HMAC') {
+      throw new Error(`Unsupported verify algorithm: ${alg.name}`);
+    }
+    if (!key || !key._raw) throw new TypeError('Invalid CryptoKey');
+    const hashName = normalizeHashName(key.algorithm && key.algorithm.hash ? key.algorithm.hash : 'SHA-256');
+    const expected = createHmac(hashName, key._raw).update(toBuffer(data)).digest();
+    const sigBuf = toBuffer(signature);
+    if (expected.length !== sigBuf.length) return false;
+    return timingSafeEqual(expected, sigBuf);
+  },
+
+  async encrypt(algorithm, key, data) {
+    const alg = normalizeAlgObj(algorithm);
+    const name = String(alg.name).toUpperCase();
+    if (!key || !key._raw) throw new TypeError('Invalid CryptoKey');
+    if (typeof __kod_crypto_cipher !== 'function') {
+      throw new Error('Native cipher is not available');
+    }
+    const cipherName = aesCipherName(name, key._raw.length);
+    const ivHex = toHex(alg.iv);
+    const dataHex = toHex(data);
+    const aadHex = alg.additionalData ? toHex(alg.additionalData) : '';
+    const res = JSON.parse(__kod_crypto_cipher(
+      cipherName,
+      key._raw.toString('hex'),
+      ivHex,
+      dataHex,
+      aadHex,
+      '',
+      true
+    ));
+    if (!res.ok) throw new Error(res.error || 'Encryption failed');
+    const ct = Buffer.from(res.data_hex || '', 'hex');
+    if (name === 'AES-GCM') {
+      const tagLenBytes = alg.tagLength ? Number(alg.tagLength) / 8 : 16;
+      const tag = Buffer.from(res.tag_hex || '', 'hex').slice(0, tagLenBytes);
+      return toArrayBuffer(Buffer.concat([ct, tag]));
+    }
+    return toArrayBuffer(ct);
+  },
+
+  async decrypt(algorithm, key, data) {
+    const alg = normalizeAlgObj(algorithm);
+    const name = String(alg.name).toUpperCase();
+    if (!key || !key._raw) throw new TypeError('Invalid CryptoKey');
+    if (typeof __kod_crypto_cipher !== 'function') {
+      throw new Error('Native cipher is not available');
+    }
+    const cipherName = aesCipherName(name, key._raw.length);
+    const ivHex = toHex(alg.iv);
+    const aadHex = alg.additionalData ? toHex(alg.additionalData) : '';
+    const fullBuf = toBuffer(data);
+
+    let ctHex;
+    let tagHex = '';
+    if (name === 'AES-GCM') {
+      const tagLenBytes = alg.tagLength ? Number(alg.tagLength) / 8 : 16;
+      if (fullBuf.length < tagLenBytes) {
+        throw new Error('Ciphertext shorter than authentication tag');
+      }
+      ctHex = fullBuf.slice(0, fullBuf.length - tagLenBytes).toString('hex');
+      tagHex = fullBuf.slice(fullBuf.length - tagLenBytes).toString('hex');
+    } else {
+      ctHex = fullBuf.toString('hex');
+    }
+
+    const res = JSON.parse(__kod_crypto_cipher(
+      cipherName,
+      key._raw.toString('hex'),
+      ivHex,
+      ctHex,
+      aadHex,
+      tagHex,
+      false
+    ));
+    if (!res.ok) throw new Error(res.error || 'Decryption failed');
+    return toArrayBuffer(Buffer.from(res.data_hex || '', 'hex'));
+  },
+};
+
 const webcrypto = {
   getRandomValues,
-  randomUUID
+  randomUUID,
+  subtle,
+  CryptoKey,
 };
 
 const crypto = {
@@ -283,6 +506,7 @@ const crypto = {
   createCipheriv,
   createDecipheriv,
   getRandomValues,
+  subtle,
   webcrypto,
 };
 crypto.default = crypto;

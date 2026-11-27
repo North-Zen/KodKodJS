@@ -470,13 +470,52 @@ pub fn send_client_request(
     });
 }
 
-async fn execute_client_request(
+#[derive(Clone, Debug)]
+pub struct HttpClientBytesResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub headers: HashMap<String, String>,
+    pub body: Vec<u8>,
+}
+
+pub async fn execute_client_request_bytes(
     method: &str,
     url_str: &str,
     custom_headers: HashMap<String, String>,
     body: Option<String>,
     reject_unauthorized: bool,
-) -> Result<HttpClientResponseItem, String> {
+) -> Result<HttpClientBytesResponse, String> {
+    let mut current_url = url_str.to_string();
+    for _ in 0..=5 {
+        let resp = execute_single_request_bytes(
+            method,
+            &current_url,
+            &custom_headers,
+            &body,
+            reject_unauthorized,
+        )
+        .await?;
+
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(location) = resp.headers.get("location") {
+                if location.starts_with("http://") || location.starts_with("https://") {
+                    current_url = location.clone();
+                    continue;
+                }
+            }
+        }
+        return Ok(resp);
+    }
+    Err(format!("Too many redirects fetching {}", url_str))
+}
+
+async fn execute_single_request_bytes(
+    method: &str,
+    url_str: &str,
+    custom_headers: &HashMap<String, String>,
+    body: &Option<String>,
+    reject_unauthorized: bool,
+) -> Result<HttpClientBytesResponse, String> {
     let (is_https, url_without_scheme) = if let Some(stripped) = url_str.strip_prefix("https://") {
         (true, stripped)
     } else if let Some(stripped) = url_str.strip_prefix("http://") {
@@ -515,11 +554,31 @@ async fn execute_client_request(
             .connect(server_name, tcp_stream)
             .await
             .map_err(|e| format!("TLS handshake error {}: {}", addr, e))?;
-        perform_http_exchange(&mut tls_stream, method, host, path, &custom_headers, &body).await
+        perform_http_exchange(&mut tls_stream, method, host, path, custom_headers, body).await
     } else {
         let mut tcp_stream = tcp_stream;
-        perform_http_exchange(&mut tcp_stream, method, host, path, &custom_headers, &body).await
+        perform_http_exchange(&mut tcp_stream, method, host, path, custom_headers, body).await
     }
+}
+
+async fn execute_client_request(
+    method: &str,
+    url_str: &str,
+    custom_headers: HashMap<String, String>,
+    body: Option<String>,
+    reject_unauthorized: bool,
+) -> Result<HttpClientResponseItem, String> {
+    let resp =
+        execute_client_request_bytes(method, url_str, custom_headers, body, reject_unauthorized)
+            .await?;
+    Ok(HttpClientResponseItem {
+        id: 0,
+        status: resp.status,
+        status_text: resp.status_text,
+        headers: resp.headers,
+        body: String::from_utf8_lossy(&resp.body).to_string(),
+        error: None,
+    })
 }
 
 async fn perform_http_exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
@@ -529,7 +588,7 @@ async fn perform_http_exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     path: &str,
     custom_headers: &HashMap<String, String>,
     body: &Option<String>,
-) -> Result<HttpClientResponseItem, String> {
+) -> Result<HttpClientBytesResponse, String> {
     let mut req_wire = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: KodKodJS/0.1.0\r\nConnection: close\r\n",
         method, path, host
@@ -595,27 +654,25 @@ async fn perform_http_exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     }
 
     let raw_body = &buf[body_start..];
-    let body_str = if resp_headers
+    let body_bytes = if resp_headers
         .get("transfer-encoding")
         .map(|v| v.to_lowercase().contains("chunked"))
         .unwrap_or(false)
     {
-        decode_chunked_body(raw_body)
+        decode_chunked_bytes(raw_body)
     } else {
-        String::from_utf8_lossy(raw_body).to_string()
+        raw_body.to_vec()
     };
 
-    Ok(HttpClientResponseItem {
-        id: 0,
+    Ok(HttpClientBytesResponse {
         status: status_code,
         status_text,
         headers: resp_headers,
-        body: body_str,
-        error: None,
+        body: body_bytes,
     })
 }
 
-fn decode_chunked_body(raw: &[u8]) -> String {
+fn decode_chunked_bytes(raw: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < raw.len() {
@@ -635,7 +692,7 @@ fn decode_chunked_body(raw: &[u8]) -> String {
         out.extend_from_slice(&raw[pos..end]);
         pos = end + 2; // skip trailing \r\n
     }
-    String::from_utf8_lossy(&out).to_string()
+    out
 }
 
 pub fn poll_client_responses() -> String {

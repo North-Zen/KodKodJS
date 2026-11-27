@@ -43,6 +43,8 @@ pub mod crypto;
 pub mod ws;
 pub mod http;
 pub mod net;
+pub mod dgram;
+pub mod napi;
 pub mod tls;
 pub mod zlib;
 pub mod dns;
@@ -51,6 +53,8 @@ pub mod esm;
 pub mod ts;
 pub mod worker;
 pub mod sqlite;
+pub mod bundler;
+pub mod pkg;
 
 const PATH_JS: &str = include_str!("../../../js/path.js");
 const EVENTS_JS: &str = include_str!("../../../js/events.js");
@@ -63,6 +67,7 @@ const HTTPS_JS: &str = include_str!("../../../js/https.js");
 const CRYPTO_JS: &str = include_str!("../../../js/crypto.js");
 const ZLIB_JS: &str = include_str!("../../../js/zlib.js");
 const NET_JS: &str = include_str!("../../../js/net.js");
+const DGRAM_JS: &str = include_str!("../../../js/dgram.js");
 const TLS_JS: &str = include_str!("../../../js/tls.js");
 const STREAM_JS: &str = include_str!("../../../js/stream.js");
 const DNS_JS: &str = include_str!("../../../js/dns.js");
@@ -1617,6 +1622,159 @@ unsafe extern "C" fn native_net_poll_events(
     true
 }
 
+unsafe extern "C" fn native_dlopen(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ < 2 {
+        let msg = CString::new("dlopen requires (filename, exports)").unwrap();
+        jsapi::JS_ReportErrorASCII(cx, b"%s\0".as_ptr() as *const _, msg.as_ptr());
+        return false;
+    }
+    let filename_val = *args.argv_.add(0);
+    let exports_val = *args.argv_.add(1);
+    if !filename_val.is_string() || !exports_val.is_object() {
+        let msg = CString::new("dlopen requires (string, object)").unwrap();
+        jsapi::JS_ReportErrorASCII(cx, b"%s\0".as_ptr() as *const _, msg.as_ptr());
+        return false;
+    }
+    let Some(cx_non_null) = NonNull::new(cx) else {
+        return false;
+    };
+    let cx_wrapped = JSContext::from_ptr(cx_non_null);
+    let filename = jsstr_to_string(&cx_wrapped, NonNull::new(filename_val.to_string()).unwrap());
+    let exports_obj = exports_val.to_object();
+
+    match napi::dlopen_node_addon(cx, &filename, exports_obj) {
+        Ok(res_val) => {
+            *vp = res_val;
+            true
+        }
+        Err(err) => {
+            if !jsapi::JS_IsExceptionPending(cx) {
+                let c_err = CString::new(err).unwrap_or_else(|_| CString::new("dlopen failed").unwrap());
+                jsapi::JS_ReportErrorASCII(cx, b"%s\0".as_ptr() as *const _, c_err.as_ptr());
+            }
+            false
+        }
+    }
+}
+
+unsafe extern "C" fn native_dgram_create(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let mut type_str = "udp4".to_string();
+    if args.argc_ >= 1 {
+        let arg0 = *args.argv_.add(0);
+        if arg0.is_string() {
+            if let Some(cx_non_null) = NonNull::new(cx) {
+                let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                type_str = jsstr_to_string(&cx_wrapped, NonNull::new(arg0.to_string()).unwrap());
+            }
+        }
+    }
+    let id = dgram::dgram_create(&type_str);
+    *vp = DoubleValue(id as f64);
+    true
+}
+
+unsafe extern "C" fn native_dgram_bind(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 3 {
+        let id = (*args.argv_.add(0)).to_number() as u64;
+        let port = (*args.argv_.add(1)).to_number() as u16;
+        let host_val = *args.argv_.add(2);
+        if host_val.is_string() {
+            if let Some(cx_non_null) = NonNull::new(cx) {
+                let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                let host = jsstr_to_string(&cx_wrapped, NonNull::new(host_val.to_string()).unwrap());
+                let res = dgram::dgram_bind(id, port, &host);
+                set_string_rval(cx, vp, &res);
+                return true;
+            }
+        }
+    }
+    set_string_rval(cx, vp, r#"{"ok":false,"error":"Invalid arguments"}"#);
+    true
+}
+
+unsafe extern "C" fn native_dgram_send(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 4 {
+        let id = (*args.argv_.add(0)).to_number() as u64;
+        let hex_val = *args.argv_.add(1);
+        let port = (*args.argv_.add(2)).to_number() as u16;
+        let host_val = *args.argv_.add(3);
+        if hex_val.is_string() && host_val.is_string() {
+            if let Some(cx_non_null) = NonNull::new(cx) {
+                let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                let data_hex = jsstr_to_string(&cx_wrapped, NonNull::new(hex_val.to_string()).unwrap());
+                let host = jsstr_to_string(&cx_wrapped, NonNull::new(host_val.to_string()).unwrap());
+                let res = dgram::dgram_send(id, &data_hex, port, &host);
+                set_string_rval(cx, vp, &res);
+                return true;
+            }
+        }
+    }
+    set_string_rval(cx, vp, r#"{"ok":false,"error":"Invalid arguments"}"#);
+    true
+}
+
+unsafe extern "C" fn native_dgram_address(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let id = (*args.argv_.add(0)).to_number() as u64;
+        let res = dgram::dgram_address(id);
+        set_string_rval(cx, vp, &res);
+        return true;
+    }
+    set_string_rval(cx, vp, r#"{"ok":false,"error":"Invalid arguments"}"#);
+    true
+}
+
+unsafe extern "C" fn native_dgram_close(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let ok = if args.argc_ >= 1 {
+        let id = (*args.argv_.add(0)).to_number() as u64;
+        dgram::dgram_close(id)
+    } else {
+        false
+    };
+    *vp = BooleanValue(ok);
+    true
+}
+
+unsafe extern "C" fn native_dgram_poll_events(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let json = dgram::dgram_poll_events();
+    set_string_rval(cx, vp, &json);
+    true
+}
+
 unsafe extern "C" fn native_tls_connect(
     cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,
@@ -2282,6 +2440,13 @@ impl Runtime {
                     ("__kod_net_write", native_net_write, 2),
                     ("__kod_net_close", native_net_close, 1),
                     ("__kod_net_poll_events", native_net_poll_events, 0),
+                    ("__kod_dlopen", native_dlopen, 2),
+                    ("__kod_dgram_create", native_dgram_create, 1),
+                    ("__kod_dgram_bind", native_dgram_bind, 3),
+                    ("__kod_dgram_send", native_dgram_send, 4),
+                    ("__kod_dgram_address", native_dgram_address, 1),
+                    ("__kod_dgram_close", native_dgram_close, 1),
+                    ("__kod_dgram_poll_events", native_dgram_poll_events, 0),
                     ("__kod_tls_connect", native_tls_connect, 3),
                     ("__kod_tls_write", native_tls_write, 2),
                     ("__kod_tls_close", native_tls_close, 1),
@@ -2507,6 +2672,26 @@ impl Runtime {
                         }}
                     }}
 
+                    if (typeof __kod_dgram_poll_events === 'function' && globalThis.__active_dgram_sockets && globalThis.__active_dgram_sockets.size > 0) {{
+                        const rawDgram = __kod_dgram_poll_events();
+                        if (rawDgram && rawDgram !== '[]') {{
+                            try {{
+                                const dgramEvents = JSON.parse(rawDgram);
+                                for (const ev of dgramEvents) {{
+                                    if (ev.type === 'message') {{
+                                        const sock = globalThis.__active_dgram_sockets.get(ev.id);
+                                        if (sock && !sock._closed) {{
+                                            const buf = typeof Buffer !== 'undefined' ? Buffer.from(ev.data_hex, 'hex') : ev.data_hex;
+                                            sock.emit('message', buf, ev.rinfo);
+                                        }}
+                                    }}
+                                }}
+                            }} catch (e) {{
+                                console.error('Dgram dispatch error:', e);
+                            }}
+                        }}
+                    }}
+
                     if (typeof __kod_tls_poll_events === 'function' && ((globalThis.__active_tls_servers && globalThis.__active_tls_servers.size > 0) || (globalThis.__active_tls_sockets && globalThis.__active_tls_sockets.size > 0))) {{
                         const rawTls = __kod_tls_poll_events();
                         if (rawTls && rawTls !== '[]') {{
@@ -2722,7 +2907,16 @@ impl Runtime {
                         globalThis.__kod_worker_parent_port.listenerCount('message') > 0 &&
                         !(typeof __kod_worker_is_terminated === 'function' && __kod_worker_is_terminated())
                     );
-                    return hasServers || hasClients || hasNetServers || hasNetSockets || hasTlsServers || hasTlsSockets || hasWsSockets || hasWsServers || hasChildren || hasWorkers || hasParentPort;
+                    let hasDgramSockets = false;
+                    if (globalThis.__active_dgram_sockets && globalThis.__active_dgram_sockets.size > 0) {{
+                        for (const d of globalThis.__active_dgram_sockets.values()) {{
+                            if (d._ref !== false && !d._closed) {{
+                                hasDgramSockets = true;
+                                break;
+                            }}
+                        }}
+                    }}
+                    return hasServers || hasClients || hasNetServers || hasNetSockets || hasDgramSockets || hasTlsServers || hasTlsSockets || hasWsSockets || hasWsServers || hasChildren || hasWorkers || hasParentPort;
                 }}
 
                 globalThis.__kod_has_pending_work = () => !(typeof __kod_worker_is_terminated === 'function' && __kod_worker_is_terminated()) && (__active_timers.size > 0 || __kod_has_async_work());
@@ -2738,6 +2932,7 @@ impl Runtime {
                 globalThis.__kod_builtin_crypto = {:?};
                 globalThis.__kod_builtin_zlib = {:?};
                 globalThis.__kod_builtin_net = {:?};
+                globalThis.__kod_builtin_dgram = {:?};
                 globalThis.__kod_builtin_tls = {:?};
                 globalThis.__kod_builtin_stream = {:?};
                 globalThis.__kod_builtin_dns = {:?};
@@ -2776,7 +2971,7 @@ impl Runtime {
                   return JSON.stringify(keys);
                 }};
                 "#,
-                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, HTTPS_JS, CRYPTO_JS, ZLIB_JS, NET_JS, TLS_JS, STREAM_JS, DNS_JS, URL_JS, STRING_DECODER_JS, QUERYSTRING_JS, TTY_JS, ASSERT_JS, DIAGNOSTICS_CHANNEL_JS, CHILD_PROCESS_JS, ASYNC_HOOKS_JS, TEST_RUNNER_JS, STREAMS_WEB_JS, WEB_JS, WEBSOCKET_JS, WORKER_THREADS_JS, SQLITE_JS, PERF_HOOKS_JS, READLINE_JS, VM_JS, LOADER_JS
+                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, HTTPS_JS, CRYPTO_JS, ZLIB_JS, NET_JS, DGRAM_JS, TLS_JS, STREAM_JS, DNS_JS, URL_JS, STRING_DECODER_JS, QUERYSTRING_JS, TTY_JS, ASSERT_JS, DIAGNOSTICS_CHANNEL_JS, CHILD_PROCESS_JS, ASYNC_HOOKS_JS, TEST_RUNNER_JS, STREAMS_WEB_JS, WEB_JS, WEBSOCKET_JS, WORKER_THREADS_JS, SQLITE_JS, PERF_HOOKS_JS, READLINE_JS, VM_JS, LOADER_JS
             );
             let prelude_opts = CompileOptionsWrapper::new(cx, CString::new("<prelude>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?, 1);
             let _ = evaluate_script(cx, global.handle(), &prelude, rval.handle_mut(), prelude_opts);

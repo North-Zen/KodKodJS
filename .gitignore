@@ -27,3 +27,4 @@ __pycache__/
 .DS_Store
 benchmarks/mock_salt.txt
 examples/stream_test_*
+*.node
