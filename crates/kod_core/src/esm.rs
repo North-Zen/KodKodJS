@@ -147,7 +147,14 @@ fn is_nearest_package_type_module(path: &Path) -> bool {
 /// Convert a filesystem path to a canonical `file:///...` URL.
 pub fn path_to_file_url(path: &Path) -> String {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let s = canonical.to_string_lossy();
+    let mut s = canonical.to_string_lossy().to_string();
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            s = stripped.to_string();
+        }
+        s = s.replace('\\', "/");
+    }
     if s.starts_with('/') {
         format!("file://{}", s)
     } else {
@@ -158,7 +165,17 @@ pub fn path_to_file_url(path: &Path) -> String {
 /// Convert a `file:///...` URL back to a `PathBuf`.
 pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
-    let decoded = percent_decode(rest);
+    let mut decoded = percent_decode(rest);
+    #[cfg(windows)]
+    {
+        if decoded.starts_with('/')
+            && decoded.as_bytes().get(2) == Some(&b':')
+            && decoded.as_bytes().get(1).map(|b| b.is_ascii_alphabetic()).unwrap_or(false)
+        {
+            decoded = decoded[1..].to_string();
+        }
+        decoded = decoded.replace('/', "\\");
+    }
     Some(PathBuf::from(decoded))
 }
 
