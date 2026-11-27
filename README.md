@@ -71,9 +71,12 @@ cargo build --release
 
 ---
 
-## Research & Design Specifications
+## Runtime Capabilities & Design
 
-Comprehensive research documentation, design rationales, hypothesis falsification plans (H1–H6), and evaluation criteria are maintained in the **ARCHMAGE** knowledge repository (`codedhims/Atelier/RND/KodKodJS/README.md`).
+- **Module & Language Support**: CommonJS (`require`, `node_modules`, `exports`), ES Modules (`.mjs`, `"type": "module"`, `import.meta.url`, dynamic `import()`, top-level `await`), and native TypeScript/JSX (`.ts`, `.tsx`, `.mts`, `.cts` via `oxc`).
+- **Node.js & Native Addons**: Core `node:*` modules (`fs`, `path`, `events`, `buffer`, `http`, `https`, `tls`, `net`, `dgram`, `http2`, `dns`, `crypto`, `zlib`, `stream`, `url`, `child_process`, `worker_threads`, `cluster`, `async_hooks`/`AsyncLocalStorage`, `vm`, `readline`, `perf_hooks`) plus N-API `.node` addon loading (`process.dlopen`).
+- **Web / WinterTC & Built-in Tooling**: `fetch`, `WebSocket`, `AbortController`, `Headers`/`Request`/`Response`, `FormData`, `Blob`/`File`, WHATWG Streams, `crypto.subtle`, `bun:sqlite`/`node:sqlite`, `kod test`, `kod build`, and `kod install` / `kod add`.
+- **Concurrency & Resource Control**: Isolated threadpools per workload class (I/O, CPU, DNS), `SO_REUSEPORT` multi-worker clustering (`--workers [N|auto]`), cgroup-aware heap limits, and event-loop lag load shedding (HTTP 503).
 
 ---
 
