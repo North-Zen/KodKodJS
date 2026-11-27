@@ -147,6 +147,7 @@ fn is_nearest_package_type_module(path: &Path) -> bool {
 /// Convert a filesystem path to a canonical `file:///...` URL.
 pub fn path_to_file_url(path: &Path) -> String {
     let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[allow(unused_mut)]
     let mut s = canonical.to_string_lossy().to_string();
     #[cfg(windows)]
     {
@@ -165,6 +166,7 @@ pub fn path_to_file_url(path: &Path) -> String {
 /// Convert a `file:///...` URL back to a `PathBuf`.
 pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
+    #[allow(unused_mut)]
     let mut decoded = percent_decode(rest);
     #[cfg(windows)]
     {
@@ -682,8 +684,13 @@ pub unsafe extern "C" fn module_load_hook(
                 Ok(src) => {
                     let path_str = path.to_string_lossy();
                     let final_src = if crate::ts::is_typescript_file(&path_str) {
-                        match crate::ts::transpile_ts(&src, &path_str) {
-                            Ok(js) => js,
+                        match crate::ts::transpile_ts_with_map(&src, &path_str) {
+                            Ok((js, map_opt)) => {
+                                if let Some(map_json) = map_opt {
+                                    crate::ts::register_source_map(&canonical_url, &map_json);
+                                }
+                                js
+                            }
                             Err(e) => {
                                 report_js_error(raw_cx, &e);
                                 let _ = FinishLoadingImportedModuleFailedWithPendingException(

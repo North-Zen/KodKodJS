@@ -1,8 +1,13 @@
-// Built-in node:http2 implementation for KodKodJS (bridged over http/https)
+// Built-in node:http2 implementation for KodKodJS (backed by Rust `h2` crate)
 const EventEmitter = require('events');
-const http = require('http');
-const https = require('https');
 const { Buffer } = require('node:buffer');
+
+if (!globalThis.__active_h2_servers) {
+  globalThis.__active_h2_servers = new Map();
+}
+if (!globalThis.__active_h2_sessions) {
+  globalThis.__active_h2_sessions = new Map();
+}
 
 const constants = {
   NGHTTP2_NO_ERROR: 0x0,
@@ -46,121 +51,117 @@ const constants = {
 
 const sensitiveHeaders = Symbol('nodejs.http2.sensitiveHeaders');
 
+function toPemString(val) {
+  if (!val) return '';
+  if (Buffer.isBuffer(val)) return val.toString('utf8');
+  return String(val);
+}
+
 class Http2ServerRequest extends EventEmitter {
-  constructor(req, stream) {
+  constructor(item, stream) {
     super();
-    this._req = req;
     this.stream = stream;
     this.httpVersion = '2.0';
     this.httpVersionMajor = 2;
     this.httpVersionMinor = 0;
-    this.method = req.method || 'GET';
-    this.url = req.url || '/';
+    this.method = item.method || 'GET';
+    this.url = item.url || '/';
     this.headers = Object.assign({
       ':method': this.method,
       ':path': this.url,
-      ':scheme': 'http',
-    }, req.headers || {});
-    this.rawHeaders = req.rawHeaders || [];
-    this.socket = req.socket;
+      ':scheme': item.scheme || 'http',
+    }, item.headers || {});
+    this.rawHeaders = [];
+    for (const [k, v] of Object.entries(this.headers)) {
+      this.rawHeaders.push(k, v);
+    }
+    this.socket = {
+      remoteAddress: '127.0.0.1',
+      remotePort: 0,
+      encrypted: item.scheme === 'https',
+    };
     this.complete = false;
+    this._encoding = null;
+    this._bodyBuf = item.body_base64 ? Buffer.from(item.body_base64, 'base64') : Buffer.alloc(0);
 
-    req.on('data', (chunk) => this.emit('data', chunk));
-    req.on('end', () => {
+    queueMicrotask(() => {
+      if (this._bodyBuf.length > 0) {
+        const chunk = this._encoding ? this._bodyBuf.toString(this._encoding) : this._bodyBuf;
+        this.emit('data', chunk);
+        this.stream.emit('data', chunk);
+      }
       this.complete = true;
       this.emit('end');
+      this.stream.emit('end');
     });
-    req.on('error', (err) => this.emit('error', err));
   }
 
   setEncoding(enc) {
-    if (typeof this._req.setEncoding === 'function') {
-      this._req.setEncoding(enc);
-    }
+    this._encoding = enc;
     return this;
-  }
-}
-
-class Http2ServerResponse extends EventEmitter {
-  constructor(res, stream) {
-    super();
-    this._res = res;
-    this.stream = stream;
-    this.statusCode = 200;
-    this.headersSent = false;
-    this.finished = false;
-  }
-
-  setHeader(name, value) {
-    this._res.setHeader(name, value);
-    return this;
-  }
-
-  getHeader(name) {
-    return this._res.getHeader(name);
-  }
-
-  removeHeader(name) {
-    this._res.removeHeader(name);
-  }
-
-  writeHead(statusCode, statusMessage, headers) {
-    if (typeof statusMessage === 'object' && statusMessage !== null) {
-      headers = statusMessage;
-      statusMessage = undefined;
-    }
-    this.statusCode = statusCode;
-    this.headersSent = true;
-    return this._res.writeHead(statusCode, statusMessage, headers);
-  }
-
-  write(chunk, encoding, callback) {
-    this.headersSent = true;
-    return this._res.write(chunk, encoding, callback);
-  }
-
-  end(data, encoding, callback) {
-    this.headersSent = true;
-    this.finished = true;
-    const ret = this._res.end(data, encoding, callback);
-    this.emit('finish');
-    return ret;
   }
 }
 
 class ServerHttp2Stream extends EventEmitter {
-  constructor(req, res) {
+  constructor(streamId) {
     super();
-    this._req = req;
-    this._res = res;
-    this.id = 1;
+    this.id = streamId;
     this.closed = false;
     this.headersSent = false;
-
-    req.on('data', (chunk) => this.emit('data', chunk));
-    req.on('end', () => this.emit('end'));
-    req.on('error', (err) => this.emit('error', err));
+    this._status = 200;
+    this._headers = {};
+    this._chunks = [];
+    this._responded = false;
   }
 
   respond(headers = {}) {
-    const status = Number(headers[':status'] || 200);
-    const outHeaders = {};
+    this._status = Number(headers[':status'] || 200);
     for (const [k, v] of Object.entries(headers)) {
       if (!k.startsWith(':')) {
-        outHeaders[k] = v;
+        this._headers[k.toLowerCase()] = String(v);
       }
     }
     this.headersSent = true;
-    this._res.writeHead(status, outHeaders);
   }
 
-  write(chunk, encoding, callback) {
-    return this._res.write(chunk, encoding, callback);
+  write(chunk) {
+    if (chunk !== null && chunk !== undefined) {
+      this._chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(String(chunk)));
+    }
+    return true;
   }
 
   end(data, encoding, callback) {
-    this.closed = true;
-    return this._res.end(data, encoding, callback);
+    if (typeof data === 'function') {
+      callback = data;
+      data = null;
+    } else if (typeof encoding === 'function') {
+      callback = encoding;
+      encoding = null;
+    }
+    if (data !== null && data !== undefined) {
+      this._chunks.push(
+        Buffer.isBuffer(data)
+          ? data
+          : Buffer.from(String(data), typeof encoding === 'string' ? encoding : 'utf8')
+      );
+    }
+    if (!this._responded) {
+      this._responded = true;
+      this.closed = true;
+      this.headersSent = true;
+      const bodyBuf = this._chunks.length > 0 ? Buffer.concat(this._chunks) : Buffer.alloc(0);
+      __kod_h2_respond(
+        this.id,
+        this._status,
+        JSON.stringify(this._headers),
+        bodyBuf.toString('base64')
+      );
+      this.emit('finish');
+      this.emit('close');
+    }
+    if (typeof callback === 'function') callback();
+    return this;
   }
 
   close(_code, cb) {
@@ -170,43 +171,130 @@ class ServerHttp2Stream extends EventEmitter {
   }
 }
 
-function attachHttp2Bridge(server, options, requestListener, isSecure) {
-  const emitter = server;
-  if (typeof requestListener === 'function') {
-    emitter.on('request', requestListener);
+class Http2ServerResponse extends EventEmitter {
+  constructor(stream) {
+    super();
+    this.stream = stream;
+    this.statusCode = 200;
+    this.headersSent = false;
+    this.finished = false;
+    this._headers = {};
   }
 
-  const baseServer = isSecure
-    ? https.createServer(options || {})
-    : http.createServer();
+  setHeader(name, value) {
+    this._headers[String(name).toLowerCase()] = String(value);
+    return this;
+  }
 
-  baseServer.on('request', (req, res) => {
-    const stream = new ServerHttp2Stream(req, res);
-    const h2Req = new Http2ServerRequest(req, stream);
-    const h2Res = new Http2ServerResponse(res, stream);
-    emitter.emit('stream', stream, h2Req.headers, 0);
-    emitter.emit('request', h2Req, h2Res);
-  });
+  getHeader(name) {
+    return this._headers[String(name).toLowerCase()];
+  }
 
-  baseServer.on('listening', () => emitter.emit('listening'));
-  baseServer.on('error', (err) => emitter.emit('error', err));
-  baseServer.on('close', () => emitter.emit('close'));
+  removeHeader(name) {
+    delete this._headers[String(name).toLowerCase()];
+  }
 
-  emitter._baseServer = baseServer;
-  emitter.listen = (...args) => {
-    baseServer.listen(...args);
-    return emitter;
+  writeHead(statusCode, statusMessage, headers) {
+    if (typeof statusMessage === 'object' && statusMessage !== null) {
+      headers = statusMessage;
+      statusMessage = undefined;
+    }
+    this.statusCode = statusCode;
+    if (headers && typeof headers === 'object') {
+      for (const [k, v] of Object.entries(headers)) {
+        this.setHeader(k, v);
+      }
+    }
+    this.headersSent = true;
+    return this;
+  }
+
+  write(chunk) {
+    this.headersSent = true;
+    return this.stream.write(chunk);
+  }
+
+  end(data, encoding, callback) {
+    this.headersSent = true;
+    this.finished = true;
+    this.stream._status = this.statusCode;
+    for (const [k, v] of Object.entries(this._headers)) {
+      this.stream._headers[k] = v;
+    }
+    const ret = this.stream.end(data, encoding, callback);
+    this.emit('finish');
+    return ret;
+  }
+}
+
+function attachHttp2Server(server, options, requestListener, isSecure) {
+  server._options = options || {};
+  server._isSecure = isSecure;
+  server._serverId = null;
+  server._port = 0;
+  server._host = '127.0.0.1';
+
+  if (typeof requestListener === 'function') {
+    server.on('request', requestListener);
+  }
+
+  server._handleRequest = (item) => {
+    const stream = new ServerHttp2Stream(item.stream_id);
+    const h2Req = new Http2ServerRequest(item, stream);
+    const h2Res = new Http2ServerResponse(stream);
+    server.emit('stream', stream, h2Req.headers, 0);
+    server.emit('request', h2Req, h2Res);
   };
-  emitter.close = (cb) => {
-    baseServer.close(cb);
-    return emitter;
+
+  server.listen = (...args) => {
+    let port = 0;
+    let host = '127.0.0.1';
+    let cb = null;
+    for (const arg of args) {
+      if (typeof arg === 'number') port = arg;
+      else if (typeof arg === 'string') host = arg;
+      else if (typeof arg === 'function') cb = arg;
+    }
+    if (typeof cb === 'function') {
+      server.once('listening', cb);
+    }
+
+    const certPem = isSecure ? toPemString(server._options.cert) : '';
+    const keyPem = isSecure ? toPemString(server._options.key) : '';
+    const raw = __kod_h2_listen(port, host, certPem, keyPem);
+    const parsed = JSON.parse(raw);
+    if (parsed.error) {
+      setTimeout(() => server.emit('error', new Error(parsed.error)), 0);
+      return server;
+    }
+
+    server._serverId = parsed.id;
+    server._port = parsed.port;
+    server._host = host || '127.0.0.1';
+    globalThis.__active_h2_servers.set(server._serverId, server);
+    setTimeout(() => server.emit('listening'), 0);
+    return server;
   };
-  emitter.address = () => (typeof baseServer.address === 'function' ? baseServer.address() : null);
-  emitter.setTimeout = (ms, cb) => {
-    if (typeof baseServer.setTimeout === 'function') baseServer.setTimeout(ms, cb);
-    return emitter;
+
+  server.close = (cb) => {
+    if (typeof cb === 'function') {
+      server.once('close', cb);
+    }
+    if (server._serverId !== null) {
+      __kod_h2_close_server(server._serverId);
+      globalThis.__active_h2_servers.delete(server._serverId);
+      server._serverId = null;
+    }
+    setTimeout(() => server.emit('close'), 0);
+    return server;
   };
-  return emitter;
+
+  server.address = () => {
+    if (server._serverId === null) return null;
+    return { address: server._host, family: 'IPv4', port: server._port };
+  };
+
+  server.setTimeout = (_ms, _cb) => server;
 }
 
 class Http2Server extends EventEmitter {
@@ -216,7 +304,7 @@ class Http2Server extends EventEmitter {
       requestListener = options;
       options = {};
     }
-    attachHttp2Bridge(this, options, requestListener, false);
+    attachHttp2Server(this, options, requestListener, false);
   }
 }
 
@@ -227,19 +315,19 @@ class Http2SecureServer extends EventEmitter {
       requestListener = options;
       options = {};
     }
-    attachHttp2Bridge(this, options, requestListener, true);
+    attachHttp2Server(this, options, requestListener, true);
   }
 }
 
 class ClientHttp2Stream extends EventEmitter {
-  constructor(session, authority, headers = {}) {
+  constructor(session, headers = {}) {
     super();
     this.session = session;
-    this.authority = authority;
     this.requestHeaders = headers;
     this.closed = false;
     this._chunks = [];
     this._encoding = null;
+    this._streamId = null;
   }
 
   setEncoding(enc) {
@@ -258,50 +346,29 @@ class ClientHttp2Stream extends EventEmitter {
     if (chunk !== null && chunk !== undefined && typeof chunk !== 'function') {
       this.write(chunk);
     }
-    const method = (this.requestHeaders[':method'] || 'GET').toUpperCase();
-    const path = this.requestHeaders[':path'] || '/';
+    const method = String(this.requestHeaders[':method'] || 'GET').toUpperCase();
+    const path = String(this.requestHeaders[':path'] || '/');
     const cleanHeaders = {};
     for (const [k, v] of Object.entries(this.requestHeaders)) {
       if (!k.startsWith(':')) {
-        cleanHeaders[k] = v;
+        cleanHeaders[k.toLowerCase()] = String(v);
       }
     }
-
-    const base = this.authority.replace(/\/$/, '');
-    const targetUrl = `${base}${path.startsWith('/') ? path : '/' + path}`;
-    const bodyBuf = this._chunks.length > 0 ? Buffer.concat(this._chunks) : undefined;
-    const isHttps = targetUrl.startsWith('https://');
-    const transport = isHttps ? https : http;
-
-    const req = transport.request(targetUrl, {
+    const bodyBuf = this._chunks.length > 0 ? Buffer.concat(this._chunks) : Buffer.alloc(0);
+    const raw = __kod_h2_request(
+      this.session._sessionId,
       method,
-      headers: cleanHeaders,
-      rejectUnauthorized: this.session.options.rejectUnauthorized,
-    }, (res) => {
-      const respHeaders = Object.assign({ ':status': res.statusCode }, res.headers || {});
-      this.emit('response', respHeaders, 0);
-      res.on('data', (d) => {
-        if (this._encoding) {
-          this.emit('data', Buffer.from(d).toString(this._encoding));
-        } else {
-          this.emit('data', d);
-        }
-      });
-      res.on('end', () => {
-        this.closed = true;
-        this.emit('end');
-        this.emit('close');
-      });
-    });
-
-    req.on('error', (err) => {
-      this.emit('error', err);
-    });
-
-    if (bodyBuf && bodyBuf.length > 0) {
-      req.write(bodyBuf);
+      path,
+      JSON.stringify(cleanHeaders),
+      bodyBuf.toString('base64')
+    );
+    const parsed = JSON.parse(raw);
+    if (parsed.error) {
+      setTimeout(() => this.emit('error', new Error(parsed.error)), 0);
+      return this;
     }
-    req.end();
+    this._streamId = parsed.stream_id;
+    this.session._streams.set(this._streamId, this);
     return this;
   }
 
@@ -319,30 +386,83 @@ class ClientHttp2Session extends EventEmitter {
     this.options = options || {};
     this.closed = false;
     this.destroyed = false;
+    this._streams = new Map();
+    this._sessionId = null;
 
-    setTimeout(() => {
-      if (!this.closed && !this.destroyed) {
-        this.emit('connect', this);
+    const rejectUnauthorized = this.options.rejectUnauthorized !== false;
+    const raw = __kod_h2_connect(authority, rejectUnauthorized);
+    const parsed = JSON.parse(raw);
+    if (parsed.error) {
+      setTimeout(() => this.emit('error', new Error(parsed.error)), 0);
+      return;
+    }
+    this._sessionId = parsed.id;
+    globalThis.__active_h2_sessions.set(this._sessionId, this);
+  }
+
+  _handleEvent(ev) {
+    if (ev.type === 'connect') {
+      this.emit('connect', this);
+    } else if (ev.type === 'session_error') {
+      this.emit('error', new Error(ev.error));
+    } else if (ev.type === 'close') {
+      globalThis.__active_h2_sessions.delete(this._sessionId);
+      this.closed = true;
+      this.emit('close');
+    } else if (ev.type === 'response') {
+      const stream = this._streams.get(ev.stream_id);
+      if (stream) {
+        const respHeaders = Object.assign({ ':status': ev.status }, ev.headers || {});
+        stream.emit('response', respHeaders, 0);
       }
-    }, 0);
+    } else if (ev.type === 'data') {
+      const stream = this._streams.get(ev.stream_id);
+      if (stream) {
+        const buf = Buffer.from(ev.data_base64, 'base64');
+        if (stream._encoding) {
+          stream.emit('data', buf.toString(stream._encoding));
+        } else {
+          stream.emit('data', buf);
+        }
+      }
+    } else if (ev.type === 'end') {
+      const stream = this._streams.get(ev.stream_id);
+      if (stream) {
+        this._streams.delete(ev.stream_id);
+        stream.closed = true;
+        stream.emit('end');
+        stream.emit('close');
+      }
+    } else if (ev.type === 'stream_error') {
+      const stream = this._streams.get(ev.stream_id);
+      if (stream) {
+        this._streams.delete(ev.stream_id);
+        stream.emit('error', new Error(ev.error));
+      }
+    }
   }
 
   request(headers = {}) {
-    return new ClientHttp2Stream(this, this.authority, headers);
+    return new ClientHttp2Stream(this, headers);
   }
 
   close(callback) {
-    this.closed = true;
-    setTimeout(() => {
-      this.emit('close');
-      if (typeof callback === 'function') callback();
-    }, 0);
+    if (typeof callback === 'function') {
+      if (this.closed) {
+        setTimeout(callback, 0);
+      } else {
+        this.once('close', callback);
+      }
+    }
+    if (!this.closed && this._sessionId !== null) {
+      this.closed = true;
+      __kod_h2_close(this._sessionId);
+    }
   }
 
   destroy() {
     this.destroyed = true;
-    this.closed = true;
-    this.emit('close');
+    this.close();
   }
 }
 

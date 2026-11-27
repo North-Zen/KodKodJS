@@ -101,4 +101,55 @@ describe('Milestone 5: node:cluster & node:http2', () => {
     expect(parsed.httpVersion).toBe('2.0');
     expect(parsed.echo).toBe('ping-http2');
   });
+
+  it('node:http2 multiplexed concurrent streams on single session', async () => {
+    const server = http2.createServer((req, res) => {
+      const delayMs = req.url === '/slow' ? 40 : 5;
+      setTimeout(() => {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ path: req.url, httpVersion: req.httpVersion }));
+      }, delayMs);
+    });
+
+    const port = 18924;
+    await new Promise<void>((resolve) => {
+      server.listen(port, '127.0.0.1', () => resolve());
+    });
+
+    const client = http2.connect(`http://127.0.0.1:${port}`);
+    const paths = ['/slow', '/fast-1', '/fast-2', '/fast-3', '/fast-4'];
+
+    const results = await Promise.all(
+      paths.map(
+        (p) =>
+          new Promise<{ path: string; status: number; body: any }>((resolve, reject) => {
+            const stream = client.request({ ':method': 'GET', ':path': p });
+            let status = 0;
+            let body = '';
+            stream.on('response', (headers) => {
+              status = Number(headers[':status']);
+            });
+            stream.setEncoding('utf8');
+            stream.on('data', (chunk) => {
+              body += chunk;
+            });
+            stream.on('end', () => {
+              resolve({ path: p, status, body: JSON.parse(body) });
+            });
+            stream.on('error', reject);
+            stream.end();
+          })
+      )
+    );
+
+    await new Promise<void>((resolve) => client.close(() => resolve()));
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+
+    expect(results.length).toBe(5);
+    for (let i = 0; i < paths.length; i++) {
+      expect(results[i].status).toBe(200);
+      expect(results[i].body.path).toBe(paths[i]);
+      expect(results[i].body.httpVersion).toBe('2.0');
+    }
+  });
 });

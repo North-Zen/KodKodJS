@@ -104,12 +104,28 @@
   };
 
   // V8 CallSite shim for Error.captureStackTrace and Error.prepareStackTrace
+  function resolveMappedLocation(file, line, col) {
+    if (file && line > 0 && typeof __kod_resolve_ts_location === 'function') {
+      const mapped = __kod_resolve_ts_location(file, line, col || 1);
+      if (mapped) {
+        const colon = mapped.indexOf(':');
+        if (colon !== -1) {
+          return [Number(mapped.slice(0, colon)) || line, Number(mapped.slice(colon + 1)) || col];
+        }
+      }
+    }
+    return [line, col];
+  }
+
   class CallSite {
     constructor(fnName, file, line, col) {
       this._fn = fnName || '';
       this._file = file || '';
-      this._line = Number(line) || 0;
-      this._col = Number(col) || 0;
+      const ln = Number(line) || 0;
+      const cl = Number(col) || 0;
+      const [mappedLine, mappedCol] = resolveMappedLocation(this._file, ln, cl);
+      this._line = mappedLine;
+      this._col = mappedCol;
     }
     getFileName() { return this._file; }
     getLineNumber() { return this._line; }
@@ -154,6 +170,51 @@
     return sites;
   }
 
+  const origStackDesc = Object.getOwnPropertyDescriptor(Error.prototype, 'stack');
+  function mapStackString(raw) {
+    if (typeof raw !== 'string' || typeof __kod_resolve_ts_location !== 'function') return raw;
+    return raw.split('\n').map((line) => {
+      const atIdx = line.lastIndexOf('@');
+      if (atIdx === -1) return line;
+      const fn = line.slice(0, atIdx);
+      const loc = line.slice(atIdx + 1);
+      const lastColon = loc.lastIndexOf(':');
+      if (lastColon === -1) return line;
+      const secondColon = loc.lastIndexOf(':', lastColon - 1);
+      if (secondColon === -1) return line;
+      const file = loc.slice(0, secondColon);
+      const lineNum = Number(loc.slice(secondColon + 1, lastColon));
+      const colNum = Number(loc.slice(lastColon + 1));
+      if (!file || !(lineNum > 0)) return line;
+      const mapped = __kod_resolve_ts_location(file, lineNum, colNum || 1);
+      if (!mapped) return line;
+      return `${fn}@${file}:${mapped}`;
+    }).join('\n');
+  }
+
+  if (origStackDesc && typeof origStackDesc.get === 'function') {
+    Object.defineProperty(Error.prototype, 'stack', {
+      configurable: true,
+      enumerable: false,
+      get() {
+        const raw = origStackDesc.get.call(this);
+        return mapStackString(raw);
+      },
+      set(val) {
+        if (typeof origStackDesc.set === 'function') {
+          origStackDesc.set.call(this, val);
+        } else {
+          Object.defineProperty(this, 'stack', {
+            value: val,
+            writable: true,
+            configurable: true,
+            enumerable: false,
+          });
+        }
+      }
+    });
+  }
+
   if (typeof Error.stackTraceLimit === 'undefined') {
     Error.stackTraceLimit = 10;
   }
@@ -167,13 +228,15 @@
       enumerable: false,
       get() {
         if (computedStack !== null) return computedStack;
-        let raw = dummy.stack;
         if (typeof Error.prepareStackTrace === 'function') {
-          const sites = parseSpiderMonkeyStack(raw);
+          const rawUnmapped = origStackDesc && typeof origStackDesc.get === 'function'
+            ? origStackDesc.get.call(dummy)
+            : dummy.stack;
+          const sites = parseSpiderMonkeyStack(rawUnmapped);
           computedStack = Error.prepareStackTrace(targetObject, sites);
           return computedStack;
         }
-        computedStack = raw;
+        computedStack = dummy.stack;
         return computedStack;
       },
       set(val) {

@@ -1,0 +1,9 @@
+{
+  "lockfileVersion": 1,
+  "packages": {
+    "hono": {
+      "version": "4.13.23",
+      "resolved": "https://registry.npmjs.org/hono/-/hono-4.13.23.tgz"
+    }
+  }
+}

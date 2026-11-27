@@ -442,24 +442,28 @@ function normalizeBodyToBuffer(body) {
 
 class BodyMixin {
   constructor(bodyInput) {
-    this._bodyBuffer = normalizeBodyToBuffer(bodyInput);
+    if (bodyInput && typeof bodyInput.getReader === 'function') {
+      this._bodyBuffer = null;
+      this._bodyStream = bodyInput;
+    } else {
+      this._bodyBuffer = normalizeBodyToBuffer(bodyInput);
+      this._bodyStream = null;
+    }
     this.bodyUsed = false;
-    this._bodyStream = null;
   }
 
   get body() {
+    if (this._bodyStream) return this._bodyStream;
     if (this._bodyBuffer === null) return null;
-    if (!this._bodyStream) {
-      const buf = this._bodyBuffer;
-      this._bodyStream = new ReadableStream({
-        start(controller) {
-          if (buf.length > 0) {
-            controller.enqueue(new Uint8Array(buf));
-          }
-          controller.close();
+    const buf = this._bodyBuffer;
+    this._bodyStream = new ReadableStream({
+      start(controller) {
+        if (buf.length > 0) {
+          controller.enqueue(new Uint8Array(buf));
         }
-      });
-    }
+        controller.close();
+      }
+    });
     return this._bodyStream;
   }
 
@@ -468,6 +472,27 @@ class BodyMixin {
       return Promise.reject(new TypeError('Body has already been consumed'));
     }
     this.bodyUsed = true;
+    if (this._bodyStream) {
+      const reader = this._bodyStream.getReader();
+      const chunks = [];
+      const pump = () =>
+        reader.read().then(({ done, value }) => {
+          if (done) {
+            return chunks.length > 0 ? Buffer.concat(chunks) : Buffer.alloc(0);
+          }
+          if (value !== undefined && value !== null) {
+            chunks.push(
+              Buffer.isBuffer(value)
+                ? value
+                : value instanceof Uint8Array
+                  ? Buffer.from(value)
+                  : Buffer.from(String(value), 'utf8')
+            );
+          }
+          return pump();
+        });
+      return pump();
+    }
     return Promise.resolve(this._bodyBuffer || Buffer.alloc(0));
   }
 
@@ -519,10 +544,16 @@ class Request extends BodyMixin {
     if (this.bodyUsed) {
       throw new TypeError('Cannot clone a Request whose body is already used');
     }
+    let clonedBody = this._bodyBuffer ? Buffer.from(this._bodyBuffer) : undefined;
+    if (this._bodyStream && typeof this._bodyStream.tee === 'function') {
+      const [s1, s2] = this._bodyStream.tee();
+      this._bodyStream = s1;
+      clonedBody = s2;
+    }
     return new Request(this.url, {
       method: this.method,
       headers: new Headers(this.headers),
-      body: this._bodyBuffer ? Buffer.from(this._bodyBuffer) : undefined,
+      body: clonedBody,
       signal: this.signal
     });
   }
@@ -550,7 +581,13 @@ class Response extends BodyMixin {
     if (this.bodyUsed) {
       throw new TypeError('Cannot clone a Response whose body is already used');
     }
-    return new Response(this._bodyBuffer ? Buffer.from(this._bodyBuffer) : null, {
+    let clonedBody = this._bodyBuffer ? Buffer.from(this._bodyBuffer) : null;
+    if (this._bodyStream && typeof this._bodyStream.tee === 'function') {
+      const [s1, s2] = this._bodyStream.tee();
+      this._bodyStream = s1;
+      clonedBody = s2;
+    }
+    return new Response(clonedBody, {
       status: this.status,
       statusText: this.statusText,
       headers: new Headers(this.headers),

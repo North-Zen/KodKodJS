@@ -61,24 +61,41 @@ impl ServerCertVerifier for NoCertificateVerification {
 }
 
 pub fn build_client_config(reject_unauthorized: bool) -> Arc<ClientConfig> {
+    build_client_config_alpn(reject_unauthorized, Vec::new())
+}
+
+pub fn build_client_config_alpn(
+    reject_unauthorized: bool,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Arc<ClientConfig> {
     ensure_crypto_provider();
-    if !reject_unauthorized {
-        let cfg = ClientConfig::builder()
+    let mut cfg = if !reject_unauthorized {
+        ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
-            .with_no_client_auth();
-        Arc::new(cfg)
+            .with_no_client_auth()
     } else {
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        let cfg = ClientConfig::builder()
+        ClientConfig::builder()
             .with_root_certificates(root_store)
-            .with_no_client_auth();
-        Arc::new(cfg)
+            .with_no_client_auth()
+    };
+    if !alpn_protocols.is_empty() {
+        cfg.alpn_protocols = alpn_protocols;
     }
+    Arc::new(cfg)
 }
 
 pub fn build_server_config(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>, String> {
+    build_server_config_alpn(cert_pem, key_pem, Vec::new())
+}
+
+pub fn build_server_config_alpn(
+    cert_pem: &str,
+    key_pem: &str,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<Arc<ServerConfig>, String> {
     ensure_crypto_provider();
     let certs: Vec<CertificateDer<'static>> =
         rustls_pemfile::certs(&mut BufReader::new(cert_pem.as_bytes()))
@@ -93,10 +110,13 @@ pub fn build_server_config(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerCo
             .map_err(|e| format!("Failed to parse private key PEM: {}", e))?
             .ok_or_else(|| "No private key found in key PEM".to_string())?;
 
-    let cfg = ServerConfig::builder()
+    let mut cfg = ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(certs, key)
         .map_err(|e| format!("Failed to build TLS ServerConfig: {}", e))?;
+    if !alpn_protocols.is_empty() {
+        cfg.alpn_protocols = alpn_protocols;
+    }
 
     Ok(Arc::new(cfg))
 }

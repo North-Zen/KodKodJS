@@ -1,8 +1,9 @@
 use clap::{Parser, Subcommand};
 use kod_core::{Runtime, RuntimeConfig};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 #[derive(Subcommand, Debug)]
 enum Commands {
@@ -11,6 +12,9 @@ enum Commands {
         /// Files or directories to search for tests (defaults to ".")
         #[arg(value_name = "PATH")]
         paths: Vec<PathBuf>,
+        /// Watch for file changes and re-run tests automatically
+        #[arg(long, default_value_t = false)]
+        watch: bool,
     },
     /// Bundle a JS/TS entry file and its dependencies into a single file
     Build {
@@ -75,6 +79,10 @@ struct Cli {
     /// Number of worker processes (e.g. --workers 4 or --workers auto)
     #[arg(long, value_name = "COUNT", num_args = 0..=1, default_missing_value = "auto")]
     workers: Option<String>,
+
+    /// Watch for file changes and restart automatically
+    #[arg(long, default_value_t = false)]
+    watch: bool,
 }
 
 fn load_env_file(path: &Path) -> std::io::Result<()> {
@@ -299,10 +307,178 @@ fn run_tests(paths: &[PathBuf]) -> anyhow::Result<()> {
     Ok(())
 }
 
+const WATCH_EXTENSIONS: &[&str] = &["js", "ts", "tsx", "mts", "cts", "mjs", "cjs", "json"];
+const WATCH_SKIP_DIRS: &[&str] = &["node_modules", "target", ".git", "dist"];
+
+fn is_watched_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            let lower = e.to_ascii_lowercase();
+            WATCH_EXTENSIONS.contains(&lower.as_str())
+        })
+        .unwrap_or(false)
+}
+
+fn collect_dir_mtimes(dir: &Path, out: &mut HashMap<PathBuf, SystemTime>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if path.is_dir() {
+            if WATCH_SKIP_DIRS.contains(&name_str.as_ref()) || name_str.starts_with('.') {
+                continue;
+            }
+            collect_dir_mtimes(&path, out);
+        } else if path.is_file() && is_watched_file(&path) {
+            if let Ok(mtime) = entry.metadata().and_then(|m| m.modified()) {
+                out.insert(path, mtime);
+            }
+        }
+    }
+}
+
+fn collect_watched_mtimes(roots: &[PathBuf]) -> HashMap<PathBuf, SystemTime> {
+    let mut out = HashMap::new();
+    for root in roots {
+        if root.is_file() {
+            if let Ok(mtime) = fs::metadata(root).and_then(|m| m.modified()) {
+                out.insert(root.clone(), mtime);
+            }
+        } else if root.is_dir() {
+            collect_dir_mtimes(root, &mut out);
+        }
+    }
+    out
+}
+
+fn detect_mtime_change(
+    prev: &HashMap<PathBuf, SystemTime>,
+    curr: &HashMap<PathBuf, SystemTime>,
+) -> Option<PathBuf> {
+    for (path, mtime) in curr {
+        match prev.get(path) {
+            Some(old_mtime) if old_mtime == mtime => {}
+            _ => return Some(path.clone()),
+        }
+    }
+    for path in prev.keys() {
+        if !curr.contains_key(path) {
+            return Some(path.clone());
+        }
+    }
+    None
+}
+
+fn run_watch_loop(watch_roots: Vec<PathBuf>, child_args: Vec<String>) -> anyhow::Result<()> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+
+    rt.block_on(async move {
+        let exe = std::env::current_exe()?;
+        let mut mtimes = collect_watched_mtimes(&watch_roots);
+
+        let mut child = tokio::process::Command::new(&exe)
+            .args(&child_args)
+            .spawn()?;
+        let mut child_exited = false;
+
+        let mut ticker = tokio::time::interval(Duration::from_millis(250));
+        ticker.tick().await;
+
+        #[cfg(unix)]
+        let mut term_signal =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+
+        loop {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    if !child_exited {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                    break;
+                }
+                _ = async {
+                    #[cfg(unix)]
+                    {
+                        term_signal.recv().await;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    if !child_exited {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                    }
+                    break;
+                }
+                _ = child.wait(), if !child_exited => {
+                    child_exited = true;
+                }
+                _ = ticker.tick() => {
+                    let new_mtimes = collect_watched_mtimes(&watch_roots);
+                    if let Some(changed) = detect_mtime_change(&mtimes, &new_mtimes) {
+                        mtimes = new_mtimes;
+                        println!("[kod] File changed: {}, restarting...", changed.display());
+                        if !child_exited {
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                        }
+                        child = tokio::process::Command::new(&exe)
+                            .args(&child_args)
+                            .spawn()?;
+                        child_exited = false;
+                    }
+                }
+            }
+        }
+
+        Ok(())
+    })
+}
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
     let args = Cli::parse();
+
+    if let Some(Commands::Test { paths, watch: true }) = &args.command {
+        let watch_roots = if paths.is_empty() {
+            vec![PathBuf::from(".")]
+        } else {
+            paths.clone()
+        };
+        let child_args: Vec<String> = std::env::args()
+            .skip(1)
+            .filter(|a| a != "--watch")
+            .collect();
+        return run_watch_loop(watch_roots, child_args);
+    }
+
+    if args.watch && args.command.is_none() {
+        let Some(script_path) = &args.script else {
+            eprintln!("--watch requires a script path (e.g. `kod --watch app.ts`)");
+            std::process::exit(1);
+        };
+        let watch_dir = script_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        let watch_roots = vec![watch_dir, script_path.clone()];
+        let child_args: Vec<String> = std::env::args()
+            .skip(1)
+            .filter(|a| a != "--watch")
+            .collect();
+        return run_watch_loop(watch_roots, child_args);
+    }
 
     // 1. Handle .env loading
     if let Some(env_path) = &args.env_file {
@@ -322,7 +498,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     match &args.command {
-        Some(Commands::Test { paths }) => {
+        Some(Commands::Test { paths, .. }) => {
             return run_tests(paths);
         }
         Some(Commands::Build {

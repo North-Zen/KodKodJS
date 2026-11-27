@@ -1,17 +1,18 @@
 {
-  "name": "framework_test",
-  "version": "1.0.0",
+  "author": "",
+  "dependencies": {
+    "express": "^5.3.0",
+    "hono": "^4.13.23",
+    "polka": "^0.5.2"
+  },
   "description": "",
+  "keywords": [],
+  "license": "ISC",
   "main": "index.js",
+  "name": "framework_test",
   "scripts": {
     "test": "echo \"Error: no test specified\" && exit 1"
   },
-  "keywords": [],
-  "author": "",
-  "license": "ISC",
   "type": "commonjs",
-  "dependencies": {
-    "express": "^5.3.0",
-    "polka": "^0.5.2"
-  }
+  "version": "1.0.0"
 }

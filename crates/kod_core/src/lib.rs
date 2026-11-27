@@ -42,6 +42,7 @@ use uuid::Uuid;
 pub mod crypto;
 pub mod ws;
 pub mod http;
+pub mod http2;
 pub mod net;
 pub mod dgram;
 pub mod napi;
@@ -903,6 +904,241 @@ unsafe extern "C" fn native_http_respond(
         }
     }
     *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_h2_listen(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let port = if args.argc_ >= 1 && (*args.argv_.add(0)).is_int32() {
+        (*args.argv_.add(0)).to_int32() as u16
+    } else {
+        0
+    };
+
+    if let Some(cx_non_null) = NonNull::new(cx) {
+        let cx_wrapped = JSContext::from_ptr(cx_non_null);
+        let host = if args.argc_ >= 2 && (*args.argv_.add(1)).is_string() {
+            jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(1)).to_string()).unwrap())
+        } else {
+            "127.0.0.1".to_string()
+        };
+        let cert_pem = if args.argc_ >= 3 && (*args.argv_.add(2)).is_string() {
+            jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(2)).to_string()).unwrap())
+        } else {
+            String::new()
+        };
+        let key_pem = if args.argc_ >= 4 && (*args.argv_.add(3)).is_string() {
+            jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(3)).to_string()).unwrap())
+        } else {
+            String::new()
+        };
+
+        let json = match http2::start_server(port, &host, &cert_pem, &key_pem) {
+            Ok((id, actual_port)) => format!("{{\"id\":{},\"port\":{}}}", id, actual_port),
+            Err(err) => serde_json::json!({ "error": err }).to_string(),
+        };
+        set_string_rval(cx, vp, &json);
+        return true;
+    }
+    set_string_rval(cx, vp, "{\"error\":\"No JSContext\"}");
+    true
+}
+
+unsafe extern "C" fn native_h2_poll_requests(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let json = http2::poll_server_requests();
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_h2_respond(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 4 {
+        let stream_val = *args.argv_.add(0);
+        let status_val = *args.argv_.add(1);
+        let headers_val = *args.argv_.add(2);
+        let body_val = *args.argv_.add(3);
+
+        let stream_id = if stream_val.is_int32() {
+            stream_val.to_int32() as u64
+        } else if stream_val.is_double() {
+            stream_val.to_double() as u64
+        } else {
+            0
+        };
+        let status = if status_val.is_int32() {
+            status_val.to_int32() as u16
+        } else {
+            200
+        };
+
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            let headers_json = if headers_val.is_string() {
+                jsstr_to_string(&cx_wrapped, NonNull::new(headers_val.to_string()).unwrap())
+            } else {
+                "{}".to_string()
+            };
+            let body_b64 = if body_val.is_string() {
+                jsstr_to_string(&cx_wrapped, NonNull::new(body_val.to_string()).unwrap())
+            } else {
+                String::new()
+            };
+            let headers: HashMap<String, String> =
+                serde_json::from_str(&headers_json).unwrap_or_default();
+            let ok = http2::send_response(stream_id, status, headers, &body_b64);
+            *vp = BooleanValue(ok);
+            return true;
+        }
+    }
+    *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_h2_close_server(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let id_val = *args.argv_.add(0);
+        let server_id = if id_val.is_int32() {
+            id_val.to_int32() as u64
+        } else if id_val.is_double() {
+            id_val.to_double() as u64
+        } else {
+            0
+        };
+        *vp = BooleanValue(http2::close_server(server_id));
+        return true;
+    }
+    *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_h2_connect(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            let url = if (*args.argv_.add(0)).is_string() {
+                jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(0)).to_string()).unwrap())
+            } else {
+                String::new()
+            };
+            let reject_unauthorized = if args.argc_ >= 2 && (*args.argv_.add(1)).is_boolean() {
+                (*args.argv_.add(1)).to_boolean()
+            } else {
+                true
+            };
+            let json = match http2::connect_client(&url, reject_unauthorized) {
+                Ok(id) => format!("{{\"id\":{}}}", id),
+                Err(err) => serde_json::json!({ "error": err }).to_string(),
+            };
+            set_string_rval(cx, vp, &json);
+            return true;
+        }
+    }
+    set_string_rval(cx, vp, "{\"error\":\"Missing URL\"}");
+    true
+}
+
+unsafe extern "C" fn native_h2_request(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 5 {
+        let sess_val = *args.argv_.add(0);
+        let session_id = if sess_val.is_int32() {
+            sess_val.to_int32() as u64
+        } else if sess_val.is_double() {
+            sess_val.to_double() as u64
+        } else {
+            0
+        };
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            let method = if (*args.argv_.add(1)).is_string() {
+                jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(1)).to_string()).unwrap())
+            } else {
+                "GET".to_string()
+            };
+            let path = if (*args.argv_.add(2)).is_string() {
+                jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(2)).to_string()).unwrap())
+            } else {
+                "/".to_string()
+            };
+            let headers_json = if (*args.argv_.add(3)).is_string() {
+                jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(3)).to_string()).unwrap())
+            } else {
+                "{}".to_string()
+            };
+            let body_b64 = if (*args.argv_.add(4)).is_string() {
+                jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(4)).to_string()).unwrap())
+            } else {
+                String::new()
+            };
+            let headers: HashMap<String, String> =
+                serde_json::from_str(&headers_json).unwrap_or_default();
+            let json = match http2::client_request(session_id, &method, &path, headers, &body_b64) {
+                Ok(stream_id) => format!("{{\"stream_id\":{}}}", stream_id),
+                Err(err) => serde_json::json!({ "error": err }).to_string(),
+            };
+            set_string_rval(cx, vp, &json);
+            return true;
+        }
+    }
+    set_string_rval(cx, vp, "{\"error\":\"Invalid arguments\"}");
+    true
+}
+
+unsafe extern "C" fn native_h2_close(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let id_val = *args.argv_.add(0);
+        let session_id = if id_val.is_int32() {
+            id_val.to_int32() as u64
+        } else if id_val.is_double() {
+            id_val.to_double() as u64
+        } else {
+            0
+        };
+        *vp = BooleanValue(http2::close_client(session_id));
+        return true;
+    }
+    *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_h2_poll_client_events(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let json = http2::poll_client_events();
+    set_string_rval(cx, vp, &json);
     true
 }
 
@@ -2233,8 +2469,11 @@ unsafe extern "C" fn native_transpile_ts(
     } else {
         "module.ts".to_string()
     };
-    match ts::transpile_ts(&source, &filename) {
-        Ok(js) => {
+    match ts::transpile_ts_with_map(&source, &filename) {
+        Ok((js, map_opt)) => {
+            if let Some(map_json) = map_opt {
+                ts::register_source_map(&filename, &map_json);
+            }
             set_string_rval(cx, vp, &js);
             true
         }
@@ -2246,6 +2485,45 @@ unsafe extern "C" fn native_transpile_ts(
             false
         }
     }
+}
+
+unsafe extern "C" fn native_register_source_map(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let filename = get_string_arg(cx, &args, 0);
+    let map_json = get_string_arg(cx, &args, 1);
+    ts::register_source_map(&filename, &map_json);
+    *vp = UndefinedValue();
+    true
+}
+
+unsafe extern "C" fn native_resolve_ts_location(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let filename = get_string_arg(cx, &args, 0);
+    let gen_line = if args.argc_ >= 2 {
+        get_u64_arg(&args, 1) as u32
+    } else {
+        0
+    };
+    let gen_col = if args.argc_ >= 3 {
+        get_u64_arg(&args, 2) as u32
+    } else {
+        1
+    };
+    if let Some((orig_line, orig_col)) = ts::resolve_ts_location(&filename, gen_line, gen_col) {
+        let res = format!("{}:{}", orig_line, orig_col);
+        set_string_rval(cx, vp, &res);
+    } else {
+        *vp = NullValue();
+    }
+    true
 }
 
 unsafe extern "C" fn native_worker_get_context(
@@ -2517,6 +2795,14 @@ impl Runtime {
                     ("__kod_http_client_request", native_http_client_request, 6),
                     ("__kod_http_poll_client_responses", native_http_poll_client_responses, 0),
                     ("__kod_https_listen", native_https_listen, 4),
+                    ("__kod_h2_listen", native_h2_listen, 4),
+                    ("__kod_h2_poll_requests", native_h2_poll_requests, 0),
+                    ("__kod_h2_respond", native_h2_respond, 4),
+                    ("__kod_h2_close_server", native_h2_close_server, 1),
+                    ("__kod_h2_connect", native_h2_connect, 2),
+                    ("__kod_h2_request", native_h2_request, 5),
+                    ("__kod_h2_close", native_h2_close, 1),
+                    ("__kod_h2_poll_client_events", native_h2_poll_client_events, 0),
                     ("__kod_crypto_hash", native_crypto_hash, 2),
                     ("__kod_crypto_hash_hex", native_crypto_hash_hex, 2),
                     ("__kod_crypto_hmac", native_crypto_hmac, 3),
@@ -2565,6 +2851,8 @@ impl Runtime {
                     ("__kod_child_kill", native_child_kill, 2),
                     ("__kod_child_poll_events", native_child_poll_events, 0),
                     ("__kod_transpile_ts", native_transpile_ts, 2),
+                    ("__kod_register_source_map", native_register_source_map, 2),
+                    ("__kod_resolve_ts_location", native_resolve_ts_location, 3),
                     ("__kod_report_test_result", native_report_test_result, 3),
                     ("__kod_worker_get_context", native_worker_get_context, 0),
                     ("__kod_worker_spawn", native_worker_spawn, 2),
@@ -2725,6 +3013,40 @@ impl Runtime {
                                 }}
                             }} catch (e) {{
                                 console.error('HTTP client dispatch error:', e);
+                            }}
+                        }}
+                    }}
+
+                    if (typeof __kod_h2_poll_requests === 'function' && globalThis.__active_h2_servers && globalThis.__active_h2_servers.size > 0) {{
+                        const rawH2Req = __kod_h2_poll_requests();
+                        if (rawH2Req && rawH2Req !== '[]') {{
+                            try {{
+                                const h2Requests = JSON.parse(rawH2Req);
+                                for (const item of h2Requests) {{
+                                    const server = globalThis.__active_h2_servers.get(item.server_id);
+                                    if (server) {{
+                                        server._handleRequest(item);
+                                    }}
+                                }}
+                            }} catch (e) {{
+                                console.error('HTTP/2 server dispatch error:', e);
+                            }}
+                        }}
+                    }}
+
+                    if (typeof __kod_h2_poll_client_events === 'function' && globalThis.__active_h2_sessions && globalThis.__active_h2_sessions.size > 0) {{
+                        const rawH2Ev = __kod_h2_poll_client_events();
+                        if (rawH2Ev && rawH2Ev !== '[]') {{
+                            try {{
+                                const h2Events = JSON.parse(rawH2Ev);
+                                for (const ev of h2Events) {{
+                                    const sess = globalThis.__active_h2_sessions.get(ev.session_id);
+                                    if (sess) {{
+                                        sess._handleEvent(ev);
+                                    }}
+                                }}
+                            }} catch (e) {{
+                                console.error('HTTP/2 client dispatch error:', e);
                             }}
                         }}
                     }}
@@ -2985,6 +3307,8 @@ impl Runtime {
                 function __kod_has_async_work() {{
                     const hasServers = globalThis.__kod_active_http_servers.size > 0;
                     const hasClients = globalThis.__pending_client_requests && globalThis.__pending_client_requests.size > 0;
+                    const hasH2Servers = globalThis.__active_h2_servers && globalThis.__active_h2_servers.size > 0;
+                    const hasH2Sessions = globalThis.__active_h2_sessions && globalThis.__active_h2_sessions.size > 0;
                     const hasNetServers = globalThis.__active_net_servers && globalThis.__active_net_servers.size > 0;
                     const hasNetSockets = globalThis.__active_net_sockets && globalThis.__active_net_sockets.size > 0;
                     const hasTlsServers = globalThis.__active_tls_servers && globalThis.__active_tls_servers.size > 0;
@@ -3025,7 +3349,7 @@ impl Runtime {
                         }}
                     }}
                     const hasNapiAsync = typeof __kod_napi_has_async_work === 'function' && __kod_napi_has_async_work();
-                    return hasServers || hasClients || hasNetServers || hasNetSockets || hasDgramSockets || hasTlsServers || hasTlsSockets || hasWsSockets || hasWsServers || hasChildren || hasWorkers || hasParentPort || hasNapiAsync;
+                    return hasServers || hasClients || hasH2Servers || hasH2Sessions || hasNetServers || hasNetSockets || hasDgramSockets || hasTlsServers || hasTlsSockets || hasWsSockets || hasWsServers || hasChildren || hasWorkers || hasParentPort || hasNapiAsync;
                 }}
 
                 globalThis.__kod_has_pending_work = () => !(typeof __kod_worker_is_terminated === 'function' && __kod_worker_is_terminated()) && (__active_timers.size > 0 || __kod_has_async_work());
@@ -3094,8 +3418,11 @@ impl Runtime {
 
             let clean_filename = esm::strip_esm_prefix(filename);
             let effective_source: std::borrow::Cow<'_, str> = if ts::is_typescript_file(clean_filename) {
-                let transpiled = ts::transpile_ts(source, clean_filename)
+                let (transpiled, map_opt) = ts::transpile_ts_with_map(source, clean_filename)
                     .map_err(CoreError::ExecutionFailed)?;
+                if let Some(map_json) = map_opt {
+                    ts::register_source_map(clean_filename, &map_json);
+                }
                 std::borrow::Cow::Owned(transpiled)
             } else {
                 std::borrow::Cow::Borrowed(source)
@@ -3115,7 +3442,7 @@ impl Runtime {
             } else {
                 let c_filename = CString::new(filename)
                     .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
-                let options = CompileOptionsWrapper::new(cx, c_filename, 1);
+                let options = CompileOptionsWrapper::new(cx, c_filename, 0);
 
                 let abs_path = std::fs::canonicalize(filename)
                     .unwrap_or_else(|_| Path::new(filename).to_path_buf());
@@ -3126,17 +3453,7 @@ impl Runtime {
                     .unwrap_or_else(|| ".".to_string());
 
                 let wrapped_source = format!(
-                    r#"(function() {{
-  const __filename = {:?};
-  const __dirname = {:?};
-  const module = {{ exports: {{}}, id: __filename, filename: __filename, loaded: false }};
-  const exports = module.exports;
-  const localRequire = globalThis.createRequire ? globalThis.createRequire(__dirname) : globalThis.require;
-  (function(exports, require, module, __filename, __dirname) {{
-{}
-  }})(exports, localRequire, module, __filename, __dirname);
-  return module.exports;
-}})( )"#,
+                    "(function() {{ const __filename = {:?}; const __dirname = {:?}; const module = {{ exports: {{}}, id: __filename, filename: __filename, loaded: false }}; const exports = module.exports; const localRequire = globalThis.createRequire ? globalThis.createRequire(__dirname) : globalThis.require; (function(exports, require, module, __filename, __dirname) {{\n{}\n  }})(exports, localRequire, module, __filename, __dirname); return module.exports; }})()",
                     filename_str, dirname_str, effective_source
                 );
 

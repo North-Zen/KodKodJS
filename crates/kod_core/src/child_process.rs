@@ -64,6 +64,42 @@ pub fn poll_child_events() -> String {
     }
 }
 
+#[cfg(windows)]
+fn should_use_windows_cmd(cmd: &str, opts: &serde_json::Value) -> bool {
+    let lower = cmd.to_ascii_lowercase();
+    if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+        return true;
+    }
+    if cmd.contains('/') || cmd.contains('\\') || lower.ends_with(".exe") {
+        return false;
+    }
+    let path_var = opts
+        .get("env")
+        .and_then(|v| v.as_object())
+        .and_then(|env| env.get("PATH").or_else(|| env.get("Path")))
+        .and_then(|v| v.as_str())
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    if let Some(paths) = path_var {
+        for dir in std::env::split_paths(&paths) {
+            if dir.join(format!("{}.exe", cmd)).is_file() {
+                return false;
+            }
+            if dir.join(format!("{}.cmd", cmd)).is_file()
+                || dir.join(format!("{}.bat", cmd)).is_file()
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn should_use_windows_cmd(_cmd: &str, _opts: &serde_json::Value) -> bool {
+    false
+}
+
 fn build_command(cmd: &str, args: &[String], opts: &serde_json::Value) -> Command {
     let use_shell = match opts.get("shell") {
         Some(serde_json::Value::Bool(b)) => *b,
@@ -88,6 +124,10 @@ fn build_command(cmd: &str, args: &[String], opts: &serde_json::Value) -> Comman
         } else {
             c.arg("-c").arg(full_cmd);
         }
+        c
+    } else if should_use_windows_cmd(cmd, opts) {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(cmd).args(args);
         c
     } else {
         let mut c = Command::new(cmd);
