@@ -393,6 +393,12 @@
   if (typeof __kod_builtin_net === 'string') {
     defineBuiltin('net', __kod_builtin_net);
   }
+  if (typeof __kod_builtin_tls === 'string') {
+    defineBuiltin('tls', __kod_builtin_tls);
+  }
+  if (typeof __kod_builtin_https === 'string') {
+    defineBuiltin('https', __kod_builtin_https);
+  }
   if (typeof __kod_builtin_url === 'string') {
     const urlMod = defineBuiltin('url', __kod_builtin_url);
     global.URL = urlMod.URL;
@@ -412,6 +418,12 @@
   }
   if (typeof __kod_builtin_diagnostics_channel === 'string') {
     defineBuiltin('diagnostics_channel', __kod_builtin_diagnostics_channel);
+  }
+  if (typeof __kod_builtin_child_process === 'string') {
+    defineBuiltin('child_process', __kod_builtin_child_process);
+  }
+  if (typeof __kod_builtin_async_hooks === 'string') {
+    defineBuiltin('async_hooks', __kod_builtin_async_hooks);
   }
 
   const timersMod = {

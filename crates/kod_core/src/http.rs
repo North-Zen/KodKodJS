@@ -150,6 +150,78 @@ pub fn start_listener(port: u16, host: &str) -> Result<u64, String> {
     Ok(server_id)
 }
 
+pub fn start_https_listener(
+    port: u16,
+    host: &str,
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<u64, String> {
+    let server_config = crate::tls::build_server_config(cert_pem, key_pem)?;
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+
+    let bind_host = if host.is_empty() || host == "localhost" {
+        "127.0.0.1"
+    } else {
+        host
+    };
+    let addr_str = format!("{}:{}", bind_host, port);
+    let socket_addr: SocketAddr = addr_str
+        .parse()
+        .map_err(|e| format!("Invalid address {}: {}", addr_str, e))?;
+
+    let std_listener = bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
+
+    let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::SeqCst);
+    ACTIVE_SERVERS.fetch_add(1, Ordering::SeqCst);
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel(1);
+    SERVER_SHUTDOWNS
+        .lock()
+        .unwrap()
+        .insert(server_id, shutdown_tx);
+
+    get_runtime().spawn(async move {
+        let listener = match TcpListener::from_std(std_listener) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!("Failed to convert std listener to tokio: {}", e);
+                return;
+            }
+        };
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.recv() => {
+                    break;
+                }
+                res = listener.accept() => {
+                    match res {
+                        Ok((tcp_stream, _addr)) => {
+                            let acceptor = acceptor.clone();
+                            tokio::spawn(async move {
+                                match acceptor.accept(tcp_stream).await {
+                                    Ok(mut tls_stream) => {
+                                        handle_connection(server_id, &mut tls_stream).await;
+                                    }
+                                    Err(e) => {
+                                        tracing::debug!("HTTPS handshake failed: {}", e);
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            tracing::error!("HTTPS listener accept error: {}", e);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(server_id)
+}
+
 fn find_header_end(bytes: &[u8]) -> Option<(usize, usize)> {
     for i in 0..bytes.len().saturating_sub(3) {
         if &bytes[i..i + 4] == b"\r\n\r\n" {
@@ -164,7 +236,10 @@ fn find_header_end(bytes: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-async fn handle_connection(server_id: u64, socket: &mut tokio::net::TcpStream) {
+async fn handle_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    server_id: u64,
+    socket: &mut S,
+) {
     SUPERVISOR.record_request_start();
 
     // Check load shedder against current moving average lag
@@ -318,6 +393,7 @@ async fn handle_connection(server_id: u64, socket: &mut tokio::net::TcpStream) {
         out.extend(body_bytes);
         let _ = socket.write_all(&out).await;
         let _ = socket.flush().await;
+        let _ = socket.shutdown().await;
     }
 
     SUPERVISOR.record_request_end();
@@ -372,10 +448,11 @@ pub fn send_client_request(
     url_str: String,
     headers: HashMap<String, String>,
     body: Option<String>,
+    reject_unauthorized: bool,
 ) {
     ACTIVE_CLIENT_REQUESTS.fetch_add(1, Ordering::SeqCst);
     get_runtime().spawn(async move {
-        let res = execute_client_request(&method, &url_str, headers, body).await;
+        let res = execute_client_request(&method, &url_str, headers, body, reject_unauthorized).await;
         let mut item = match res {
             Ok(resp) => resp,
             Err(err) => HttpClientResponseItem {
@@ -398,11 +475,14 @@ async fn execute_client_request(
     url_str: &str,
     custom_headers: HashMap<String, String>,
     body: Option<String>,
+    reject_unauthorized: bool,
 ) -> Result<HttpClientResponseItem, String> {
-    let url_without_scheme = if let Some(stripped) = url_str.strip_prefix("http://") {
-        stripped
+    let (is_https, url_without_scheme) = if let Some(stripped) = url_str.strip_prefix("https://") {
+        (true, stripped)
+    } else if let Some(stripped) = url_str.strip_prefix("http://") {
+        (false, stripped)
     } else {
-        return Err("Only http:// URLs are supported by native client".to_string());
+        return Err("Only http:// and https:// URLs are supported by native client".to_string());
     };
 
     let (host_port, path) = match url_without_scheme.find('/') {
@@ -410,6 +490,7 @@ async fn execute_client_request(
         None => (url_without_scheme, "/"),
     };
 
+    let default_port = if is_https { 443 } else { 80 };
     let (host, port) = match host_port.find(':') {
         Some(idx) => (
             &host_port[..idx],
@@ -417,25 +498,49 @@ async fn execute_client_request(
                 .parse::<u16>()
                 .map_err(|e| e.to_string())?,
         ),
-        None => (host_port, 80),
+        None => (host_port, default_port),
     };
 
-    let addr = format!("{}:{}", host, port);
-    let mut socket = tokio::net::TcpStream::connect(&addr)
+    let connect_host = if host == "localhost" { "127.0.0.1" } else { host };
+    let addr = format!("{}:{}", connect_host, port);
+    let tcp_stream = tokio::net::TcpStream::connect(&addr)
         .await
         .map_err(|e| format!("Connect error {}: {}", addr, e))?;
 
+    if is_https {
+        let client_config = crate::tls::build_client_config(reject_unauthorized);
+        let connector = tokio_rustls::TlsConnector::from(client_config);
+        let server_name = crate::tls::parse_server_name(host)?;
+        let mut tls_stream = connector
+            .connect(server_name, tcp_stream)
+            .await
+            .map_err(|e| format!("TLS handshake error {}: {}", addr, e))?;
+        perform_http_exchange(&mut tls_stream, method, host, path, &custom_headers, &body).await
+    } else {
+        let mut tcp_stream = tcp_stream;
+        perform_http_exchange(&mut tcp_stream, method, host, path, &custom_headers, &body).await
+    }
+}
+
+async fn perform_http_exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    socket: &mut S,
+    method: &str,
+    host: &str,
+    path: &str,
+    custom_headers: &HashMap<String, String>,
+    body: &Option<String>,
+) -> Result<HttpClientResponseItem, String> {
     let mut req_wire = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: KodKodJS/0.1.0\r\nConnection: close\r\n",
         method, path, host
     );
 
-    for (k, v) in &custom_headers {
+    for (k, v) in custom_headers {
         req_wire.push_str(&format!("{}: {}\r\n", k, v));
     }
 
     if let Some(ref b) = body {
-        if !custom_headers.contains_key("content-length") {
+        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("content-length")) {
             req_wire.push_str(&format!("Content-Length: {}\r\n", b.len()));
         }
         req_wire.push_str("\r\n");
@@ -459,6 +564,9 @@ async fn execute_client_request(
         match socket.read(&mut tmp).await {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && find_header_end(&buf).is_some() => {
+                break;
+            }
             Err(e) => return Err(format!("Read error: {}", e)),
         }
     }
@@ -486,7 +594,16 @@ async fn execute_client_request(
         }
     }
 
-    let body_str = String::from_utf8_lossy(&buf[body_start..]).to_string();
+    let raw_body = &buf[body_start..];
+    let body_str = if resp_headers
+        .get("transfer-encoding")
+        .map(|v| v.to_lowercase().contains("chunked"))
+        .unwrap_or(false)
+    {
+        decode_chunked_body(raw_body)
+    } else {
+        String::from_utf8_lossy(raw_body).to_string()
+    };
 
     Ok(HttpClientResponseItem {
         id: 0,
@@ -496,6 +613,29 @@ async fn execute_client_request(
         body: body_str,
         error: None,
     })
+}
+
+fn decode_chunked_body(raw: &[u8]) -> String {
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < raw.len() {
+        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
+            break;
+        };
+        let size_str = std::str::from_utf8(&raw[pos..pos + rel_end]).unwrap_or("");
+        let size_hex = size_str.split(';').next().unwrap_or("").trim();
+        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
+            break;
+        };
+        pos += rel_end + 2;
+        if chunk_len == 0 {
+            break;
+        }
+        let end = (pos + chunk_len).min(raw.len());
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end + 2; // skip trailing \r\n
+    }
+    String::from_utf8_lossy(&out).to_string()
 }
 
 pub fn poll_client_responses() -> String {

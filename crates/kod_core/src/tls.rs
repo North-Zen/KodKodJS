@@ -1,0 +1,398 @@
+//! TLS networking implementation for `node:tls` and `https` in KodKodJS
+
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
+use std::collections::HashMap;
+use std::io::BufReader;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Once};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
+use tokio_rustls::{TlsAcceptor, TlsConnector};
+
+static CRYPTO_INIT: Once = Once::new();
+
+pub fn ensure_crypto_provider() {
+    CRYPTO_INIT.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+#[derive(Debug)]
+struct NoCertificateVerification;
+
+impl ServerCertVerifier for NoCertificateVerification {
+    fn verify_server_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _message: &[u8],
+        _cert: &CertificateDer<'_>,
+        _dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        Ok(HandshakeSignatureValid::assertion())
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        rustls::crypto::ring::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+pub fn build_client_config(reject_unauthorized: bool) -> Arc<ClientConfig> {
+    ensure_crypto_provider();
+    if !reject_unauthorized {
+        let cfg = ClientConfig::builder()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+            .with_no_client_auth();
+        Arc::new(cfg)
+    } else {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let cfg = ClientConfig::builder()
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+        Arc::new(cfg)
+    }
+}
+
+pub fn build_server_config(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>, String> {
+    ensure_crypto_provider();
+    let certs: Vec<CertificateDer<'static>> =
+        rustls_pemfile::certs(&mut BufReader::new(cert_pem.as_bytes()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| format!("Failed to parse certificate PEM: {}", e))?;
+    if certs.is_empty() {
+        return Err("No certificates found in cert PEM".to_string());
+    }
+
+    let key: PrivateKeyDer<'static> =
+        rustls_pemfile::private_key(&mut BufReader::new(key_pem.as_bytes()))
+            .map_err(|e| format!("Failed to parse private key PEM: {}", e))?
+            .ok_or_else(|| "No private key found in key PEM".to_string())?;
+
+    let cfg = ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| format!("Failed to build TLS ServerConfig: {}", e))?;
+
+    Ok(Arc::new(cfg))
+}
+
+pub fn parse_server_name(host: &str) -> Result<ServerName<'static>, String> {
+    ServerName::try_from(host.to_string())
+        .map_err(|e| format!("Invalid TLS server name '{}': {}", host, e))
+}
+
+#[derive(serde::Serialize, Clone, Debug)]
+#[serde(tag = "type")]
+pub enum TlsEvent {
+    #[serde(rename = "secureConnection")]
+    SecureConnection {
+        server_id: u64,
+        socket_id: u64,
+        remote_addr: String,
+        remote_port: u16,
+    },
+    #[serde(rename = "secureConnect")]
+    SecureConnect { socket_id: u64 },
+    #[serde(rename = "data")]
+    Data { socket_id: u64, data_hex: String },
+    #[serde(rename = "end")]
+    End { socket_id: u64 },
+    #[serde(rename = "close")]
+    Close { socket_id: u64 },
+    #[serde(rename = "error")]
+    Error { socket_id: u64, error: String },
+}
+
+#[derive(serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct TlsConnectOptions {
+    #[serde(default = "default_true")]
+    reject_unauthorized: bool,
+    servername: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+static NEXT_TLS_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_TLS_SERVER_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_TLS_SERVERS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_TLS_SOCKETS: AtomicU64 = AtomicU64::new(0);
+
+static TLS_EVENTS_QUEUE: LazyLock<Mutex<Vec<TlsEvent>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static TLS_SOCKET_WRITERS: LazyLock<Mutex<HashMap<u64, mpsc::Sender<Vec<u8>>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static TLS_SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, tokio::sync::broadcast::Sender<()>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn push_event(event: TlsEvent) {
+    TLS_EVENTS_QUEUE.lock().unwrap().push(event);
+}
+
+pub fn poll_tls_events() -> String {
+    let mut q = TLS_EVENTS_QUEUE.lock().unwrap();
+    if q.is_empty() {
+        "[]".to_string()
+    } else {
+        let drained: Vec<TlsEvent> = q.drain(..).collect();
+        serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
+    }
+}
+
+pub fn has_active_tls_work() -> bool {
+    ACTIVE_TLS_SERVERS.load(Ordering::SeqCst) > 0 || ACTIVE_TLS_SOCKETS.load(Ordering::SeqCst) > 0
+}
+
+pub fn start_tls_server(
+    port: u16,
+    host: &str,
+    cert_pem: &str,
+    key_pem: &str,
+) -> Result<u64, String> {
+    let server_config = build_server_config(cert_pem, key_pem)?;
+    let acceptor = TlsAcceptor::from(server_config);
+
+    let bind_host = if host.is_empty() || host == "localhost" {
+        "127.0.0.1"
+    } else {
+        host
+    };
+    let addr_str = format!("{}:{}", bind_host, port);
+    let socket_addr: std::net::SocketAddr = addr_str
+        .parse()
+        .map_err(|e| format!("Invalid address {}: {}", addr_str, e))?;
+    let std_listener =
+        crate::http::bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
+
+    let server_id = NEXT_TLS_SERVER_ID.fetch_add(1, Ordering::SeqCst);
+    ACTIVE_TLS_SERVERS.fetch_add(1, Ordering::SeqCst);
+
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel(1);
+    TLS_SERVER_SHUTDOWNS
+        .lock()
+        .unwrap()
+        .insert(server_id, shutdown_tx);
+
+    let rt = crate::http::get_runtime();
+    rt.spawn(async move {
+        let listener = match TcpListener::from_std(std_listener) {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::error!("Failed to convert std listener to tokio: {}", e);
+                return;
+            }
+        };
+
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.recv() => {
+                    break;
+                }
+                res = listener.accept() => {
+                    match res {
+                        Ok((tcp_stream, peer_addr)) => {
+                            let acceptor = acceptor.clone();
+                            tokio::spawn(async move {
+                                match acceptor.accept(tcp_stream).await {
+                                    Ok(tls_stream) => {
+                                        let socket_id = NEXT_TLS_SOCKET_ID.fetch_add(1, Ordering::SeqCst);
+                                        ACTIVE_TLS_SOCKETS.fetch_add(1, Ordering::SeqCst);
+
+                                        push_event(TlsEvent::SecureConnection {
+                                            server_id,
+                                            socket_id,
+                                            remote_addr: peer_addr.ip().to_string(),
+                                            remote_port: peer_addr.port(),
+                                        });
+
+                                        spawn_tls_socket_handlers(socket_id, tls_stream);
+                                    }
+                                    Err(e) => {
+                                        tracing::debug!("TLS server handshake failed: {}", e);
+                                    }
+                                }
+                            });
+                        }
+                        Err(e) => {
+                            tracing::error!("TLS listener accept error: {}", e);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(server_id)
+}
+
+pub fn connect_tls_socket(host: &str, port: u16, options_json: &str) -> u64 {
+    let opts: TlsConnectOptions = serde_json::from_str(options_json).unwrap_or_default();
+    let target_host = if host.is_empty() || host == "localhost" {
+        "127.0.0.1".to_string()
+    } else {
+        host.to_string()
+    };
+    let sni_host = opts
+        .servername
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if host.is_empty() {
+                "127.0.0.1".to_string()
+            } else {
+                host.to_string()
+            }
+        });
+    let addr = format!("{}:{}", target_host, port);
+    let reject_unauthorized = opts.reject_unauthorized;
+
+    let socket_id = NEXT_TLS_SOCKET_ID.fetch_add(1, Ordering::SeqCst);
+    ACTIVE_TLS_SOCKETS.fetch_add(1, Ordering::SeqCst);
+
+    let rt = crate::http::get_runtime();
+    rt.spawn(async move {
+        let client_config = build_client_config(reject_unauthorized);
+        let connector = TlsConnector::from(client_config);
+
+        let server_name = match parse_server_name(&sni_host) {
+            Ok(name) => name,
+            Err(e) => {
+                push_event(TlsEvent::Error {
+                    socket_id,
+                    error: e,
+                });
+                push_event(TlsEvent::Close { socket_id });
+                ACTIVE_TLS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
+                return;
+            }
+        };
+
+        match TcpStream::connect(&addr).await {
+            Ok(tcp_stream) => match connector.connect(server_name, tcp_stream).await {
+                Ok(tls_stream) => {
+                    push_event(TlsEvent::SecureConnect { socket_id });
+                    spawn_tls_socket_handlers(socket_id, tls_stream);
+                }
+                Err(e) => {
+                    push_event(TlsEvent::Error {
+                        socket_id,
+                        error: format!("TLS handshake error: {}", e),
+                    });
+                    push_event(TlsEvent::Close { socket_id });
+                    ACTIVE_TLS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
+                }
+            },
+            Err(e) => {
+                push_event(TlsEvent::Error {
+                    socket_id,
+                    error: e.to_string(),
+                });
+                push_event(TlsEvent::Close { socket_id });
+                ACTIVE_TLS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+    });
+
+    socket_id
+}
+
+fn spawn_tls_socket_handlers<S>(socket_id: u64, stream: S)
+where
+    S: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static,
+{
+    let (mut read_half, mut write_half) = tokio::io::split(stream);
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
+
+    TLS_SOCKET_WRITERS.lock().unwrap().insert(socket_id, tx);
+
+    crate::http::get_runtime().spawn(async move {
+        while let Some(data) = rx.recv().await {
+            if data.is_empty() {
+                break;
+            }
+            if write_half.write_all(&data).await.is_err() {
+                break;
+            }
+            let _ = write_half.flush().await;
+        }
+        let _ = write_half.shutdown().await;
+    });
+
+    crate::http::get_runtime().spawn(async move {
+        let mut buf = [0u8; 8192];
+        loop {
+            match read_half.read(&mut buf).await {
+                Ok(0) => {
+                    push_event(TlsEvent::End { socket_id });
+                    break;
+                }
+                Ok(n) => {
+                    let hex = crate::zlib::bytes_to_hex(&buf[..n]);
+                    push_event(TlsEvent::Data {
+                        socket_id,
+                        data_hex: hex,
+                    });
+                }
+                Err(e) => {
+                    push_event(TlsEvent::Error {
+                        socket_id,
+                        error: e.to_string(),
+                    });
+                    break;
+                }
+            }
+        }
+
+        TLS_SOCKET_WRITERS.lock().unwrap().remove(&socket_id);
+        ACTIVE_TLS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
+        push_event(TlsEvent::Close { socket_id });
+    });
+}
+
+pub fn write_tls_socket(socket_id: u64, bytes: Vec<u8>) -> bool {
+    if let Some(tx) = TLS_SOCKET_WRITERS.lock().unwrap().get(&socket_id) {
+        let _ = tx.try_send(bytes);
+        true
+    } else {
+        false
+    }
+}
+
+pub fn close_tls_socket(socket_id: u64) {
+    if let Some(tx) = TLS_SOCKET_WRITERS.lock().unwrap().get(&socket_id) {
+        let _ = tx.try_send(Vec::new());
+    }
+}
+
+pub fn close_tls_server(server_id: u64) {
+    if let Some(tx) = TLS_SERVER_SHUTDOWNS.lock().unwrap().remove(&server_id) {
+        let _ = tx.send(());
+        ACTIVE_TLS_SERVERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}

@@ -7,11 +7,14 @@ use mozjs::context::JSContext;
 use mozjs::conversions::{jsstr_to_string, ToJSValConvertible};
 use mozjs::glue::{CreateJobQueue, DeleteJobQueue, JobQueueTraps, RustJobQueue};
 use mozjs::jsapi::{
-    self, GetExecutionGlobalFromJSMicroTask, JS_CallArgsFromVp, JS_ClearPendingException,
-    JS_NewGlobalObject, JSTracer, MutableHandleObject, OnNewGlobalHookOption,
+    self, CurrentGlobalOrNull, GetExecutionGlobalFromJSMicroTask, JS_CallArgsFromVp,
+    JS_ClearPendingException, JS_GetProperty, JS_NewGlobalObject, JS_SetProperty, JSTracer,
+    MaybeGetHostDefinedDataFromJSMicroTask, MutableHandleObject, OnNewGlobalHookOption,
     ToMaybeWrappedJSMicroTask,
 };
-use mozjs::jsval::{BooleanValue, DoubleValue, Int32Value, JSVal, NullValue, UndefinedValue};
+use mozjs::jsval::{
+    BooleanValue, DoubleValue, Int32Value, JSVal, NullValue, ObjectValue, UndefinedValue,
+};
 use mozjs::realm::AutoRealm;
 use mozjs::rooted;
 use mozjs::rust::wrappers2::{
@@ -38,8 +41,11 @@ use uuid::Uuid;
 
 pub mod http;
 pub mod net;
+pub mod tls;
 pub mod zlib;
 pub mod dns;
+pub mod child_process;
+pub mod esm;
 
 const PATH_JS: &str = include_str!("../../../js/path.js");
 const EVENTS_JS: &str = include_str!("../../../js/events.js");
@@ -48,9 +54,11 @@ const BUFFER_JS: &str = include_str!("../../../js/buffer.js");
 const UTIL_JS: &str = include_str!("../../../js/util.js");
 const OS_JS: &str = include_str!("../../../js/os.js");
 const HTTP_JS: &str = include_str!("../../../js/http.js");
+const HTTPS_JS: &str = include_str!("../../../js/https.js");
 const CRYPTO_JS: &str = include_str!("../../../js/crypto.js");
 const ZLIB_JS: &str = include_str!("../../../js/zlib.js");
 const NET_JS: &str = include_str!("../../../js/net.js");
+const TLS_JS: &str = include_str!("../../../js/tls.js");
 const STREAM_JS: &str = include_str!("../../../js/stream.js");
 const DNS_JS: &str = include_str!("../../../js/dns.js");
 const URL_JS: &str = include_str!("../../../js/url.js");
@@ -59,6 +67,8 @@ const QUERYSTRING_JS: &str = include_str!("../../../js/querystring.js");
 const TTY_JS: &str = include_str!("../../../js/tty.js");
 const ASSERT_JS: &str = include_str!("../../../js/assert.js");
 const DIAGNOSTICS_CHANNEL_JS: &str = include_str!("../../../js/diagnostics_channel.js");
+const CHILD_PROCESS_JS: &str = include_str!("../../../js/child_process.js");
+const ASYNC_HOOKS_JS: &str = include_str!("../../../js/async_hooks.js");
 const LOADER_JS: &str = include_str!("../../../js/loader.js");
 
 #[derive(Error, Debug)]
@@ -98,13 +108,34 @@ impl Default for RuntimeConfig {
     }
 }
 
+const ALS_SNAPSHOT_PROP: &[u8] = b"__kod_als_current_snapshot\0";
+
 unsafe extern "C" fn jq_get_host_defined_data(
-    _cx: *mut jsapi::JSContext,
+    cx: *mut jsapi::JSContext,
     incumbent_global: MutableHandleObject,
     optional_host_defined_data: MutableHandleObject,
 ) -> bool {
     incumbent_global.set(ptr::null_mut());
     optional_host_defined_data.set(ptr::null_mut());
+
+    let raw_global = CurrentGlobalOrNull(cx);
+    if !raw_global.is_null() {
+        rooted!(in(cx) let global = raw_global);
+        rooted!(in(cx) let mut snap_val = UndefinedValue());
+        if JS_GetProperty(
+            cx,
+            global.handle().into(),
+            ALS_SNAPSHOT_PROP.as_ptr() as *const std::os::raw::c_char,
+            snap_val.handle_mut().into(),
+        ) {
+            if snap_val.get().is_object() {
+                incumbent_global.set(raw_global);
+                optional_host_defined_data.set(snap_val.get().to_object());
+            }
+        } else {
+            JS_ClearPendingException(cx);
+        }
+    }
     true
 }
 
@@ -147,8 +178,52 @@ unsafe extern "C" fn jq_run_jobs(raw_cx: *mut jsapi::JSContext) {
         rooted!(in(raw_cx) let job = raw_job);
         rooted!(in(raw_cx) let global = raw_global);
         let mut realm = AutoRealm::new_from_handle(&mut cx, global.handle());
+
+        rooted!(in(raw_cx) let mut inc_global = ptr::null_mut::<jsapi::JSObject>());
+        rooted!(in(raw_cx) let mut host_data = ptr::null_mut::<jsapi::JSObject>());
+        let _ = MaybeGetHostDefinedDataFromJSMicroTask(
+            raw_job,
+            inc_global.handle_mut().into(),
+            host_data.handle_mut().into(),
+        );
+
+        rooted!(in(raw_cx) let mut prev_snap = UndefinedValue());
+        let has_prev = JS_GetProperty(
+            raw_cx,
+            global.handle().into(),
+            ALS_SNAPSHOT_PROP.as_ptr() as *const std::os::raw::c_char,
+            prev_snap.handle_mut().into(),
+        );
+        if !has_prev {
+            JS_ClearPendingException(raw_cx);
+        }
+
+        let need_als_swap = !host_data.get().is_null() || prev_snap.get().is_object();
+        if need_als_swap {
+            rooted!(in(raw_cx) let next_snap = if host_data.get().is_null() {
+                NullValue()
+            } else {
+                ObjectValue(host_data.get())
+            });
+            let _ = JS_SetProperty(
+                raw_cx,
+                global.handle().into(),
+                ALS_SNAPSHOT_PROP.as_ptr() as *const std::os::raw::c_char,
+                next_snap.handle().into(),
+            );
+        }
+
         if !RunJSMicroTask(&mut realm, job.handle()) {
             JS_ClearPendingException(raw_cx);
+        }
+
+        if need_als_swap {
+            let _ = JS_SetProperty(
+                raw_cx,
+                global.handle().into(),
+                ALS_SNAPSHOT_PROP.as_ptr() as *const std::os::raw::c_char,
+                prev_snap.handle().into(),
+            );
         }
     }
 }
@@ -882,12 +957,69 @@ unsafe extern "C" fn native_http_client_request(
             let headers: HashMap<String, String> =
                 serde_json::from_str(&headers_json).unwrap_or_default();
 
-            http::send_client_request(id, method, url_str, headers, body);
+            let reject_unauthorized = if args.argc_ >= 6 {
+                let ru_val = *args.argv_.add(5);
+                if ru_val.is_boolean() {
+                    ru_val.to_boolean()
+                } else {
+                    true
+                }
+            } else {
+                true
+            };
+
+            http::send_client_request(id, method, url_str, headers, body, reject_unauthorized);
             *vp = BooleanValue(true);
             return true;
         }
     }
     *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_https_listen(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let port = if args.argc_ >= 1 && (*args.argv_.add(0)).is_int32() {
+        (*args.argv_.add(0)).to_int32() as u16
+    } else {
+        443
+    };
+
+    let Some(cx_non_null) = NonNull::new(cx) else {
+        *vp = Int32Value(-1);
+        return true;
+    };
+    let cx_wrapped = JSContext::from_ptr(cx_non_null);
+
+    let host = if args.argc_ >= 2 && (*args.argv_.add(1)).is_string() {
+        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(1)).to_string()).unwrap())
+    } else {
+        "0.0.0.0".to_string()
+    };
+
+    let cert_pem = if args.argc_ >= 3 && (*args.argv_.add(2)).is_string() {
+        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(2)).to_string()).unwrap())
+    } else {
+        String::new()
+    };
+
+    let key_pem = if args.argc_ >= 4 && (*args.argv_.add(3)).is_string() {
+        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(3)).to_string()).unwrap())
+    } else {
+        String::new()
+    };
+
+    match http::start_https_listener(port, &host, &cert_pem, &key_pem) {
+        Ok(id) => *vp = Int32Value(id as i32),
+        Err(err) => {
+            tracing::error!("Failed to start HTTPS server: {}", err);
+            *vp = Int32Value(-1);
+        }
+    }
     true
 }
 
@@ -1167,6 +1299,175 @@ unsafe extern "C" fn native_net_poll_events(
     true
 }
 
+unsafe extern "C" fn native_tls_connect(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let Some(cx_non_null) = NonNull::new(cx) else {
+        *vp = Int32Value(-1);
+        return true;
+    };
+    let cx_wrapped = JSContext::from_ptr(cx_non_null);
+
+    let host = if args.argc_ >= 1 && (*args.argv_.add(0)).is_string() {
+        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(0)).to_string()).unwrap())
+    } else {
+        "127.0.0.1".to_string()
+    };
+
+    let port = if args.argc_ >= 2 && (*args.argv_.add(1)).is_int32() {
+        (*args.argv_.add(1)).to_int32() as u16
+    } else if args.argc_ >= 2 && (*args.argv_.add(1)).is_double() {
+        (*args.argv_.add(1)).to_double() as u16
+    } else {
+        443
+    };
+
+    let options_json = if args.argc_ >= 3 && (*args.argv_.add(2)).is_string() {
+        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(2)).to_string()).unwrap())
+    } else {
+        "{}".to_string()
+    };
+
+    let socket_id = tls::connect_tls_socket(&host, port, &options_json);
+    *vp = Int32Value(socket_id as i32);
+    true
+}
+
+unsafe extern "C" fn native_tls_write(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 2 {
+        let id_val = *args.argv_.add(0);
+        let hex_val = *args.argv_.add(1);
+        let socket_id = if id_val.is_int32() {
+            id_val.to_int32() as u64
+        } else if id_val.is_double() {
+            id_val.to_double() as u64
+        } else {
+            0
+        };
+
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            if hex_val.is_string() {
+                let hex_str =
+                    jsstr_to_string(&cx_wrapped, NonNull::new(hex_val.to_string()).unwrap());
+                if let Some(bytes) = zlib::hex_to_bytes(&hex_str) {
+                    let ok = tls::write_tls_socket(socket_id, bytes);
+                    *vp = BooleanValue(ok);
+                    return true;
+                }
+            }
+        }
+    }
+    *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_tls_close(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let id_val = *args.argv_.add(0);
+        let id = if id_val.is_int32() {
+            id_val.to_int32() as u64
+        } else if id_val.is_double() {
+            id_val.to_double() as u64
+        } else {
+            0
+        };
+        tls::close_tls_socket(id);
+    }
+    *vp = BooleanValue(true);
+    true
+}
+
+unsafe extern "C" fn native_tls_server_listen(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let port = if args.argc_ >= 1 && (*args.argv_.add(0)).is_int32() {
+        (*args.argv_.add(0)).to_int32() as u16
+    } else {
+        443
+    };
+
+    let Some(cx_non_null) = NonNull::new(cx) else {
+        *vp = Int32Value(-1);
+        return true;
+    };
+    let cx_wrapped = JSContext::from_ptr(cx_non_null);
+
+    let host = if args.argc_ >= 2 && (*args.argv_.add(1)).is_string() {
+        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(1)).to_string()).unwrap())
+    } else {
+        "0.0.0.0".to_string()
+    };
+
+    let cert_pem = if args.argc_ >= 3 && (*args.argv_.add(2)).is_string() {
+        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(2)).to_string()).unwrap())
+    } else {
+        String::new()
+    };
+
+    let key_pem = if args.argc_ >= 4 && (*args.argv_.add(3)).is_string() {
+        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(3)).to_string()).unwrap())
+    } else {
+        String::new()
+    };
+
+    match tls::start_tls_server(port, &host, &cert_pem, &key_pem) {
+        Ok(id) => *vp = Int32Value(id as i32),
+        Err(err) => {
+            tracing::error!("Failed to start TLS server: {}", err);
+            *vp = Int32Value(-1);
+        }
+    }
+    true
+}
+
+unsafe extern "C" fn native_tls_server_close(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let id_val = *args.argv_.add(0);
+        let id = if id_val.is_int32() {
+            id_val.to_int32() as u64
+        } else if id_val.is_double() {
+            id_val.to_double() as u64
+        } else {
+            0
+        };
+        tls::close_tls_server(id);
+    }
+    *vp = BooleanValue(true);
+    true
+}
+
+unsafe extern "C" fn native_tls_poll_events(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let json = tls::poll_tls_events();
+    set_string_rval(cx, vp, &json);
+    true
+}
+
 unsafe extern "C" fn native_dns_lookup(
     cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,
@@ -1214,6 +1515,109 @@ unsafe extern "C" fn native_dns_lookup(
             *vp = NullValue();
         }
     }
+    true
+}
+
+unsafe fn get_string_arg(cx: *mut jsapi::JSContext, args: &jsapi::CallArgs, idx: u32) -> String {
+    if args.argc_ > idx {
+        let arg = *args.argv_.add(idx as usize);
+        if arg.is_string() {
+            if let Some(non_null) = NonNull::new(arg.to_string()) {
+                if let Some(cx_non_null) = NonNull::new(cx) {
+                    let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                    return jsstr_to_string(&cx_wrapped, non_null);
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+unsafe fn get_u64_arg(args: &jsapi::CallArgs, idx: u32) -> u64 {
+    if args.argc_ > idx {
+        let arg = *args.argv_.add(idx as usize);
+        if arg.is_int32() {
+            return arg.to_int32().max(0) as u64;
+        } else if arg.is_double() {
+            return arg.to_double().max(0.0) as u64;
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn native_spawn_sync(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let cmd = get_string_arg(cx, &args, 0);
+    let args_json = get_string_arg(cx, &args, 1);
+    let options_json = get_string_arg(cx, &args, 2);
+    let res = child_process::spawn_sync(&cmd, &args_json, &options_json);
+    set_string_rval(cx, vp, &res);
+    true
+}
+
+unsafe extern "C" fn native_spawn_async(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let cmd = get_string_arg(cx, &args, 0);
+    let args_json = get_string_arg(cx, &args, 1);
+    let options_json = get_string_arg(cx, &args, 2);
+    let res = child_process::spawn_async(&cmd, &args_json, &options_json);
+    set_string_rval(cx, vp, &res);
+    true
+}
+
+unsafe extern "C" fn native_child_write_stdin(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let id = get_u64_arg(&args, 0);
+    let data_hex = get_string_arg(cx, &args, 1);
+    let ok = child_process::child_write_stdin(id, &data_hex);
+    *vp = BooleanValue(ok);
+    true
+}
+
+unsafe extern "C" fn native_child_end_stdin(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let id = get_u64_arg(&args, 0);
+    let ok = child_process::child_end_stdin(id);
+    *vp = BooleanValue(ok);
+    true
+}
+
+unsafe extern "C" fn native_child_kill(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let id = get_u64_arg(&args, 0);
+    let signal = get_string_arg(cx, &args, 1);
+    let ok = child_process::child_kill(id, &signal);
+    *vp = BooleanValue(ok);
+    true
+}
+
+unsafe extern "C" fn native_child_poll_events(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let json = child_process::poll_child_events();
+    set_string_rval(cx, vp, &json);
     true
 }
 
@@ -1268,7 +1672,7 @@ impl Runtime {
                 let mut realm = AutoRealm::new_from_handle(cx, global.handle());
                 let realm_cx = &mut realm;
 
-                let native_funcs: [(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32); 41] = [
+                let native_funcs: [(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32); 54] = [
                     ("print", native_print, 1),
                     ("__kod_now", native_now, 0),
                     ("__kod_bench_noop", native_bench_noop, 0),
@@ -1293,8 +1697,9 @@ impl Runtime {
                     ("__kod_http_poll_requests", native_http_poll_requests, 0),
                     ("__kod_http_respond", native_http_respond, 4),
                     ("__kod_http_close", native_http_close, 1),
-                    ("__kod_http_client_request", native_http_client_request, 5),
+                    ("__kod_http_client_request", native_http_client_request, 6),
                     ("__kod_http_poll_client_responses", native_http_poll_client_responses, 0),
+                    ("__kod_https_listen", native_https_listen, 4),
                     ("__kod_crypto_hash", native_crypto_hash, 2),
                     ("__kod_crypto_random_bytes", native_crypto_random_bytes, 1),
                     ("__kod_crypto_random_uuid", native_crypto_random_uuid, 0),
@@ -1309,7 +1714,19 @@ impl Runtime {
                     ("__kod_net_write", native_net_write, 2),
                     ("__kod_net_close", native_net_close, 1),
                     ("__kod_net_poll_events", native_net_poll_events, 0),
+                    ("__kod_tls_connect", native_tls_connect, 3),
+                    ("__kod_tls_write", native_tls_write, 2),
+                    ("__kod_tls_close", native_tls_close, 1),
+                    ("__kod_tls_server_listen", native_tls_server_listen, 4),
+                    ("__kod_tls_server_close", native_tls_server_close, 1),
+                    ("__kod_tls_poll_events", native_tls_poll_events, 0),
                     ("__kod_dns_lookup", native_dns_lookup, 2),
+                    ("__kod_spawn_sync", native_spawn_sync, 3),
+                    ("__kod_spawn_async", native_spawn_async, 3),
+                    ("__kod_child_write_stdin", native_child_write_stdin, 2),
+                    ("__kod_child_end_stdin", native_child_end_stdin, 1),
+                    ("__kod_child_kill", native_child_kill, 2),
+                    ("__kod_child_poll_events", native_child_poll_events, 0),
                 ];
 
                 for (name, func, nargs) in native_funcs {
@@ -1357,10 +1774,12 @@ impl Runtime {
                     globalThis.__kod_active_http_servers.delete(id);
                 }};
 
+                const __alsBind = (fn) => (typeof globalThis.__kod_als_wrap === 'function' ? globalThis.__kod_als_wrap(fn) : fn);
+
                 globalThis.setTimeout = (callback, delay = 0, ...args) => {{
                     const id = ++__timer_counter;
                     const targetTime = __kod_now() + Math.max(0, Number(delay) || 0);
-                    __active_timers.set(id, {{ callback: () => callback(...args), targetTime }});
+                    __active_timers.set(id, {{ callback: __alsBind(() => callback(...args)), targetTime }});
                     return id;
                 }};
 
@@ -1370,7 +1789,7 @@ impl Runtime {
 
                 globalThis.setImmediate = (callback, ...args) => {{
                     const id = ++__timer_counter;
-                    __active_timers.set(id, {{ callback: () => callback(...args), targetTime: 0 }});
+                    __active_timers.set(id, {{ callback: __alsBind(() => callback(...args)), targetTime: 0 }});
                     return id;
                 }};
 
@@ -1381,9 +1800,10 @@ impl Runtime {
                 globalThis.setInterval = (callback, delay = 0, ...args) => {{
                     const id = ++__timer_counter;
                     const interval = Math.max(1, Number(delay) || 0);
+                    const boundCb = __alsBind(() => callback(...args));
                     const runner = () => {{
                         try {{
-                            callback(...args);
+                            boundCb();
                         }} finally {{
                             if (__active_timers.has(id)) {{
                                 __active_timers.set(id, {{
@@ -1503,12 +1923,101 @@ impl Runtime {
                         }}
                     }}
 
+                    if (typeof __kod_tls_poll_events === 'function' && ((globalThis.__active_tls_servers && globalThis.__active_tls_servers.size > 0) || (globalThis.__active_tls_sockets && globalThis.__active_tls_sockets.size > 0))) {{
+                        const rawTls = __kod_tls_poll_events();
+                        if (rawTls && rawTls !== '[]') {{
+                            try {{
+                                const tlsEvents = JSON.parse(rawTls);
+                                for (const ev of tlsEvents) {{
+                                    if (ev.type === 'secureConnection') {{
+                                        const server = globalThis.__active_tls_servers.get(ev.server_id);
+                                        if (server) {{
+                                            const tlsMod = globalThis.require ? globalThis.require('tls') : null;
+                                            if (tlsMod) {{
+                                                const sock = new tlsMod.TLSSocket({{
+                                                    socketId: ev.socket_id,
+                                                    remoteAddress: ev.remote_addr,
+                                                    remotePort: ev.remote_port,
+                                                    authorized: true
+                                                }});
+                                                server.emit('secureConnection', sock);
+                                            }}
+                                        }}
+                                    }} else if (ev.type === 'secureConnect') {{
+                                        const sock = globalThis.__active_tls_sockets.get(ev.socket_id);
+                                        if (sock) {{
+                                            sock.connecting = false;
+                                            sock.authorized = true;
+                                            sock.emit('secureConnect');
+                                        }}
+                                    }} else if (ev.type === 'data') {{
+                                        const sock = globalThis.__active_tls_sockets.get(ev.socket_id);
+                                        if (sock) {{
+                                            const buf = typeof Buffer !== 'undefined' ? Buffer.from(ev.data_hex, 'hex') : ev.data_hex;
+                                            sock.bytesRead += buf.length;
+                                            sock.emit('data', buf);
+                                        }}
+                                    }} else if (ev.type === 'end') {{
+                                        const sock = globalThis.__active_tls_sockets.get(ev.socket_id);
+                                        if (sock) {{
+                                            sock.emit('end');
+                                        }}
+                                    }} else if (ev.type === 'close') {{
+                                        const sock = globalThis.__active_tls_sockets.get(ev.socket_id);
+                                        if (sock) {{
+                                            globalThis.__active_tls_sockets.delete(ev.socket_id);
+                                            sock.emit('close');
+                                        }}
+                                    }} else if (ev.type === 'error') {{
+                                        const sock = globalThis.__active_tls_sockets.get(ev.socket_id);
+                                        if (sock) {{
+                                            sock.emit('error', new Error(ev.error));
+                                        }}
+                                    }}
+                                }}
+                            }} catch (e) {{
+                                console.error('TLS dispatch error:', e);
+                            }}
+                        }}
+                    }}
+
+                    if (typeof __kod_child_poll_events === 'function' && globalThis.__active_child_processes && globalThis.__active_child_processes.size > 0) {{
+                        const rawChild = __kod_child_poll_events();
+                        if (rawChild && rawChild !== '[]') {{
+                            try {{
+                                const childEvents = JSON.parse(rawChild);
+                                for (const ev of childEvents) {{
+                                    const child = globalThis.__active_child_processes.get(ev.id);
+                                    if (!child) continue;
+                                    if (ev.type === 'stdout') {{
+                                        const buf = typeof Buffer !== 'undefined' ? Buffer.from(ev.data_hex, 'hex') : ev.data_hex;
+                                        child.stdout.push(buf);
+                                    }} else if (ev.type === 'stdout_end') {{
+                                        child.stdout.push(null);
+                                    }} else if (ev.type === 'stderr') {{
+                                        const buf = typeof Buffer !== 'undefined' ? Buffer.from(ev.data_hex, 'hex') : ev.data_hex;
+                                        child.stderr.push(buf);
+                                    }} else if (ev.type === 'stderr_end') {{
+                                        child.stderr.push(null);
+                                    }} else if (ev.type === 'error') {{
+                                        child.emit('error', new Error(ev.error));
+                                    }} else if (ev.type === 'exit') {{
+                                        child.exitCode = ev.code;
+                                        child.signalCode = ev.signal;
+                                        child.emit('exit', ev.code, ev.signal);
+                                    }} else if (ev.type === 'close') {{
+                                        globalThis.__active_child_processes.delete(ev.id);
+                                        child.emit('close', ev.code, ev.signal);
+                                    }}
+                                }}
+                            }} catch (e) {{
+                                console.error('Child process dispatch error:', e);
+                            }}
+                        }}
+                    }}
+
+                    const hasWork = __kod_has_async_work();
                     const hasTimers = __active_timers.size > 0;
-                    const hasServers = globalThis.__kod_active_http_servers.size > 0;
-                    const hasClients = globalThis.__pending_client_requests && globalThis.__pending_client_requests.size > 0;
-                    const hasNetServers = globalThis.__active_net_servers && globalThis.__active_net_servers.size > 0;
-                    const hasNetSockets = globalThis.__active_net_sockets && globalThis.__active_net_sockets.size > 0;
-                    const hasWork = hasServers || hasClients || hasNetServers || hasNetSockets;
 
                     if (!hasTimers && !hasWork) return -1;
                     if (!hasTimers && hasWork) return 5;
@@ -1521,6 +2030,27 @@ impl Runtime {
                     return Math.max(0, Math.min(minDelay, hasWork ? 5 : minDelay));
                 }};
 
+                function __kod_has_async_work() {{
+                    const hasServers = globalThis.__kod_active_http_servers.size > 0;
+                    const hasClients = globalThis.__pending_client_requests && globalThis.__pending_client_requests.size > 0;
+                    const hasNetServers = globalThis.__active_net_servers && globalThis.__active_net_servers.size > 0;
+                    const hasNetSockets = globalThis.__active_net_sockets && globalThis.__active_net_sockets.size > 0;
+                    const hasTlsServers = globalThis.__active_tls_servers && globalThis.__active_tls_servers.size > 0;
+                    const hasTlsSockets = globalThis.__active_tls_sockets && globalThis.__active_tls_sockets.size > 0;
+                    let hasChildren = false;
+                    if (globalThis.__active_child_processes && globalThis.__active_child_processes.size > 0) {{
+                        for (const ch of globalThis.__active_child_processes.values()) {{
+                            if (ch._ref !== false) {{
+                                hasChildren = true;
+                                break;
+                            }}
+                        }}
+                    }}
+                    return hasServers || hasClients || hasNetServers || hasNetSockets || hasTlsServers || hasTlsSockets || hasChildren;
+                }}
+
+                globalThis.__kod_has_pending_work = () => __active_timers.size > 0 || __kod_has_async_work();
+
                 globalThis.__kod_builtin_path = {:?};
                 globalThis.__kod_builtin_events = {:?};
                 globalThis.__kod_builtin_fs = {:?};
@@ -1528,9 +2058,11 @@ impl Runtime {
                 globalThis.__kod_builtin_util = {:?};
                 globalThis.__kod_builtin_os = {:?};
                 globalThis.__kod_builtin_http = {:?};
+                globalThis.__kod_builtin_https = {:?};
                 globalThis.__kod_builtin_crypto = {:?};
                 globalThis.__kod_builtin_zlib = {:?};
                 globalThis.__kod_builtin_net = {:?};
+                globalThis.__kod_builtin_tls = {:?};
                 globalThis.__kod_builtin_stream = {:?};
                 globalThis.__kod_builtin_dns = {:?};
                 globalThis.__kod_builtin_url = {:?};
@@ -1539,27 +2071,62 @@ impl Runtime {
                 globalThis.__kod_builtin_tty = {:?};
                 globalThis.__kod_builtin_assert = {:?};
                 globalThis.__kod_builtin_diagnostics_channel = {:?};
+                globalThis.__kod_builtin_child_process = {:?};
+                globalThis.__kod_builtin_async_hooks = {:?};
                 {}
+                globalThis.__kod_esm_cache = Object.create(null);
+                globalThis.__kod_get_cjs_export_keys = function(id) {{
+                  const m = globalThis.require(id);
+                  if (m === null || (typeof m !== 'object' && typeof m !== 'function')) return '[]';
+                  const identRe = /^[A-Za-z_$][A-Za-z0-9_$]*$/;
+                  const reserved = new Set([
+                    'await', 'break', 'case', 'catch', 'class', 'const', 'continue', 'debugger',
+                    'default', 'delete', 'do', 'else', 'enum', 'export', 'extends', 'false',
+                    'finally', 'for', 'function', 'if', 'implements', 'import', 'in',
+                    'instanceof', 'interface', 'let', 'new', 'null', 'package', 'private',
+                    'protected', 'public', 'return', 'static', 'super', 'switch', 'this',
+                    'throw', 'true', 'try', 'typeof', 'var', 'void', 'while', 'with', 'yield'
+                  ]);
+                  const keys = Object.keys(m).filter(k => identRe.test(k) && !reserved.has(k));
+                  return JSON.stringify(keys);
+                }};
                 "#,
-                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, CRYPTO_JS, ZLIB_JS, NET_JS, STREAM_JS, DNS_JS, URL_JS, STRING_DECODER_JS, QUERYSTRING_JS, TTY_JS, ASSERT_JS, DIAGNOSTICS_CHANNEL_JS, LOADER_JS
+                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, HTTPS_JS, CRYPTO_JS, ZLIB_JS, NET_JS, TLS_JS, STREAM_JS, DNS_JS, URL_JS, STRING_DECODER_JS, QUERYSTRING_JS, TTY_JS, ASSERT_JS, DIAGNOSTICS_CHANNEL_JS, CHILD_PROCESS_JS, ASYNC_HOOKS_JS, LOADER_JS
             );
             let prelude_opts = CompileOptionsWrapper::new(cx, CString::new("<prelude>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?, 1);
             let _ = evaluate_script(cx, global.handle(), &prelude, rval.handle_mut(), prelude_opts);
 
-            let c_filename = CString::new(filename)
-                .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
-            let options = CompileOptionsWrapper::new(cx, c_filename, 1);
+            let _esm_cache_guard = esm::EsmCacheGuard::new();
+            let rt = jsapi::JS_GetRuntime(raw_cx);
+            jsapi::SetModuleLoadHook(rt, Some(esm::module_load_hook));
+            jsapi::SetModuleMetadataHook(rt, Some(esm::module_metadata_hook));
 
-            let abs_path = std::fs::canonicalize(filename)
-                .unwrap_or_else(|_| Path::new(filename).to_path_buf());
-            let filename_str = abs_path.display().to_string();
-            let dirname_str = abs_path
-                .parent()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| ".".to_string());
+            let is_esm = esm::is_esm_entry(filename);
+            let mut esm_eval_promise: Option<*mut jsapi::JSObject> = None;
+            rooted!(in(raw_cx) let mut esm_eval_promise_root = ptr::null_mut::<jsapi::JSObject>());
 
-            let wrapped_source = format!(
-                r#"(function() {{
+            let res = if is_esm {
+                let p = esm::start_esm_entry(cx, global.handle(), source, filename)?;
+                if let Some(ptr) = p {
+                    esm_eval_promise_root.set(ptr);
+                    esm_eval_promise = Some(ptr);
+                }
+                Ok(())
+            } else {
+                let c_filename = CString::new(filename)
+                    .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                let options = CompileOptionsWrapper::new(cx, c_filename, 1);
+
+                let abs_path = std::fs::canonicalize(filename)
+                    .unwrap_or_else(|_| Path::new(filename).to_path_buf());
+                let filename_str = abs_path.display().to_string();
+                let dirname_str = abs_path
+                    .parent()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| ".".to_string());
+
+                let wrapped_source = format!(
+                    r#"(function() {{
   const __filename = {:?};
   const __dirname = {:?};
   const module = {{ exports: {{}}, id: __filename, filename: __filename, loaded: false }};
@@ -1570,17 +2137,19 @@ impl Runtime {
   }})(exports, localRequire, module, __filename, __dirname);
   return module.exports;
 }})( )"#,
-                filename_str, dirname_str, source
-            );
+                    filename_str, dirname_str, source
+                );
 
-            let res = evaluate_script(
-                cx,
-                global.handle(),
-                &wrapped_source,
-                rval.handle_mut(),
-                options,
-            );
-            RunJobs(cx);
+                let r = evaluate_script(
+                    cx,
+                    global.handle(),
+                    &wrapped_source,
+                    rval.handle_mut(),
+                    options,
+                );
+                RunJobs(cx);
+                r
+            };
 
             // Drive Event Loop while there are active pending timers
             loop {
@@ -1604,11 +2173,24 @@ impl Runtime {
                 };
 
                 if delay_ms < 0.0 {
-                    break;
+                    rooted!(in(raw_cx) let mut has_work_rval = UndefinedValue());
+                    let work_name = CString::new("<work_check>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                    let work_opts = CompileOptionsWrapper::new(cx, work_name, 1);
+                    let _ = evaluate_script(cx, global.handle(), "__kod_has_pending_work();", has_work_rval.handle_mut(), work_opts);
+                    let has_more = has_work_rval.get().is_boolean() && has_work_rval.get().to_boolean();
+                    if !has_more {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
                 }
 
                 let sleep_ms = (delay_ms.ceil() as u64).clamp(1, 50);
                 std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+            }
+
+            if is_esm {
+                esm::finish_esm_evaluation(cx, global.handle(), esm_eval_promise, filename)?;
             }
 
             match res {

@@ -281,8 +281,9 @@ globalThis.fetch = function(url, options = {}) {
       reject
     });
 
+    const rejectUnauthorized = options.rejectUnauthorized !== false;
     if (typeof __kod_http_client_request === 'function') {
-      __kod_http_client_request(id, method, String(url), JSON.stringify(headers), body || '');
+      __kod_http_client_request(id, method, String(url), JSON.stringify(headers), body || '', rejectUnauthorized);
     } else {
       reject(new Error('Native HTTP client is not available'));
     }
