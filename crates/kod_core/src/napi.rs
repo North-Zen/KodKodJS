@@ -11,16 +11,20 @@ use mozjs::jsapi::{self, Heap, JS_CallArgsFromVp, JS_GetFunctionObject, JS_Objec
 use mozjs::jsval::{BooleanValue, DoubleValue, Int32Value, JSVal, NullValue, ObjectValue, UndefinedValue};
 use mozjs::rooted;
 use mozjs::rust::wrappers2::{
-    Construct, CurrentGlobalOrNull, GetArrayLength, JS_ClearPendingException, JS_DefineProperty,
-    JS_GetElement, JS_GetPendingException, JS_GetProperty, JS_HasProperty, JS_IsExceptionPending,
-    JS_NewPlainObject, JS_SetElement, JS_SetPendingException, JS_SetProperty, NewArrayObject1,
-    NewFunctionWithReserved,
+    Call, Construct, CurrentGlobalOrNull, GetArrayLength, IsArray, JS_ClearPendingException,
+    JS_DefineProperty, JS_DeletePropertyById, JS_GetElement, JS_GetPendingException,
+    JS_GetProperty, JS_GetPropertyById, JS_HasInstance, JS_HasProperty, JS_HasPropertyById,
+    JS_IsExceptionPending, JS_NewPlainObject, JS_SetElement, JS_SetPendingException, JS_SetProperty,
+    JS_SetPropertyById, JS_ValueToId, NewArrayObject1, NewFunctionWithReserved, StrictlyEqual,
 };
+use mozjs::rust::HandleObject;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::path::Path;
 use std::ptr::{self, NonNull};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 // ============================================================================
 // N-API C Types & Constants
@@ -59,6 +63,20 @@ pub const napi_default: napi_property_attributes = 0;
 pub const napi_writable: napi_property_attributes = 1 << 0;
 pub const napi_enumerable: napi_property_attributes = 1 << 1;
 pub const napi_configurable: napi_property_attributes = 1 << 2;
+pub const napi_static: napi_property_attributes = 1 << 10;
+
+pub type napi_typedarray_type = c_int;
+pub const napi_int8_array: napi_typedarray_type = 0;
+pub const napi_uint8_array: napi_typedarray_type = 1;
+pub const napi_uint8_clamped_array: napi_typedarray_type = 2;
+pub const napi_int16_array: napi_typedarray_type = 3;
+pub const napi_uint16_array: napi_typedarray_type = 4;
+pub const napi_int32_array: napi_typedarray_type = 5;
+pub const napi_uint32_array: napi_typedarray_type = 6;
+pub const napi_float32_array: napi_typedarray_type = 7;
+pub const napi_float64_array: napi_typedarray_type = 8;
+pub const napi_bigint64_array: napi_typedarray_type = 9;
+pub const napi_biguint64_array: napi_typedarray_type = 10;
 
 pub const NAPI_AUTO_LENGTH: usize = usize::MAX;
 
@@ -73,11 +91,20 @@ pub type napi_ref = *mut NapiRefImpl;
 pub type napi_handle_scope = *mut c_void;
 pub type napi_escapable_handle_scope = *mut c_void;
 pub type napi_callback_info = *mut NapiCallbackInfoImpl;
+pub type napi_deferred = *mut NapiDeferredImpl;
+pub type napi_async_work = *mut NapiAsyncWorkImpl;
 
 pub type napi_callback =
     Option<unsafe extern "C" fn(env: napi_env, info: napi_callback_info) -> napi_value>;
 pub type napi_addon_register_func =
     Option<unsafe extern "C" fn(env: napi_env, exports: napi_value) -> napi_value>;
+pub type napi_finalize = Option<
+    unsafe extern "C" fn(env: napi_env, finalize_data: *mut c_void, finalize_hint: *mut c_void),
+>;
+pub type napi_async_execute_callback =
+    Option<unsafe extern "C" fn(env: napi_env, data: *mut c_void)>;
+pub type napi_async_complete_callback =
+    Option<unsafe extern "C" fn(env: napi_env, status: napi_status, data: *mut c_void)>;
 
 #[repr(C)]
 pub struct napi_property_descriptor {
@@ -120,7 +147,68 @@ pub struct NapiCallbackInfoImpl {
     argc: usize,
     argv: Vec<napi_value>,
     this_arg: napi_value,
+    new_target: napi_value,
     data: *mut c_void,
+}
+
+pub struct NapiDeferredImpl {
+    promise: RootedTraceableBox<Heap<*mut jsapi::JSObject>>,
+}
+
+pub struct NapiAsyncWorkImpl {
+    env: napi_env,
+    execute: napi_async_execute_callback,
+    complete: napi_async_complete_callback,
+    data: *mut c_void,
+}
+
+struct NapiWrapEntry {
+    native_object: *mut c_void,
+    #[allow(dead_code)]
+    finalize_cb: napi_finalize,
+    #[allow(dead_code)]
+    finalize_hint: *mut c_void,
+}
+
+#[derive(Copy, Clone)]
+struct SendPtr<T>(*mut T);
+unsafe impl<T> Send for SendPtr<T> {}
+
+static PENDING_ASYNC_WORK_COUNT: AtomicUsize = AtomicUsize::new(0);
+static NAPI_ASYNC_QUEUE: OnceLock<Mutex<VecDeque<SendPtr<NapiAsyncWorkImpl>>>> = OnceLock::new();
+
+fn async_queue() -> &'static Mutex<VecDeque<SendPtr<NapiAsyncWorkImpl>>> {
+    NAPI_ASYNC_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+pub fn has_async_work() -> bool {
+    PENDING_ASYNC_WORK_COUNT.load(Ordering::SeqCst) > 0
+}
+
+pub unsafe fn poll_async_work(_raw_cx: *mut jsapi::JSContext) -> usize {
+    let items: Vec<SendPtr<NapiAsyncWorkImpl>> = {
+        let mut q = async_queue().lock().unwrap();
+        q.drain(..).collect()
+    };
+    let count = items.len();
+    for item in items {
+        PENDING_ASYNC_WORK_COUNT.fetch_sub(1, Ordering::SeqCst);
+        let work = item.0;
+        if work.is_null() {
+            continue;
+        }
+        let env = (*work).env;
+        let complete = (*work).complete;
+        let data = (*work).data;
+        if !env.is_null() {
+            let scope = (*env).push_scope(false);
+            if let Some(cb) = complete {
+                cb(env, napi_ok, data);
+            }
+            let _ = (*env).pop_scope(scope);
+        }
+    }
+    count
 }
 
 struct NapiScope {
@@ -143,6 +231,8 @@ pub struct NapiEnvImpl {
     last_error_msg: CString,
     callbacks: HashMap<u32, NapiCallbackEntry>,
     next_cb_id: u32,
+    wraps: HashMap<u64, NapiWrapEntry>,
+    next_wrap_id: u64,
 }
 
 impl NapiEnvImpl {
@@ -159,6 +249,8 @@ impl NapiEnvImpl {
             last_error_msg: CString::new("").unwrap(),
             callbacks: HashMap::new(),
             next_cb_id: 1,
+            wraps: HashMap::new(),
+            next_wrap_id: 1,
         }
     }
 
@@ -339,11 +431,18 @@ unsafe extern "C" fn napi_js_trampoline(
     }
     let this_val = args.thisv().get();
     let this_arg = env.alloc_value(this_val);
+    let new_target_val = if args.is_constructing() {
+        args.new_target().get()
+    } else {
+        UndefinedValue()
+    };
+    let new_target = env.alloc_value(new_target_val);
 
     let mut cb_info = NapiCallbackInfoImpl {
         argc: argc as usize,
         argv,
         this_arg,
+        new_target,
         data: entry.data,
     };
 
@@ -1386,6 +1485,1277 @@ pub unsafe extern "C" fn napi_define_properties(
     env_ref.clear_error()
 }
 
+// ============================================================================
+// Call & Coercion
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_call_function(
+    env: napi_env,
+    recv: napi_value,
+    func: napi_value,
+    argc: usize,
+    argv: *const napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || func.is_null() || (argc > 0 && argv.is_null()) {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let recv_val = unwrap_val(recv).unwrap_or_else(UndefinedValue);
+    let func_val = match unwrap_val(func) {
+        Some(v) if v.is_object() && JS_ObjectIsFunction(v.to_object()) => v,
+        _ => return env_ref.set_error(napi_function_expected, "Expected function"),
+    };
+
+    let mut args_vec = Vec::with_capacity(argc);
+    if argc > 0 {
+        let slice = std::slice::from_raw_parts(argv, argc);
+        for &arg in slice {
+            args_vec.push(unwrap_val(arg).unwrap_or_else(UndefinedValue));
+        }
+    }
+
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let recv_root = recv_val);
+    rooted!(in(raw_cx) let func_root = func_val);
+    rooted!(in(raw_cx) let mut rval = UndefinedValue());
+
+    let args = jsapi::HandleValueArray {
+        length_: args_vec.len(),
+        elements_: if args_vec.is_empty() {
+            ptr::null_mut()
+        } else {
+            args_vec.as_ptr() as *mut JSVal
+        },
+    };
+
+    let ok = Call(
+        &mut cx,
+        recv_root.handle(),
+        func_root.handle(),
+        &args,
+        rval.handle_mut(),
+    );
+    if !ok {
+        if JS_IsExceptionPending(&cx) {
+            return napi_pending_exception;
+        }
+        return env_ref.set_error(napi_generic_failure, "Function call failed");
+    }
+    if !result.is_null() {
+        *result = env_ref.alloc_value(rval.get());
+    }
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_new_instance(
+    env: napi_env,
+    constructor: napi_value,
+    argc: usize,
+    argv: *const napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || constructor.is_null() || result.is_null() || (argc > 0 && argv.is_null()) {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let ctor_val = match unwrap_val(constructor) {
+        Some(v) if v.is_object() => v,
+        _ => return env_ref.set_error(napi_function_expected, "Expected constructor"),
+    };
+
+    let mut args_vec = Vec::with_capacity(argc);
+    if argc > 0 {
+        let slice = std::slice::from_raw_parts(argv, argc);
+        for &arg in slice {
+            args_vec.push(unwrap_val(arg).unwrap_or_else(UndefinedValue));
+        }
+    }
+
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let ctor_root = ctor_val);
+    rooted!(in(raw_cx) let new_target = ctor_val.to_object());
+    rooted!(in(raw_cx) let mut obj_rval = ptr::null_mut::<jsapi::JSObject>());
+
+    let args = jsapi::HandleValueArray {
+        length_: args_vec.len(),
+        elements_: if args_vec.is_empty() {
+            ptr::null_mut()
+        } else {
+            args_vec.as_ptr() as *mut JSVal
+        },
+    };
+
+    let ok = Construct(
+        &mut cx,
+        ctor_root.handle(),
+        new_target.handle(),
+        &args,
+        obj_rval.handle_mut(),
+    );
+    if !ok || obj_rval.get().is_null() {
+        if JS_IsExceptionPending(&cx) {
+            return napi_pending_exception;
+        }
+        return env_ref.set_error(napi_generic_failure, "Constructor call failed");
+    }
+    *result = env_ref.alloc_value(ObjectValue(obj_rval.get()));
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_get_new_target(
+    env: napi_env,
+    cbinfo: napi_callback_info,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || cbinfo.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    *result = (*cbinfo).new_target;
+    (*env).clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_coerce_to_bool(
+    env: napi_env,
+    value: napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let val = match unwrap_val(value) {
+        Some(v) => v,
+        None => return env_ref.set_error(napi_invalid_arg, "Null napi_value"),
+    };
+    let raw_cx = env_ref.cx;
+    rooted!(in(raw_cx) let val_root = val);
+    let b = jsapi::ToBooleanSlow(val_root.handle().into());
+    *result = env_ref.alloc_value(BooleanValue(b));
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_coerce_to_number(
+    env: napi_env,
+    value: napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let val = match unwrap_val(value) {
+        Some(v) => v,
+        None => return env_ref.set_error(napi_invalid_arg, "Null napi_value"),
+    };
+    let raw_cx = env_ref.cx;
+    let cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let val_root = val);
+    let mut num = 0.0f64;
+    if !jsapi::ToNumberSlow(raw_cx, val_root.handle().into(), &mut num) {
+        if JS_IsExceptionPending(&cx) {
+            return napi_pending_exception;
+        }
+        return env_ref.set_error(napi_generic_failure, "Failed to coerce to number");
+    }
+    *result = env_ref.alloc_value(DoubleValue(num));
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_coerce_to_object(
+    env: napi_env,
+    value: napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let val = match unwrap_val(value) {
+        Some(v) => v,
+        None => return env_ref.set_error(napi_invalid_arg, "Null napi_value"),
+    };
+    let raw_cx = env_ref.cx;
+    let cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let val_root = val);
+    let obj = jsapi::ToObjectSlow(raw_cx, val_root.handle().into(), false);
+    if obj.is_null() {
+        if JS_IsExceptionPending(&cx) {
+            return napi_pending_exception;
+        }
+        return env_ref.set_error(napi_generic_failure, "Failed to coerce to object");
+    }
+    *result = env_ref.alloc_value(ObjectValue(obj));
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_coerce_to_string(
+    env: napi_env,
+    value: napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let val = match unwrap_val(value) {
+        Some(v) => v,
+        None => return env_ref.set_error(napi_invalid_arg, "Null napi_value"),
+    };
+    let raw_cx = env_ref.cx;
+    let cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let val_root = val);
+    let s = jsapi::ToStringSlow(raw_cx, val_root.handle().into());
+    if s.is_null() {
+        if JS_IsExceptionPending(&cx) {
+            return napi_pending_exception;
+        }
+        return env_ref.set_error(napi_generic_failure, "Failed to coerce to string");
+    }
+    *result = env_ref.alloc_value(mozjs::jsval::StringValue(&*s));
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_strict_equals(
+    env: napi_env,
+    lhs: napi_value,
+    rhs: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let lval = match unwrap_val(lhs) {
+        Some(v) => v,
+        None => return env_ref.set_error(napi_invalid_arg, "Null lhs"),
+    };
+    let rval = match unwrap_val(rhs) {
+        Some(v) => v,
+        None => return env_ref.set_error(napi_invalid_arg, "Null rhs"),
+    };
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let lhs_root = lval);
+    rooted!(in(raw_cx) let rhs_root = rval);
+    let mut eq = false;
+    if !StrictlyEqual(&mut cx, lhs_root.handle(), rhs_root.handle(), &mut eq) {
+        return env_ref.set_error(napi_generic_failure, "Strict equals failed");
+    }
+    *result = eq;
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_instanceof(
+    env: napi_env,
+    object: napi_value,
+    constructor: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let obj_val = match unwrap_val(object) {
+        Some(v) => v,
+        None => return env_ref.set_error(napi_invalid_arg, "Null object"),
+    };
+    let ctor_obj = match unwrap_val(constructor) {
+        Some(v) if v.is_object() => v.to_object(),
+        _ => return env_ref.set_error(napi_function_expected, "Expected constructor"),
+    };
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let ctor_root = ctor_obj);
+    rooted!(in(raw_cx) let obj_root = obj_val);
+    let mut is_inst = false;
+    if !JS_HasInstance(&mut cx, ctor_root.handle(), obj_root.handle(), &mut is_inst) {
+        if JS_IsExceptionPending(&cx) {
+            return napi_pending_exception;
+        }
+        return env_ref.set_error(napi_generic_failure, "instanceof failed");
+    }
+    *result = is_inst;
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_is_array(
+    env: napi_env,
+    value: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let val = match unwrap_val(value) {
+        Some(v) => v,
+        None => return env_ref.set_error(napi_invalid_arg, "Null napi_value"),
+    };
+    if !val.is_object() {
+        *result = false;
+        return env_ref.clear_error();
+    }
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let obj_root = val.to_object());
+    let mut is_arr = false;
+    if !IsArray(&mut cx, obj_root.handle(), &mut is_arr) {
+        return env_ref.set_error(napi_generic_failure, "is_array check failed");
+    }
+    *result = is_arr;
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_get_property_names(
+    env: napi_env,
+    object: napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let obj_val = match unwrap_val(object) {
+        Some(v) if v.is_object() => v,
+        _ => return env_ref.set_error(napi_object_expected, "Expected object"),
+    };
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let global = CurrentGlobalOrNull(&cx));
+    rooted!(in(raw_cx) let mut object_ctor = UndefinedValue());
+    if global.get().is_null()
+        || !JS_GetProperty(
+            &mut cx,
+            global.handle(),
+            b"Object\0".as_ptr() as *const c_char,
+            object_ctor.handle_mut(),
+        )
+        || !object_ctor.get().is_object()
+    {
+        return env_ref.set_error(napi_generic_failure, "Missing global Object");
+    }
+    rooted!(in(raw_cx) let ctor_obj = object_ctor.get().to_object());
+    rooted!(in(raw_cx) let mut keys_fn = UndefinedValue());
+    if !JS_GetProperty(
+        &mut cx,
+        ctor_obj.handle(),
+        b"keys\0".as_ptr() as *const c_char,
+        keys_fn.handle_mut(),
+    ) || !keys_fn.get().is_object()
+    {
+        return env_ref.set_error(napi_generic_failure, "Missing Object.keys");
+    }
+    let args_arr = [obj_val];
+    let args = jsapi::HandleValueArray {
+        length_: 1,
+        elements_: args_arr.as_ptr() as *mut JSVal,
+    };
+    rooted!(in(raw_cx) let mut rval = UndefinedValue());
+    if !Call(&mut cx, object_ctor.handle(), keys_fn.handle(), &args, rval.handle_mut()) {
+        if JS_IsExceptionPending(&cx) {
+            return napi_pending_exception;
+        }
+        return env_ref.set_error(napi_generic_failure, "Object.keys failed");
+    }
+    *result = env_ref.alloc_value(rval.get());
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_set_property(
+    env: napi_env,
+    object: napi_value,
+    key: napi_value,
+    value: napi_value,
+) -> napi_status {
+    if env.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let obj = match unwrap_val(object) {
+        Some(v) if v.is_object() => v.to_object(),
+        _ => return env_ref.set_error(napi_object_expected, "Expected object"),
+    };
+    let key_val = match unwrap_val(key) {
+        Some(v) => v,
+        None => return env_ref.set_error(napi_invalid_arg, "Null key"),
+    };
+    let val = unwrap_val(value).unwrap_or_else(UndefinedValue);
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let obj_root = obj);
+    rooted!(in(raw_cx) let key_root = key_val);
+    rooted!(in(raw_cx) let val_root = val);
+    rooted!(in(raw_cx) let mut id = jsapi::PropertyKey { asBits_: 0 });
+    if !JS_ValueToId(&mut cx, key_root.handle(), id.handle_mut()) {
+        return env_ref.set_error(napi_generic_failure, "Failed to convert key to property id");
+    }
+    if !JS_SetPropertyById(&mut cx, obj_root.handle(), id.handle(), val_root.handle()) {
+        if JS_IsExceptionPending(&cx) {
+            return napi_pending_exception;
+        }
+        return env_ref.set_error(napi_generic_failure, "Failed to set property");
+    }
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_get_property(
+    env: napi_env,
+    object: napi_value,
+    key: napi_value,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let obj = match unwrap_val(object) {
+        Some(v) if v.is_object() => v.to_object(),
+        _ => return env_ref.set_error(napi_object_expected, "Expected object"),
+    };
+    let key_val = match unwrap_val(key) {
+        Some(v) => v,
+        None => return env_ref.set_error(napi_invalid_arg, "Null key"),
+    };
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let obj_root = obj);
+    rooted!(in(raw_cx) let key_root = key_val);
+    rooted!(in(raw_cx) let mut id = jsapi::PropertyKey { asBits_: 0 });
+    if !JS_ValueToId(&mut cx, key_root.handle(), id.handle_mut()) {
+        return env_ref.set_error(napi_generic_failure, "Failed to convert key to property id");
+    }
+    rooted!(in(raw_cx) let mut rval = UndefinedValue());
+    if !JS_GetPropertyById(&mut cx, obj_root.handle(), id.handle(), rval.handle_mut()) {
+        if JS_IsExceptionPending(&cx) {
+            return napi_pending_exception;
+        }
+        return env_ref.set_error(napi_generic_failure, "Failed to get property");
+    }
+    *result = env_ref.alloc_value(rval.get());
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_has_property(
+    env: napi_env,
+    object: napi_value,
+    key: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let obj = match unwrap_val(object) {
+        Some(v) if v.is_object() => v.to_object(),
+        _ => return env_ref.set_error(napi_object_expected, "Expected object"),
+    };
+    let key_val = match unwrap_val(key) {
+        Some(v) => v,
+        None => return env_ref.set_error(napi_invalid_arg, "Null key"),
+    };
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let obj_root = obj);
+    rooted!(in(raw_cx) let key_root = key_val);
+    rooted!(in(raw_cx) let mut id = jsapi::PropertyKey { asBits_: 0 });
+    if !JS_ValueToId(&mut cx, key_root.handle(), id.handle_mut()) {
+        return env_ref.set_error(napi_generic_failure, "Failed to convert key to property id");
+    }
+    let mut found = false;
+    if !JS_HasPropertyById(&mut cx, obj_root.handle(), id.handle(), &mut found) {
+        if JS_IsExceptionPending(&cx) {
+            return napi_pending_exception;
+        }
+        return env_ref.set_error(napi_generic_failure, "Failed to check property");
+    }
+    *result = found;
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_delete_property(
+    env: napi_env,
+    object: napi_value,
+    key: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    if env.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let obj = match unwrap_val(object) {
+        Some(v) if v.is_object() => v.to_object(),
+        _ => return env_ref.set_error(napi_object_expected, "Expected object"),
+    };
+    let key_val = match unwrap_val(key) {
+        Some(v) => v,
+        None => return env_ref.set_error(napi_invalid_arg, "Null key"),
+    };
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let obj_root = obj);
+    rooted!(in(raw_cx) let key_root = key_val);
+    rooted!(in(raw_cx) let mut id = jsapi::PropertyKey { asBits_: 0 });
+    if !JS_ValueToId(&mut cx, key_root.handle(), id.handle_mut()) {
+        return env_ref.set_error(napi_generic_failure, "Failed to convert key to property id");
+    }
+    let mut deleted = jsapi::ObjectOpResult { code_: 0 };
+    if !JS_DeletePropertyById(&mut cx, obj_root.handle(), id.handle(), &mut deleted) {
+        if JS_IsExceptionPending(&cx) {
+            return napi_pending_exception;
+        }
+        return env_ref.set_error(napi_generic_failure, "Failed to delete property");
+    }
+    if !result.is_null() {
+        *result = deleted.code_ == 0;
+    }
+    env_ref.clear_error()
+}
+
+// ============================================================================
+// Buffer / ArrayBuffer / TypedArray
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_is_buffer(
+    env: napi_env,
+    value: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let val = match unwrap_val(value) {
+        Some(v) => v,
+        None => {
+            *result = false;
+            return env_ref.clear_error();
+        }
+    };
+    if !val.is_object() {
+        *result = false;
+        return env_ref.clear_error();
+    }
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    let obj = val.to_object();
+    rooted!(in(raw_cx) let obj_root = obj);
+    rooted!(in(raw_cx) let mut is_buf_prop = UndefinedValue());
+    let has_flag = JS_GetProperty(
+        &mut cx,
+        obj_root.handle(),
+        b"_isBuffer\0".as_ptr() as *const c_char,
+        is_buf_prop.handle_mut(),
+    ) && is_buf_prop.get().is_boolean()
+        && is_buf_prop.get().to_boolean();
+    *result = has_flag
+        || (jsapi::JS_IsTypedArrayObject(obj)
+            && jsapi::JS_GetArrayBufferViewType(obj) == jsapi::JS::Scalar::Type::Uint8);
+    env_ref.clear_error()
+}
+
+unsafe fn create_buffer_object(env_ref: &mut NapiEnvImpl, length: usize) -> Result<*mut jsapi::JSObject, napi_status> {
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    // Create an ArrayBuffer so the backing store is out-of-line (stable pointer) when length > 0,
+    // then wrap it in globalThis.Buffer if available (else Uint8Array).
+    let ab = jsapi::NewArrayBuffer(raw_cx, length);
+    if ab.is_null() {
+        return Err(env_ref.set_error(napi_generic_failure, "Failed to allocate ArrayBuffer"));
+    }
+    rooted!(in(raw_cx) let ab_val = ObjectValue(ab));
+    rooted!(in(raw_cx) let global = CurrentGlobalOrNull(&cx));
+    rooted!(in(raw_cx) let mut buf_ctor = UndefinedValue());
+    if !global.get().is_null()
+        && JS_GetProperty(
+            &mut cx,
+            global.handle(),
+            b"Buffer\0".as_ptr() as *const c_char,
+            buf_ctor.handle_mut(),
+        )
+        && buf_ctor.get().is_object()
+    {
+        rooted!(in(raw_cx) let ctor_obj = buf_ctor.get().to_object());
+        rooted!(in(raw_cx) let mut from_fn = UndefinedValue());
+        if JS_GetProperty(
+            &mut cx,
+            ctor_obj.handle(),
+            b"from\0".as_ptr() as *const c_char,
+            from_fn.handle_mut(),
+        ) && from_fn.get().is_object()
+        {
+            let args_arr = [ab_val.get()];
+            let args = jsapi::HandleValueArray {
+                length_: 1,
+                elements_: args_arr.as_ptr() as *mut JSVal,
+            };
+            rooted!(in(raw_cx) let mut rval = UndefinedValue());
+            if Call(&mut cx, buf_ctor.handle(), from_fn.handle(), &args, rval.handle_mut())
+                && rval.get().is_object()
+            {
+                return Ok(rval.get().to_object());
+            }
+        }
+    }
+    rooted!(in(raw_cx) let ab_root = ab);
+    let ta = jsapi::JS_NewUint8ArrayWithBuffer(raw_cx, ab_root.handle().into(), 0, length as i64);
+    if ta.is_null() {
+        return Err(env_ref.set_error(napi_generic_failure, "Failed to create Uint8Array"));
+    }
+    Ok(ta)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_create_buffer(
+    env: napi_env,
+    length: usize,
+    data: *mut *mut c_void,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let buf_obj = match create_buffer_object(env_ref, length) {
+        Ok(o) => o,
+        Err(st) => return st,
+    };
+    if !data.is_null() {
+        let mut is_shared = false;
+        let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
+        let ptr = jsapi::JS_GetArrayBufferViewData(buf_obj, &mut is_shared, &nogc);
+        *data = ptr as *mut c_void;
+    }
+    *result = env_ref.alloc_value(ObjectValue(buf_obj));
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_create_buffer_copy(
+    env: napi_env,
+    length: usize,
+    data: *const c_void,
+    result_data: *mut *mut c_void,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || result.is_null() || (length > 0 && data.is_null()) {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let buf_obj = match create_buffer_object(env_ref, length) {
+        Ok(o) => o,
+        Err(st) => return st,
+    };
+    let mut is_shared = false;
+    let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
+    let dst = jsapi::JS_GetArrayBufferViewData(buf_obj, &mut is_shared, &nogc);
+    if length > 0 && !dst.is_null() {
+        ptr::copy_nonoverlapping(data as *const u8, dst as *mut u8, length);
+    }
+    if !result_data.is_null() {
+        *result_data = dst as *mut c_void;
+    }
+    *result = env_ref.alloc_value(ObjectValue(buf_obj));
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_get_buffer_info(
+    env: napi_env,
+    value: napi_value,
+    data: *mut *mut c_void,
+    length: *mut usize,
+) -> napi_status {
+    if env.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let obj = match unwrap_val(value) {
+        Some(v) if v.is_object() && jsapi::JS_IsArrayBufferViewObject(v.to_object()) => v.to_object(),
+        _ => return env_ref.set_error(napi_object_expected, "Expected Buffer/TypedArray"),
+    };
+    if !length.is_null() {
+        *length = jsapi::JS_GetArrayBufferViewByteLength(obj);
+    }
+    if !data.is_null() {
+        let mut is_shared = false;
+        let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
+        *data = jsapi::JS_GetArrayBufferViewData(obj, &mut is_shared, &nogc) as *mut c_void;
+    }
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_is_arraybuffer(
+    env: napi_env,
+    value: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let is_ab = match unwrap_val(value) {
+        Some(v) if v.is_object() => jsapi::IsArrayBufferObject(v.to_object()),
+        _ => false,
+    };
+    *result = is_ab;
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_create_arraybuffer(
+    env: napi_env,
+    byte_length: usize,
+    data: *mut *mut c_void,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let ab = jsapi::NewArrayBuffer(env_ref.cx, byte_length);
+    if ab.is_null() {
+        return env_ref.set_error(napi_generic_failure, "Failed to create ArrayBuffer");
+    }
+    if !data.is_null() {
+        let mut is_shared = false;
+        let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
+        *data = jsapi::GetArrayBufferData(ab, &mut is_shared, &nogc) as *mut c_void;
+    }
+    *result = env_ref.alloc_value(ObjectValue(ab));
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_get_arraybuffer_info(
+    env: napi_env,
+    arraybuffer: napi_value,
+    data: *mut *mut c_void,
+    byte_length: *mut usize,
+) -> napi_status {
+    if env.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let ab = match unwrap_val(arraybuffer) {
+        Some(v) if v.is_object() && jsapi::IsArrayBufferObject(v.to_object()) => v.to_object(),
+        _ => return env_ref.set_error(napi_invalid_arg, "Expected ArrayBuffer"),
+    };
+    if !byte_length.is_null() {
+        *byte_length = jsapi::GetArrayBufferByteLength(ab);
+    }
+    if !data.is_null() {
+        let mut is_shared = false;
+        let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
+        *data = jsapi::GetArrayBufferData(ab, &mut is_shared, &nogc) as *mut c_void;
+    }
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_is_typedarray(
+    env: napi_env,
+    value: napi_value,
+    result: *mut bool,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let is_ta = match unwrap_val(value) {
+        Some(v) if v.is_object() => jsapi::JS_IsTypedArrayObject(v.to_object()),
+        _ => false,
+    };
+    *result = is_ta;
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_create_typedarray(
+    env: napi_env,
+    type_: napi_typedarray_type,
+    length: usize,
+    arraybuffer: napi_value,
+    byte_offset: usize,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let ab = match unwrap_val(arraybuffer) {
+        Some(v) if v.is_object() && jsapi::IsArrayBufferObject(v.to_object()) => v.to_object(),
+        _ => return env_ref.set_error(napi_invalid_arg, "Expected ArrayBuffer"),
+    };
+    let raw_cx = env_ref.cx;
+    rooted!(in(raw_cx) let ab_root = ab);
+    let len_i64 = length as i64;
+    let ta = match type_ {
+        napi_int8_array => jsapi::JS_NewInt8ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
+        napi_uint8_array => jsapi::JS_NewUint8ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
+        napi_uint8_clamped_array => jsapi::JS_NewUint8ClampedArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
+        napi_int16_array => jsapi::JS_NewInt16ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
+        napi_uint16_array => jsapi::JS_NewUint16ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
+        napi_int32_array => jsapi::JS_NewInt32ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
+        napi_uint32_array => jsapi::JS_NewUint32ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
+        napi_float32_array => jsapi::JS_NewFloat32ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
+        napi_float64_array => jsapi::JS_NewFloat64ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
+        napi_bigint64_array => jsapi::JS_NewBigInt64ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
+        napi_biguint64_array => jsapi::JS_NewBigUint64ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
+        _ => return env_ref.set_error(napi_invalid_arg, "Invalid typedarray type"),
+    };
+    if ta.is_null() {
+        return env_ref.set_error(napi_generic_failure, "Failed to create TypedArray");
+    }
+    *result = env_ref.alloc_value(ObjectValue(ta));
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_get_typedarray_info(
+    env: napi_env,
+    typedarray: napi_value,
+    type_: *mut napi_typedarray_type,
+    length: *mut usize,
+    data: *mut *mut c_void,
+    arraybuffer: *mut napi_value,
+    byte_offset: *mut usize,
+) -> napi_status {
+    if env.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let ta = match unwrap_val(typedarray) {
+        Some(v) if v.is_object() && jsapi::JS_IsTypedArrayObject(v.to_object()) => v.to_object(),
+        _ => return env_ref.set_error(napi_invalid_arg, "Expected TypedArray"),
+    };
+    if !type_.is_null() {
+        let sm_type = jsapi::JS_GetArrayBufferViewType(ta);
+        *type_ = match sm_type {
+            jsapi::JS::Scalar::Type::Int8 => napi_int8_array,
+            jsapi::JS::Scalar::Type::Uint8 => napi_uint8_array,
+            jsapi::JS::Scalar::Type::Uint8Clamped => napi_uint8_clamped_array,
+            jsapi::JS::Scalar::Type::Int16 => napi_int16_array,
+            jsapi::JS::Scalar::Type::Uint16 => napi_uint16_array,
+            jsapi::JS::Scalar::Type::Int32 => napi_int32_array,
+            jsapi::JS::Scalar::Type::Uint32 => napi_uint32_array,
+            jsapi::JS::Scalar::Type::Float32 => napi_float32_array,
+            jsapi::JS::Scalar::Type::Float64 => napi_float64_array,
+            jsapi::JS::Scalar::Type::BigInt64 => napi_bigint64_array,
+            jsapi::JS::Scalar::Type::BigUint64 => napi_biguint64_array,
+            _ => napi_uint8_array,
+        };
+    }
+    if !length.is_null() {
+        *length = jsapi::JS_GetTypedArrayLength(ta);
+    }
+    if !byte_offset.is_null() {
+        *byte_offset = jsapi::JS_GetArrayBufferViewByteOffset(ta);
+    }
+    if !data.is_null() {
+        let mut is_shared = false;
+        let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
+        *data = jsapi::JS_GetArrayBufferViewData(ta, &mut is_shared, &nogc) as *mut c_void;
+    }
+    if !arraybuffer.is_null() {
+        let raw_cx = env_ref.cx;
+        rooted!(in(raw_cx) let ta_root = ta);
+        let mut is_shared = false;
+        let ab = jsapi::JS_GetArrayBufferViewBuffer(raw_cx, ta_root.handle().into(), &mut is_shared);
+        if ab.is_null() {
+            return env_ref.set_error(napi_generic_failure, "Failed to get ArrayBuffer");
+        }
+        *arraybuffer = env_ref.alloc_value(ObjectValue(ab));
+    }
+    env_ref.clear_error()
+}
+
+// ============================================================================
+// Promise & Async Work
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_create_promise(
+    env: napi_env,
+    deferred: *mut napi_deferred,
+    promise: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || deferred.is_null() || promise.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let promise_obj = jsapi::NewPromiseObject(env_ref.cx, HandleObject::null().into());
+    if promise_obj.is_null() {
+        return env_ref.set_error(napi_generic_failure, "Failed to create Promise");
+    }
+    let d = Box::new(NapiDeferredImpl {
+        promise: RootedTraceableBox::from_box(Heap::boxed(promise_obj)),
+    });
+    *deferred = Box::into_raw(d);
+    *promise = env_ref.alloc_value(ObjectValue(promise_obj));
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_resolve_deferred(
+    env: napi_env,
+    deferred: napi_deferred,
+    resolution: napi_value,
+) -> napi_status {
+    if env.is_null() || deferred.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let d = Box::from_raw(deferred);
+    let res_val = unwrap_val(resolution).unwrap_or_else(UndefinedValue);
+    let raw_cx = env_ref.cx;
+    rooted!(in(raw_cx) let promise_root = d.promise.get());
+    rooted!(in(raw_cx) let res_root = res_val);
+    if !jsapi::ResolvePromise(raw_cx, promise_root.handle().into(), res_root.handle().into()) {
+        return env_ref.set_error(napi_generic_failure, "Failed to resolve promise");
+    }
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_reject_deferred(
+    env: napi_env,
+    deferred: napi_deferred,
+    rejection: napi_value,
+) -> napi_status {
+    if env.is_null() || deferred.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let d = Box::from_raw(deferred);
+    let rej_val = unwrap_val(rejection).unwrap_or_else(UndefinedValue);
+    let raw_cx = env_ref.cx;
+    rooted!(in(raw_cx) let promise_root = d.promise.get());
+    rooted!(in(raw_cx) let rej_root = rej_val);
+    if !jsapi::RejectPromise(raw_cx, promise_root.handle().into(), rej_root.handle().into()) {
+        return env_ref.set_error(napi_generic_failure, "Failed to reject promise");
+    }
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_create_async_work(
+    env: napi_env,
+    _async_resource: napi_value,
+    _async_resource_name: napi_value,
+    execute: napi_async_execute_callback,
+    complete: napi_async_complete_callback,
+    data: *mut c_void,
+    result: *mut napi_async_work,
+) -> napi_status {
+    if env.is_null() || execute.is_none() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let work = Box::new(NapiAsyncWorkImpl {
+        env,
+        execute,
+        complete,
+        data,
+    });
+    *result = Box::into_raw(work);
+    (*env).clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_delete_async_work(
+    env: napi_env,
+    work: napi_async_work,
+) -> napi_status {
+    if env.is_null() || work.is_null() {
+        return napi_invalid_arg;
+    }
+    drop(Box::from_raw(work));
+    (*env).clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_queue_async_work(
+    env: napi_env,
+    work: napi_async_work,
+) -> napi_status {
+    if env.is_null() || work.is_null() {
+        return napi_invalid_arg;
+    }
+    PENDING_ASYNC_WORK_COUNT.fetch_add(1, Ordering::SeqCst);
+    let send_work = SendPtr(work);
+    let send_env = SendPtr((*work).env);
+    let send_data = SendPtr((*work).data);
+    let execute = (*work).execute;
+    std::thread::spawn(move || {
+        let w = send_work;
+        let e = send_env;
+        let d = send_data;
+        if let Some(exec_fn) = execute {
+            exec_fn(e.0, d.0);
+        }
+        let mut q = async_queue().lock().unwrap();
+        q.push_back(w);
+    });
+    (*env).clear_error()
+}
+
+// ============================================================================
+// Class & Wrap
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_define_class(
+    env: napi_env,
+    utf8name: *const c_char,
+    length: usize,
+    constructor: napi_callback,
+    data: *mut c_void,
+    property_count: usize,
+    properties: *const napi_property_descriptor,
+    result: *mut napi_value,
+) -> napi_status {
+    if env.is_null() || constructor.is_none() || result.is_null() || (property_count > 0 && properties.is_null()) {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let name_cstr = if utf8name.is_null() {
+        CString::new("").unwrap()
+    } else if length == NAPI_AUTO_LENGTH {
+        CStr::from_ptr(utf8name).to_owned()
+    } else {
+        let bytes = std::slice::from_raw_parts(utf8name as *const u8, length);
+        CString::new(bytes).unwrap_or_else(|_| CString::new("").unwrap())
+    };
+
+    let cb_id = env_ref.next_cb_id;
+    env_ref.next_cb_id = env_ref.next_cb_id.wrapping_add(1);
+    env_ref.callbacks.insert(
+        cb_id,
+        NapiCallbackEntry {
+            env,
+            cb: constructor.unwrap(),
+            data,
+        },
+    );
+
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    let fun = NewFunctionWithReserved(
+        &mut cx,
+        Some(napi_js_trampoline),
+        0,
+        jsapi::JSFUN_CONSTRUCTOR,
+        name_cstr.as_ptr(),
+    );
+    if fun.is_null() {
+        return env_ref.set_error(napi_generic_failure, "Failed to create constructor");
+    }
+    rooted!(in(raw_cx) let fun_obj = JS_GetFunctionObject(fun));
+    if fun_obj.get().is_null() {
+        return env_ref.set_error(napi_generic_failure, "Failed to get constructor object");
+    }
+    rooted!(in(raw_cx) let id_val = DoubleValue(cb_id as f64));
+    let _ = JS_DefineProperty(
+        &mut cx,
+        fun_obj.handle(),
+        b"__kod_napi_id\0".as_ptr() as *const c_char,
+        id_val.handle(),
+        0,
+    );
+
+    rooted!(in(raw_cx) let mut proto_val = UndefinedValue());
+    let _ = JS_GetProperty(
+        &mut cx,
+        fun_obj.handle(),
+        b"prototype\0".as_ptr() as *const c_char,
+        proto_val.handle_mut(),
+    );
+    let proto_obj = if proto_val.get().is_object() {
+        proto_val.get().to_object()
+    } else {
+        let p = JS_NewPlainObject(&mut cx);
+        rooted!(in(raw_cx) let p_val = ObjectValue(p));
+        let _ = JS_SetProperty(
+            &mut cx,
+            fun_obj.handle(),
+            b"prototype\0".as_ptr() as *const c_char,
+            p_val.handle(),
+        );
+        p
+    };
+
+    let ctor_napi = env_ref.alloc_value(ObjectValue(fun_obj.get()));
+    let proto_napi = env_ref.alloc_value(ObjectValue(proto_obj));
+
+    if property_count > 0 {
+        let slice = std::slice::from_raw_parts(properties, property_count);
+        for desc in slice {
+            let target = if (desc.attributes & napi_static) != 0 {
+                ctor_napi
+            } else {
+                proto_napi
+            };
+            let st = napi_define_properties(env, target, 1, desc as *const napi_property_descriptor);
+            if st != napi_ok {
+                return st;
+            }
+        }
+    }
+
+    *result = ctor_napi;
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_wrap(
+    env: napi_env,
+    js_object: napi_value,
+    native_object: *mut c_void,
+    finalize_cb: napi_finalize,
+    finalize_hint: *mut c_void,
+    result: *mut napi_ref,
+) -> napi_status {
+    if env.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let obj = match unwrap_val(js_object) {
+        Some(v) if v.is_object() => v.to_object(),
+        _ => return env_ref.set_error(napi_object_expected, "Expected object"),
+    };
+    let wrap_id = env_ref.next_wrap_id;
+    env_ref.next_wrap_id = env_ref.next_wrap_id.wrapping_add(1);
+    env_ref.wraps.insert(
+        wrap_id,
+        NapiWrapEntry {
+            native_object,
+            finalize_cb,
+            finalize_hint,
+        },
+    );
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let obj_root = obj);
+    rooted!(in(raw_cx) let id_val = DoubleValue(wrap_id as f64));
+    let _ = JS_DefineProperty(
+        &mut cx,
+        obj_root.handle(),
+        b"__kod_napi_wrap_id\0".as_ptr() as *const c_char,
+        id_val.handle(),
+        0,
+    );
+    if !result.is_null() {
+        let st = napi_create_reference(env, js_object, 0, result);
+        if st != napi_ok {
+            return st;
+        }
+    }
+    env_ref.clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_unwrap(
+    env: napi_env,
+    js_object: napi_value,
+    result: *mut *mut c_void,
+) -> napi_status {
+    if env.is_null() || result.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let obj = match unwrap_val(js_object) {
+        Some(v) if v.is_object() => v.to_object(),
+        _ => return env_ref.set_error(napi_object_expected, "Expected object"),
+    };
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let obj_root = obj);
+    rooted!(in(raw_cx) let mut id_val = UndefinedValue());
+    if !JS_GetProperty(
+        &mut cx,
+        obj_root.handle(),
+        b"__kod_napi_wrap_id\0".as_ptr() as *const c_char,
+        id_val.handle_mut(),
+    ) || !id_val.get().is_number()
+    {
+        return env_ref.set_error(napi_invalid_arg, "Object has no wrapped native pointer");
+    }
+    let wrap_id = id_val.get().to_number() as u64;
+    match env_ref.wraps.get(&wrap_id) {
+        Some(entry) => {
+            *result = entry.native_object;
+            env_ref.clear_error()
+        }
+        None => env_ref.set_error(napi_invalid_arg, "Wrapped native pointer not found"),
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_remove_wrap(
+    env: napi_env,
+    js_object: napi_value,
+    result: *mut *mut c_void,
+) -> napi_status {
+    if env.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let obj = match unwrap_val(js_object) {
+        Some(v) if v.is_object() => v.to_object(),
+        _ => return env_ref.set_error(napi_object_expected, "Expected object"),
+    };
+    let raw_cx = env_ref.cx;
+    let mut cx = env_ref.js_cx();
+    rooted!(in(raw_cx) let obj_root = obj);
+    rooted!(in(raw_cx) let mut id_val = UndefinedValue());
+    if !JS_GetProperty(
+        &mut cx,
+        obj_root.handle(),
+        b"__kod_napi_wrap_id\0".as_ptr() as *const c_char,
+        id_val.handle_mut(),
+    ) || !id_val.get().is_number()
+    {
+        return env_ref.set_error(napi_invalid_arg, "Object has no wrapped native pointer");
+    }
+    let wrap_id = id_val.get().to_number() as u64;
+    let entry = env_ref.wraps.remove(&wrap_id);
+    rooted!(in(raw_cx) let undef = UndefinedValue());
+    let _ = JS_SetProperty(
+        &mut cx,
+        obj_root.handle(),
+        b"__kod_napi_wrap_id\0".as_ptr() as *const c_char,
+        undef.handle(),
+    );
+    match entry {
+        Some(e) => {
+            if !result.is_null() {
+                *result = e.native_object;
+            }
+            env_ref.clear_error()
+        }
+        None => env_ref.set_error(napi_invalid_arg, "Wrapped native pointer not found"),
+    }
+}
+
 #[derive(Copy, Clone)]
 struct SyncPtr(#[allow(dead_code)] *const ());
 unsafe impl Sync for SyncPtr {}
@@ -1393,7 +2763,7 @@ unsafe impl Sync for SyncPtr {}
 /// Keeps all N-API symbols referenced so the linker preserves them in `.dynsym`
 /// when `-Wl,--export-dynamic` is enabled.
 #[used]
-static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 45] = [
+static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 80] = [
     SyncPtr(napi_module_register as *const ()),
     SyncPtr(napi_open_handle_scope as *const ()),
     SyncPtr(napi_close_handle_scope as *const ()),
@@ -1439,4 +2809,39 @@ static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 45] = [
     SyncPtr(napi_delete_reference as *const ()),
     SyncPtr(napi_get_reference_value as *const ()),
     SyncPtr(napi_define_properties as *const ()),
+    SyncPtr(napi_call_function as *const ()),
+    SyncPtr(napi_new_instance as *const ()),
+    SyncPtr(napi_get_new_target as *const ()),
+    SyncPtr(napi_coerce_to_bool as *const ()),
+    SyncPtr(napi_coerce_to_number as *const ()),
+    SyncPtr(napi_coerce_to_object as *const ()),
+    SyncPtr(napi_coerce_to_string as *const ()),
+    SyncPtr(napi_strict_equals as *const ()),
+    SyncPtr(napi_instanceof as *const ()),
+    SyncPtr(napi_is_array as *const ()),
+    SyncPtr(napi_get_property_names as *const ()),
+    SyncPtr(napi_set_property as *const ()),
+    SyncPtr(napi_get_property as *const ()),
+    SyncPtr(napi_has_property as *const ()),
+    SyncPtr(napi_delete_property as *const ()),
+    SyncPtr(napi_is_buffer as *const ()),
+    SyncPtr(napi_create_buffer as *const ()),
+    SyncPtr(napi_create_buffer_copy as *const ()),
+    SyncPtr(napi_get_buffer_info as *const ()),
+    SyncPtr(napi_is_arraybuffer as *const ()),
+    SyncPtr(napi_create_arraybuffer as *const ()),
+    SyncPtr(napi_get_arraybuffer_info as *const ()),
+    SyncPtr(napi_is_typedarray as *const ()),
+    SyncPtr(napi_create_typedarray as *const ()),
+    SyncPtr(napi_get_typedarray_info as *const ()),
+    SyncPtr(napi_create_promise as *const ()),
+    SyncPtr(napi_resolve_deferred as *const ()),
+    SyncPtr(napi_reject_deferred as *const ()),
+    SyncPtr(napi_create_async_work as *const ()),
+    SyncPtr(napi_delete_async_work as *const ()),
+    SyncPtr(napi_queue_async_work as *const ()),
+    SyncPtr(napi_define_class as *const ()),
+    SyncPtr(napi_wrap as *const ()),
+    SyncPtr(napi_unwrap as *const ()),
+    SyncPtr(napi_remove_wrap as *const ()),
 ];

@@ -28,4 +28,20 @@ try {
 }
 assert.strictEqual(threw, true);
 
-console.log('N-API addon tests passed!');
+// Test napi_call_function
+const cbRes = addon.callCallback((x) => x * 2 + 1, 20);
+assert.strictEqual(cbRes, 41);
+
+// Test napi_create_buffer_copy + napi_get_buffer_info + napi_is_buffer
+const inBuf = Buffer.from('hello kodkod');
+const outBuf = addon.makeUpperBuffer(inBuf);
+assert.strictEqual(Buffer.isBuffer(outBuf), true);
+assert.strictEqual(outBuf.toString('utf8'), 'HELLO KODKOD');
+assert.strictEqual(inBuf.toString('utf8'), 'hello kodkod');
+
+// Test napi_create_async_work + napi_queue_async_work + napi_create_promise + napi_resolve_deferred
+(async () => {
+  const asyncSum = await addon.asyncAdd(19, 23);
+  assert.strictEqual(asyncSum, 42);
+  console.log('N-API addon tests passed!');
+})();

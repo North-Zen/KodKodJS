@@ -553,6 +553,12 @@
   if (typeof __kod_builtin_vm === 'string') {
     defineBuiltin('vm', __kod_builtin_vm);
   }
+  if (typeof __kod_builtin_cluster === 'string') {
+    defineBuiltin('cluster', __kod_builtin_cluster);
+  }
+  if (typeof __kod_builtin_http2 === 'string') {
+    defineBuiltin('http2', __kod_builtin_http2);
+  }
 
   const timersMod = {
     setTimeout: global.setTimeout,

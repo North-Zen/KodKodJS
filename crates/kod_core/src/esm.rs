@@ -60,6 +60,8 @@ const BUILTIN_MODULES: &[&str] = &[
     "readline",
     "readline/promises",
     "vm",
+    "cluster",
+    "http2",
 ];
 
 thread_local! {

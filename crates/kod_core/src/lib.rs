@@ -88,6 +88,8 @@ const SQLITE_JS: &str = include_str!("../../../js/sqlite.js");
 const PERF_HOOKS_JS: &str = include_str!("../../../js/perf_hooks.js");
 const READLINE_JS: &str = include_str!("../../../js/readline.js");
 const VM_JS: &str = include_str!("../../../js/vm.js");
+const CLUSTER_JS: &str = include_str!("../../../js/cluster.js");
+const HTTP2_JS: &str = include_str!("../../../js/http2.js");
 const LOADER_JS: &str = include_str!("../../../js/loader.js");
 
 #[derive(Error, Debug)]
@@ -1662,6 +1664,25 @@ unsafe extern "C" fn native_dlopen(
     }
 }
 
+unsafe extern "C" fn native_napi_poll_async_work(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let count = napi::poll_async_work(cx);
+    *vp = Int32Value(count as i32);
+    true
+}
+
+unsafe extern "C" fn native_napi_has_async_work(
+    _cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    *vp = BooleanValue(napi::has_async_work());
+    true
+}
+
 unsafe extern "C" fn native_dgram_create(
     cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,
@@ -2441,6 +2462,8 @@ impl Runtime {
                     ("__kod_net_close", native_net_close, 1),
                     ("__kod_net_poll_events", native_net_poll_events, 0),
                     ("__kod_dlopen", native_dlopen, 2),
+                    ("__kod_napi_poll_async_work", native_napi_poll_async_work, 0),
+                    ("__kod_napi_has_async_work", native_napi_has_async_work, 0),
                     ("__kod_dgram_create", native_dgram_create, 1),
                     ("__kod_dgram_bind", native_dgram_bind, 3),
                     ("__kod_dgram_send", native_dgram_send, 4),
@@ -2588,6 +2611,10 @@ impl Runtime {
                         }} catch (err) {{
                             console.error(err);
                         }}
+                    }}
+
+                    if (typeof __kod_napi_poll_async_work === 'function') {{
+                        __kod_napi_poll_async_work();
                     }}
 
                     if (typeof __kod_http_poll_requests === 'function' && globalThis.__kod_active_http_servers.size > 0) {{
@@ -2916,7 +2943,8 @@ impl Runtime {
                             }}
                         }}
                     }}
-                    return hasServers || hasClients || hasNetServers || hasNetSockets || hasDgramSockets || hasTlsServers || hasTlsSockets || hasWsSockets || hasWsServers || hasChildren || hasWorkers || hasParentPort;
+                    const hasNapiAsync = typeof __kod_napi_has_async_work === 'function' && __kod_napi_has_async_work();
+                    return hasServers || hasClients || hasNetServers || hasNetSockets || hasDgramSockets || hasTlsServers || hasTlsSockets || hasWsSockets || hasWsServers || hasChildren || hasWorkers || hasParentPort || hasNapiAsync;
                 }}
 
                 globalThis.__kod_has_pending_work = () => !(typeof __kod_worker_is_terminated === 'function' && __kod_worker_is_terminated()) && (__active_timers.size > 0 || __kod_has_async_work());
@@ -2953,6 +2981,8 @@ impl Runtime {
                 globalThis.__kod_builtin_perf_hooks = {:?};
                 globalThis.__kod_builtin_readline = {:?};
                 globalThis.__kod_builtin_vm = {:?};
+                globalThis.__kod_builtin_cluster = {:?};
+                globalThis.__kod_builtin_http2 = {:?};
                 {}
                 globalThis.__kod_esm_cache = Object.create(null);
                 globalThis.__kod_get_cjs_export_keys = function(id) {{
@@ -2971,7 +3001,7 @@ impl Runtime {
                   return JSON.stringify(keys);
                 }};
                 "#,
-                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, HTTPS_JS, CRYPTO_JS, ZLIB_JS, NET_JS, DGRAM_JS, TLS_JS, STREAM_JS, DNS_JS, URL_JS, STRING_DECODER_JS, QUERYSTRING_JS, TTY_JS, ASSERT_JS, DIAGNOSTICS_CHANNEL_JS, CHILD_PROCESS_JS, ASYNC_HOOKS_JS, TEST_RUNNER_JS, STREAMS_WEB_JS, WEB_JS, WEBSOCKET_JS, WORKER_THREADS_JS, SQLITE_JS, PERF_HOOKS_JS, READLINE_JS, VM_JS, LOADER_JS
+                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, HTTPS_JS, CRYPTO_JS, ZLIB_JS, NET_JS, DGRAM_JS, TLS_JS, STREAM_JS, DNS_JS, URL_JS, STRING_DECODER_JS, QUERYSTRING_JS, TTY_JS, ASSERT_JS, DIAGNOSTICS_CHANNEL_JS, CHILD_PROCESS_JS, ASYNC_HOOKS_JS, TEST_RUNNER_JS, STREAMS_WEB_JS, WEB_JS, WEBSOCKET_JS, WORKER_THREADS_JS, SQLITE_JS, PERF_HOOKS_JS, READLINE_JS, VM_JS, CLUSTER_JS, HTTP2_JS, LOADER_JS
             );
             let prelude_opts = CompileOptionsWrapper::new(cx, CString::new("<prelude>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?, 1);
             let _ = evaluate_script(cx, global.handle(), &prelude, rval.handle_mut(), prelude_opts);
