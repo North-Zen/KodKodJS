@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.jpg" alt="KodKodJS logo" width="180" />
+  <img src="assets/logo.png" alt="KodKodJS logo" width="560" />
 </p>
 
 # KodKodJS
