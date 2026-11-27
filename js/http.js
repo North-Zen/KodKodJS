@@ -251,40 +251,112 @@ globalThis.__kod_dispatch_client_response = function(item) {
   }
 };
 
-globalThis.fetch = function(url, options = {}) {
+globalThis.fetch = function(input, options = {}) {
   return new Promise((resolve, reject) => {
+    const isReq = typeof globalThis.Request === 'function' && input instanceof globalThis.Request;
+    const url = isReq ? input.url : String(input);
+    const method = (options.method || (isReq ? input.method : 'GET')).toUpperCase();
+    const signal = options.signal !== undefined ? options.signal : (isReq ? input.signal : null);
+
+    if (signal && signal.aborted) {
+      const reason = signal.reason !== undefined
+        ? signal.reason
+        : new (globalThis.DOMException || Error)('The operation was aborted.', 'AbortError');
+      reject(reason);
+      return;
+    }
+
+    let rawHeaders = {};
+    const hdrs = options.headers !== undefined ? options.headers : (isReq ? input.headers : null);
+    if (hdrs) {
+      if (typeof globalThis.Headers === 'function' && hdrs instanceof globalThis.Headers) {
+        rawHeaders = hdrs.raw();
+      } else if (typeof hdrs.entries === 'function') {
+        for (const [k, v] of hdrs.entries()) rawHeaders[k] = v;
+      } else {
+        rawHeaders = Object.assign({}, hdrs);
+      }
+    }
+
+    let body = '';
+    const rawBody = options.body !== undefined ? options.body : (isReq ? input._bodyBuffer : null);
+    if (rawBody !== null && rawBody !== undefined) {
+      if (typeof Buffer !== 'undefined' && Buffer.isBuffer(rawBody)) {
+        body = rawBody.toString('utf8');
+      } else if (rawBody instanceof Uint8Array) {
+        body = new TextDecoder().decode(rawBody);
+      } else {
+        body = String(rawBody);
+      }
+    }
+
     const id = ++__client_req_id;
-    const method = (options.method || 'GET').toUpperCase();
-    const headers = options.headers || {};
-    const body = options.body ? String(options.body) : null;
+    let settled = false;
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      globalThis.__pending_client_requests.delete(id);
+      const reason = signal.reason !== undefined
+        ? signal.reason
+        : new (globalThis.DOMException || Error)('The operation was aborted.', 'AbortError');
+      reject(reason);
+    };
+
+    if (signal && typeof signal.addEventListener === 'function') {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
 
     globalThis.__pending_client_requests.set(id, {
       resolve: (data) => {
-        resolve({
-          status: data.status,
-          statusText: data.status_text,
-          ok: data.status >= 200 && data.status < 300,
-          headers: {
-            get: (name) => data.headers[name.toLowerCase()] || null,
-            raw: () => Object.assign({}, data.headers)
-          },
-          text: () => Promise.resolve(data.body),
-          json: () => {
-            try {
-              return Promise.resolve(JSON.parse(data.body));
-            } catch (e) {
-              return Promise.reject(e);
+        if (settled) return;
+        settled = true;
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+        if (typeof globalThis.Response === 'function') {
+          resolve(new globalThis.Response(data.body, {
+            status: data.status,
+            statusText: data.status_text,
+            headers: data.headers,
+            url
+          }));
+        } else {
+          resolve({
+            status: data.status,
+            statusText: data.status_text,
+            ok: data.status >= 200 && data.status < 300,
+            headers: {
+              get: (name) => data.headers[name.toLowerCase()] || null,
+              raw: () => Object.assign({}, data.headers)
+            },
+            text: () => Promise.resolve(data.body),
+            json: () => {
+              try {
+                return Promise.resolve(JSON.parse(data.body));
+              } catch (e) {
+                return Promise.reject(e);
+              }
             }
-          }
-        });
+          });
+        }
       },
-      reject
+      reject: (err) => {
+        if (settled) return;
+        settled = true;
+        if (signal && typeof signal.removeEventListener === 'function') {
+          signal.removeEventListener('abort', onAbort);
+        }
+        reject(err);
+      }
     });
 
     const rejectUnauthorized = options.rejectUnauthorized !== false;
     if (typeof __kod_http_client_request === 'function') {
-      __kod_http_client_request(id, method, String(url), JSON.stringify(headers), body || '', rejectUnauthorized);
+      __kod_http_client_request(id, method, url, JSON.stringify(rawHeaders), body, rejectUnauthorized);
     } else {
+      settled = true;
+      globalThis.__pending_client_requests.delete(id);
       reject(new Error('Native HTTP client is not available'));
     }
   });

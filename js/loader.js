@@ -209,8 +209,11 @@
       const st = typeof __kod_stat_sync === 'function' ? JSON.parse(__kod_stat_sync(base) || '{}') : {};
       if (st.isFile) return base;
     }
-    // 2. Try .js, .json
+    // 2. Try .js, .ts, .tsx, .cts, .json
     if (__kod_file_exists(base + '.js')) return base + '.js';
+    if (__kod_file_exists(base + '.ts')) return base + '.ts';
+    if (__kod_file_exists(base + '.tsx')) return base + '.tsx';
+    if (__kod_file_exists(base + '.cts')) return base + '.cts';
     if (__kod_file_exists(base + '.json')) return base + '.json';
 
     // 3. Try directory with package.json
@@ -245,6 +248,9 @@
 
     // 4. Try directory index files
     if (__kod_file_exists(base + '/index.js')) return base + '/index.js';
+    if (__kod_file_exists(base + '/index.ts')) return base + '/index.ts';
+    if (__kod_file_exists(base + '/index.tsx')) return base + '/index.tsx';
+    if (__kod_file_exists(base + '/index.cts')) return base + '/index.cts';
     if (__kod_file_exists(base + '/index.json')) return base + '/index.json';
 
     return null;
@@ -325,7 +331,14 @@
       }
 
       try {
-        const wrapper = new Function('exports', 'require', 'module', '__filename', '__dirname', source);
+        let code = source;
+        if (
+          (finalPath.endsWith('.ts') || finalPath.endsWith('.tsx') || finalPath.endsWith('.cts')) &&
+          typeof __kod_transpile_ts === 'function'
+        ) {
+          code = __kod_transpile_ts(source, finalPath);
+        }
+        const wrapper = new Function('exports', 'require', 'module', '__filename', '__dirname', code);
         wrapper(module.exports, localRequire, module, finalPath, fileDir);
         module.loaded = true;
       } catch (err) {
@@ -378,11 +391,29 @@
   if (typeof __kod_builtin_stream === 'string') {
     defineBuiltin('stream', __kod_builtin_stream);
   }
+  if (typeof __kod_builtin_streams_web === 'string') {
+    const streamsWebMod = defineBuiltin('stream/web', __kod_builtin_streams_web);
+    if (streamsWebMod) {
+      global.ReadableStream = streamsWebMod.ReadableStream;
+      global.ReadableStreamDefaultReader = streamsWebMod.ReadableStreamDefaultReader;
+      global.ReadableStreamDefaultController = streamsWebMod.ReadableStreamDefaultController;
+      global.WritableStream = streamsWebMod.WritableStream;
+      global.WritableStreamDefaultWriter = streamsWebMod.WritableStreamDefaultWriter;
+      global.WritableStreamDefaultController = streamsWebMod.WritableStreamDefaultController;
+      global.TransformStream = streamsWebMod.TransformStream;
+      global.TransformStreamDefaultController = streamsWebMod.TransformStreamDefaultController;
+      global.CountQueuingStrategy = streamsWebMod.CountQueuingStrategy;
+      global.ByteLengthQueuingStrategy = streamsWebMod.ByteLengthQueuingStrategy;
+    }
+  }
   if (typeof __kod_builtin_http === 'string') {
     defineBuiltin('http', __kod_builtin_http);
   }
   if (typeof __kod_builtin_crypto === 'string') {
-    defineBuiltin('crypto', __kod_builtin_crypto);
+    const cryptoMod = defineBuiltin('crypto', __kod_builtin_crypto);
+    if (cryptoMod && cryptoMod.webcrypto) {
+      global.crypto = cryptoMod.webcrypto;
+    }
   }
   if (typeof __kod_builtin_zlib === 'string') {
     defineBuiltin('zlib', __kod_builtin_zlib);
@@ -424,6 +455,60 @@
   }
   if (typeof __kod_builtin_async_hooks === 'string') {
     defineBuiltin('async_hooks', __kod_builtin_async_hooks);
+  }
+  if (typeof __kod_builtin_test === 'string') {
+    const testMod = defineBuiltin('test', __kod_builtin_test);
+    builtins.set('kod:test', testMod);
+    builtins.set('bun:test', testMod);
+  }
+  if (typeof __kod_builtin_web === 'string') {
+    const webMod = defineBuiltin('web', __kod_builtin_web);
+    if (webMod) {
+      global.Event = webMod.Event;
+      global.EventTarget = webMod.EventTarget;
+      global.AbortController = webMod.AbortController;
+      global.AbortSignal = webMod.AbortSignal;
+      global.Blob = webMod.Blob;
+      global.File = webMod.File;
+      global.FormData = webMod.FormData;
+      global.Headers = webMod.Headers;
+      global.Request = webMod.Request;
+      global.Response = webMod.Response;
+    }
+  }
+  if (typeof __kod_builtin_websocket === 'string') {
+    const wsMod = defineBuiltin('ws', __kod_builtin_websocket);
+    builtins.set('websocket', wsMod);
+    builtins.set('kod:ws', wsMod);
+    if (wsMod) {
+      global.WebSocket = wsMod.WebSocket;
+      global.MessageEvent = wsMod.MessageEvent;
+      global.CloseEvent = wsMod.CloseEvent;
+    }
+  }
+  if (typeof __kod_builtin_worker_threads === 'string') {
+    defineBuiltin('worker_threads', __kod_builtin_worker_threads);
+  }
+  if (typeof __kod_builtin_sqlite === 'string') {
+    const sqliteMod = defineBuiltin('sqlite', __kod_builtin_sqlite);
+    builtins.set('kod:sqlite', sqliteMod);
+    builtins.set('bun:sqlite', sqliteMod);
+  }
+  if (typeof __kod_builtin_perf_hooks === 'string') {
+    const perfMod = defineBuiltin('perf_hooks', __kod_builtin_perf_hooks);
+    if (perfMod && perfMod.performance) {
+      global.performance = perfMod.performance;
+    }
+  }
+  if (typeof __kod_builtin_readline === 'string') {
+    const rlMod = defineBuiltin('readline', __kod_builtin_readline);
+    if (rlMod && rlMod.promises) {
+      builtins.set('readline/promises', rlMod.promises);
+      builtins.set('node:readline/promises', rlMod.promises);
+    }
+  }
+  if (typeof __kod_builtin_vm === 'string') {
+    defineBuiltin('vm', __kod_builtin_vm);
   }
 
   const timersMod = {

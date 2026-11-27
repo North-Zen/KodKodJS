@@ -1,7 +1,18 @@
-use clap::Parser;
+use clap::{Parser, Subcommand};
 use kod_core::{Runtime, RuntimeConfig};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+#[derive(Subcommand, Debug)]
+enum Commands {
+    /// Discover and run test files
+    Test {
+        /// Files or directories to search for tests (defaults to ".")
+        #[arg(value_name = "PATH")]
+        paths: Vec<PathBuf>,
+    },
+}
 
 #[derive(Parser, Debug)]
 #[command(
@@ -11,7 +22,10 @@ use std::path::{Path, PathBuf};
     about = "A JavaScript runtime built in Rust using SpiderMonkey (Firefox)"
 )]
 struct Cli {
-    /// JavaScript file to execute
+    #[command(subcommand)]
+    command: Option<Commands>,
+
+    /// JavaScript or TypeScript file to execute
     #[arg(value_name = "SCRIPT")]
     script: Option<PathBuf>,
 
@@ -146,6 +160,118 @@ fn run_master(worker_count: usize) -> anyhow::Result<()> {
     })
 }
 
+fn is_test_file(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    const EXTS: &[&str] = &[".js", ".mjs", ".cjs", ".ts", ".mts", ".tsx"];
+    EXTS.iter().any(|ext| {
+        if let Some(stem) = name.strip_suffix(ext) {
+            stem.ends_with(".test") || stem.ends_with(".spec")
+        } else {
+            false
+        }
+    })
+}
+
+fn collect_test_files(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if path.is_dir() {
+            if name == "node_modules" || name == "target" || name.starts_with('.') {
+                continue;
+            }
+            collect_test_files(&path, out)?;
+        } else if path.is_file() && is_test_file(&path) {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn run_tests(paths: &[PathBuf]) -> anyhow::Result<()> {
+    let search_paths = if paths.is_empty() {
+        vec![PathBuf::from(".")]
+    } else {
+        paths.to_vec()
+    };
+
+    let mut test_files = Vec::new();
+    for p in &search_paths {
+        if p.is_file() {
+            test_files.push(p.clone());
+        } else if p.is_dir() {
+            collect_test_files(p, &mut test_files)?;
+        } else {
+            eprintln!("Test path not found: {}", p.display());
+            std::process::exit(1);
+        }
+    }
+    test_files.sort();
+    test_files.dedup();
+
+    if test_files.is_empty() {
+        println!("No test files found.");
+        return Ok(());
+    }
+
+    std::env::set_var("KOD_TEST_RUNNER", "1");
+    let mut runtime = Runtime::new(RuntimeConfig::default())?;
+
+    let suite_start = Instant::now();
+    let mut total_passed = 0usize;
+    let mut total_failed = 0usize;
+    let mut total_skipped = 0usize;
+    let mut file_errors = 0usize;
+
+    for file in &test_files {
+        let filename = file.to_string_lossy().into_owned();
+        println!("\n{}:", filename);
+        let _ = kod_core::take_last_test_counts();
+
+        let source = match fs::read_to_string(file) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("  ✗ Failed to read {}: {}", filename, e);
+                file_errors += 1;
+                continue;
+            }
+        };
+
+        if let Err(e) = runtime.execute_script(&source, &filename) {
+            eprintln!("  ✗ Execution error in {}: {}", filename, e);
+            file_errors += 1;
+            continue;
+        }
+
+        if let Some((passed, failed, skipped)) = kod_core::take_last_test_counts() {
+            total_passed += passed;
+            total_failed += failed;
+            total_skipped += skipped;
+        }
+    }
+
+    let elapsed_ms = suite_start.elapsed().as_secs_f64() * 1000.0;
+    let total_tests = total_passed + total_failed + total_skipped;
+    println!(
+        "\nRan {} test(s) across {} file(s): {} passed, {} failed, {} skipped ({:.2}ms)",
+        total_tests,
+        test_files.len(),
+        total_passed,
+        total_failed,
+        total_skipped,
+        elapsed_ms
+    );
+
+    if total_failed > 0 || file_errors > 0 {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt::init();
 
@@ -166,6 +292,10 @@ fn main() -> anyhow::Result<()> {
 
     if worker_count > 1 && !is_child {
         return run_master(worker_count);
+    }
+
+    if let Some(Commands::Test { paths }) = &args.command {
+        return run_tests(paths);
     }
 
     tracing::debug!("Starting KodKodJS runtime (pid: {})", std::process::id());

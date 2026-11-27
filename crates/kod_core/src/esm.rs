@@ -31,6 +31,7 @@ const BUILTIN_MODULES: &[&str] = &[
     "util",
     "os",
     "stream",
+    "stream/web",
     "http",
     "crypto",
     "zlib",
@@ -48,6 +49,16 @@ const BUILTIN_MODULES: &[&str] = &[
     "async_hooks",
     "timers",
     "timers/promises",
+    "test",
+    "ws",
+    "websocket",
+    "web",
+    "worker_threads",
+    "sqlite",
+    "perf_hooks",
+    "readline",
+    "readline/promises",
+    "vm",
 ];
 
 thread_local! {
@@ -80,14 +91,27 @@ pub fn is_esm_entry(filename: &str) -> bool {
     if filename.starts_with("esm:") {
         return true;
     }
-    if filename.ends_with(".mjs") {
+    if filename.ends_with(".mjs") || filename.ends_with(".mts") {
         return true;
     }
-    if filename.ends_with(".cjs") {
+    if filename.ends_with(".cjs") || filename.ends_with(".cts") {
         return false;
     }
-    if filename.ends_with(".js") {
+    if filename.ends_with(".js") || filename.ends_with(".ts") || filename.ends_with(".tsx") {
         return is_nearest_package_type_module(Path::new(filename));
+    }
+    false
+}
+
+/// Detect whether `filename` (with already-transpiled JS source) should be
+/// executed as an ES Module.
+pub fn is_esm_entry_with_source(filename: &str, js_source: &str) -> bool {
+    if is_esm_entry(filename) {
+        return true;
+    }
+    let clean = strip_esm_prefix(filename);
+    if crate::ts::is_typescript_file(clean) && !clean.ends_with(".cts") {
+        return crate::ts::has_esm_syntax(js_source);
     }
     false
 }
@@ -175,6 +199,14 @@ enum FileModuleKind {
 }
 
 fn is_builtin_specifier(specifier: &str) -> Option<(String, String)> {
+    if specifier == "kod:test"
+        || specifier == "bun:test"
+        || specifier == "kod:ws"
+        || specifier == "kod:sqlite"
+        || specifier == "bun:sqlite"
+    {
+        return Some((specifier.to_string(), specifier.to_string()));
+    }
     if let Some(name) = specifier.strip_prefix("node:") {
         if BUILTIN_MODULES.contains(&name) {
             return Some((specifier.to_string(), specifier.to_string()));
@@ -191,7 +223,7 @@ fn probe_file_with_extensions(base: &Path) -> Option<PathBuf> {
     if base.is_file() {
         return Some(base.to_path_buf());
     }
-    for ext in ["mjs", "js", "cjs", "json"] {
+    for ext in ["mjs", "js", "mts", "ts", "tsx", "cjs", "cts", "json"] {
         let candidate = PathBuf::from(format!("{}.{}", base.display(), ext));
         if candidate.is_file() {
             return Some(candidate);
@@ -204,7 +236,16 @@ fn probe_file_with_extensions(base: &Path) -> Option<PathBuf> {
                 return Some(resolved);
             }
         }
-        for idx in ["index.mjs", "index.js", "index.cjs", "index.json"] {
+        for idx in [
+            "index.mjs",
+            "index.js",
+            "index.mts",
+            "index.ts",
+            "index.tsx",
+            "index.cjs",
+            "index.cts",
+            "index.json",
+        ] {
             let candidate = base.join(idx);
             if candidate.is_file() {
                 return Some(candidate);
@@ -347,13 +388,26 @@ fn classify_file_module(path: &Path, req_type: ModuleType) -> FileModuleKind {
         return FileModuleKind::Json;
     }
     match path.extension().and_then(|e| e.to_str()) {
-        Some("mjs") => FileModuleKind::Esm,
-        Some("cjs") => FileModuleKind::Cjs,
+        Some("mjs" | "mts") => FileModuleKind::Esm,
+        Some("cjs" | "cts") => FileModuleKind::Cjs,
         Some("js") => {
             if is_nearest_package_type_module(path) {
                 FileModuleKind::Esm
             } else {
                 FileModuleKind::Cjs
+            }
+        }
+        Some("ts" | "tsx") => {
+            if is_nearest_package_type_module(path) {
+                FileModuleKind::Esm
+            } else if let Ok(src) = std::fs::read_to_string(path) {
+                let path_str = path.to_string_lossy();
+                match crate::ts::transpile_ts(&src, &path_str) {
+                    Ok(js) if crate::ts::has_esm_syntax(&js) => FileModuleKind::Esm,
+                    _ => FileModuleKind::Cjs,
+                }
+            } else {
+                FileModuleKind::Esm
             }
         }
         _ => FileModuleKind::Esm,
@@ -605,7 +659,25 @@ pub unsafe extern "C" fn module_load_hook(
                 }
             },
             FileModuleKind::Esm => match std::fs::read_to_string(&path) {
-                Ok(src) => compile_and_cache_module(&mut cx, &canonical_url, &src, false),
+                Ok(src) => {
+                    let path_str = path.to_string_lossy();
+                    let final_src = if crate::ts::is_typescript_file(&path_str) {
+                        match crate::ts::transpile_ts(&src, &path_str) {
+                            Ok(js) => js,
+                            Err(e) => {
+                                report_js_error(raw_cx, &e);
+                                let _ = FinishLoadingImportedModuleFailedWithPendingException(
+                                    &mut cx,
+                                    payload_handle,
+                                );
+                                return true;
+                            }
+                        }
+                    } else {
+                        src
+                    };
+                    compile_and_cache_module(&mut cx, &canonical_url, &final_src, false)
+                }
                 Err(e) => {
                     report_js_error(raw_cx, &format!("Failed to read module '{}': {}", path.display(), e));
                     let _ = FinishLoadingImportedModuleFailedWithPendingException(&mut cx, payload_handle);

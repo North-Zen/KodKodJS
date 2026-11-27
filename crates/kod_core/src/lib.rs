@@ -30,7 +30,7 @@ use std::ffi::CString;
 use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::ptr::{self, NonNull};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -39,6 +39,8 @@ use rand::RngCore;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use uuid::Uuid;
 
+pub mod crypto;
+pub mod ws;
 pub mod http;
 pub mod net;
 pub mod tls;
@@ -46,6 +48,9 @@ pub mod zlib;
 pub mod dns;
 pub mod child_process;
 pub mod esm;
+pub mod ts;
+pub mod worker;
+pub mod sqlite;
 
 const PATH_JS: &str = include_str!("../../../js/path.js");
 const EVENTS_JS: &str = include_str!("../../../js/events.js");
@@ -69,6 +74,15 @@ const ASSERT_JS: &str = include_str!("../../../js/assert.js");
 const DIAGNOSTICS_CHANNEL_JS: &str = include_str!("../../../js/diagnostics_channel.js");
 const CHILD_PROCESS_JS: &str = include_str!("../../../js/child_process.js");
 const ASYNC_HOOKS_JS: &str = include_str!("../../../js/async_hooks.js");
+const TEST_RUNNER_JS: &str = include_str!("../../../js/test_runner.js");
+const WEB_JS: &str = include_str!("../../../js/web.js");
+const STREAMS_WEB_JS: &str = include_str!("../../../js/streams_web.js");
+const WEBSOCKET_JS: &str = include_str!("../../../js/websocket.js");
+const WORKER_THREADS_JS: &str = include_str!("../../../js/worker_threads.js");
+const SQLITE_JS: &str = include_str!("../../../js/sqlite.js");
+const PERF_HOOKS_JS: &str = include_str!("../../../js/perf_hooks.js");
+const READLINE_JS: &str = include_str!("../../../js/readline.js");
+const VM_JS: &str = include_str!("../../../js/vm.js");
 const LOADER_JS: &str = include_str!("../../../js/loader.js");
 
 #[derive(Error, Debug)]
@@ -231,8 +245,28 @@ unsafe extern "C" fn jq_run_jobs(raw_cx: *mut jsapi::JSContext) {
 pub struct Runtime {
     moz_runtime: ManuallyDrop<MozRuntime>,
     job_queue: *mut RustJobQueue,
-    _engine: JSEngine,
+    _engine: Arc<SyncJsEngine>,
     config: RuntimeConfig,
+}
+
+struct SyncJsEngine(JSEngine);
+unsafe impl Send for SyncJsEngine {}
+unsafe impl Sync for SyncJsEngine {}
+
+static SHARED_JS_ENGINE: Mutex<Option<Weak<SyncJsEngine>>> = Mutex::new(None);
+
+fn get_shared_engine() -> Result<Arc<SyncJsEngine>, CoreError> {
+    let mut guard = SHARED_JS_ENGINE.lock().unwrap();
+    if let Some(weak) = guard.as_ref() {
+        if let Some(arc) = weak.upgrade() {
+            return Ok(arc);
+        }
+    }
+    let engine = JSEngine::init()
+        .map_err(|_| CoreError::EngineInit("Failed to initialize SpiderMonkey JSEngine".to_string()))?;
+    let arc = Arc::new(SyncJsEngine(engine));
+    *guard = Some(Arc::downgrade(&arc));
+    Ok(arc)
 }
 
 impl Drop for Runtime {
@@ -897,6 +931,290 @@ unsafe extern "C" fn native_crypto_random_uuid(
 ) -> bool {
     let id = Uuid::new_v4().to_string();
     set_string_rval(cx, vp, &id);
+    true
+}
+
+unsafe fn arg_as_string(cx: &JSContext, val: JSVal) -> String {
+    if val.is_string() {
+        jsstr_to_string(cx, NonNull::new(val.to_string()).unwrap())
+    } else {
+        String::new()
+    }
+}
+
+unsafe extern "C" fn native_crypto_hash_hex(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 2 {
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            let algo = arg_as_string(&cx_wrapped, *args.argv_.add(0));
+            let data_hex = arg_as_string(&cx_wrapped, *args.argv_.add(1));
+            match crypto::hash_hex(&algo, &data_hex) {
+                Ok(hex) => set_string_rval(cx, vp, &hex),
+                Err(_) => set_string_rval(cx, vp, ""),
+            }
+            return true;
+        }
+    }
+    *vp = NullValue();
+    true
+}
+
+unsafe extern "C" fn native_crypto_hmac(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 3 {
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            let algo = arg_as_string(&cx_wrapped, *args.argv_.add(0));
+            let key_hex = arg_as_string(&cx_wrapped, *args.argv_.add(1));
+            let data_hex = arg_as_string(&cx_wrapped, *args.argv_.add(2));
+            match crypto::hmac_hex(&algo, &key_hex, &data_hex) {
+                Ok(hex) => set_string_rval(cx, vp, &hex),
+                Err(_) => set_string_rval(cx, vp, ""),
+            }
+            return true;
+        }
+    }
+    *vp = NullValue();
+    true
+}
+
+unsafe extern "C" fn native_crypto_pbkdf2(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 5 {
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            let pass_hex = arg_as_string(&cx_wrapped, *args.argv_.add(0));
+            let salt_hex = arg_as_string(&cx_wrapped, *args.argv_.add(1));
+            let iters_val = *args.argv_.add(2);
+            let iterations = if iters_val.is_int32() {
+                iters_val.to_int32().max(1) as u32
+            } else if iters_val.is_double() {
+                iters_val.to_double().max(1.0) as u32
+            } else {
+                1
+            };
+            let keylen_val = *args.argv_.add(3);
+            let keylen = if keylen_val.is_int32() {
+                keylen_val.to_int32().max(0) as usize
+            } else if keylen_val.is_double() {
+                keylen_val.to_double().max(0.0) as usize
+            } else {
+                32
+            };
+            let digest = arg_as_string(&cx_wrapped, *args.argv_.add(4));
+            match crypto::pbkdf2_hex(&pass_hex, &salt_hex, iterations, keylen, &digest) {
+                Ok(hex) => set_string_rval(cx, vp, &hex),
+                Err(_) => set_string_rval(cx, vp, ""),
+            }
+            return true;
+        }
+    }
+    *vp = NullValue();
+    true
+}
+
+unsafe extern "C" fn native_crypto_timing_safe_equal(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 2 {
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            let a_hex = arg_as_string(&cx_wrapped, *args.argv_.add(0));
+            let b_hex = arg_as_string(&cx_wrapped, *args.argv_.add(1));
+            let eq = crypto::timing_safe_equal_hex(&a_hex, &b_hex).unwrap_or(false);
+            *vp = BooleanValue(eq);
+            return true;
+        }
+    }
+    *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_crypto_cipher(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 7 {
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            let algo = arg_as_string(&cx_wrapped, *args.argv_.add(0));
+            let key_hex = arg_as_string(&cx_wrapped, *args.argv_.add(1));
+            let iv_hex = arg_as_string(&cx_wrapped, *args.argv_.add(2));
+            let data_hex = arg_as_string(&cx_wrapped, *args.argv_.add(3));
+            let aad_hex = arg_as_string(&cx_wrapped, *args.argv_.add(4));
+            let tag_hex = arg_as_string(&cx_wrapped, *args.argv_.add(5));
+            let is_encrypt = (*args.argv_.add(6)).is_boolean() && (*args.argv_.add(6)).to_boolean();
+            let json = crypto::cipher_op(&algo, &key_hex, &iv_hex, &data_hex, &aad_hex, &tag_hex, is_encrypt);
+            set_string_rval(cx, vp, &json);
+            return true;
+        }
+    }
+    set_string_rval(cx, vp, r#"{"ok":false,"error":"Invalid arguments"}"#);
+    true
+}
+
+unsafe extern "C" fn native_ws_connect(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            let url = arg_as_string(&cx_wrapped, *args.argv_.add(0));
+            let id = ws::ws_connect(&url);
+            *vp = DoubleValue(id as f64);
+            return true;
+        }
+    }
+    *vp = DoubleValue(0.0);
+    true
+}
+
+unsafe extern "C" fn native_ws_send(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 3 {
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            let id_val = *args.argv_.add(0);
+            let id = if id_val.is_double() {
+                id_val.to_double() as u64
+            } else if id_val.is_int32() {
+                id_val.to_int32().max(0) as u64
+            } else {
+                0
+            };
+            let is_binary = (*args.argv_.add(1)).is_boolean() && (*args.argv_.add(1)).to_boolean();
+            let data = arg_as_string(&cx_wrapped, *args.argv_.add(2));
+            let ok = ws::ws_send(id, is_binary, &data).is_ok();
+            *vp = BooleanValue(ok);
+            return true;
+        }
+    }
+    *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_ws_close(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            let id_val = *args.argv_.add(0);
+            let id = if id_val.is_double() {
+                id_val.to_double() as u64
+            } else if id_val.is_int32() {
+                id_val.to_int32().max(0) as u64
+            } else {
+                0
+            };
+            let code = if args.argc_ >= 2 && (*args.argv_.add(1)).is_int32() {
+                let c = (*args.argv_.add(1)).to_int32();
+                if c >= 1000 { Some(c as u16) } else { None }
+            } else {
+                None
+            };
+            let reason = if args.argc_ >= 3 {
+                arg_as_string(&cx_wrapped, *args.argv_.add(2))
+            } else {
+                String::new()
+            };
+            ws::ws_close(id, code, &reason);
+        }
+    }
+    *vp = UndefinedValue();
+    true
+}
+
+unsafe extern "C" fn native_ws_server_start(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let port = if args.argc_ >= 1 && (*args.argv_.add(0)).is_int32() {
+        (*args.argv_.add(0)).to_int32().max(0) as u16
+    } else {
+        0
+    };
+    let host = if args.argc_ >= 2 {
+        if let Some(cx_non_null) = NonNull::new(cx) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            arg_as_string(&cx_wrapped, *args.argv_.add(1))
+        } else {
+            "127.0.0.1".to_string()
+        }
+    } else {
+        "127.0.0.1".to_string()
+    };
+
+    let json = match ws::ws_server_start(port, &host) {
+        Ok((server_id, bound_port)) => {
+            format!(r#"{{"ok":true,"server_id":{},"port":{}}}"#, server_id, bound_port)
+        }
+        Err(err) => {
+            serde_json::json!({ "ok": false, "error": err }).to_string()
+        }
+    };
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_ws_server_close(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let id_val = *args.argv_.add(0);
+        let id = if id_val.is_double() {
+            id_val.to_double() as u64
+        } else if id_val.is_int32() {
+            id_val.to_int32().max(0) as u64
+        } else {
+            0
+        };
+        ws::ws_server_close(id);
+    }
+    *vp = UndefinedValue();
+    true
+}
+
+unsafe extern "C" fn native_ws_poll_events(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let json = ws::poll_ws_events();
+    set_string_rval(cx, vp, &json);
     true
 }
 
@@ -1621,14 +1939,253 @@ unsafe extern "C" fn native_child_poll_events(
     true
 }
 
+thread_local! {
+    static LAST_TEST_COUNTS: std::cell::RefCell<Option<(usize, usize, usize)>> = const { std::cell::RefCell::new(None) };
+}
+
+pub fn take_last_test_counts() -> Option<(usize, usize, usize)> {
+    LAST_TEST_COUNTS.with(|c| c.borrow_mut().take())
+}
+
+unsafe extern "C" fn native_report_test_result(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let passed = get_u64_arg(&args, 0) as usize;
+    let failed = get_u64_arg(&args, 1) as usize;
+    let skipped = get_u64_arg(&args, 2) as usize;
+    LAST_TEST_COUNTS.with(|c| {
+        *c.borrow_mut() = Some((passed, failed, skipped));
+    });
+    *vp = UndefinedValue();
+    true
+}
+
+unsafe extern "C" fn native_transpile_ts(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let source = get_string_arg(cx, &args, 0);
+    let filename = if args.argc_ >= 2 {
+        get_string_arg(cx, &args, 1)
+    } else {
+        "module.ts".to_string()
+    };
+    match ts::transpile_ts(&source, &filename) {
+        Ok(js) => {
+            set_string_rval(cx, vp, &js);
+            true
+        }
+        Err(err) => {
+            if let Ok(cmsg) = CString::new(err) {
+                let fmt = CString::new("%s").unwrap();
+                jsapi::JS_ReportErrorUTF8(cx, fmt.as_ptr(), cmsg.as_ptr());
+            }
+            false
+        }
+    }
+}
+
+unsafe extern "C" fn native_worker_get_context(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let json = worker::get_worker_context_json();
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_worker_spawn(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let script = get_string_arg(cx, &args, 0);
+    let opts = get_string_arg(cx, &args, 1);
+    match worker::spawn_worker(&script, &opts) {
+        Ok(id) => {
+            *vp = DoubleValue(id as f64);
+            true
+        }
+        Err(_) => {
+            *vp = Int32Value(-1);
+            true
+        }
+    }
+}
+
+unsafe extern "C" fn native_worker_post_to_worker(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let id = get_u64_arg(&args, 0);
+    let msg = get_string_arg(cx, &args, 1);
+    let ok = worker::post_to_worker(id, &msg);
+    *vp = BooleanValue(ok);
+    true
+}
+
+unsafe extern "C" fn native_worker_post_to_parent(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let msg = get_string_arg(cx, &args, 0);
+    let ok = worker::post_to_parent(&msg);
+    *vp = BooleanValue(ok);
+    true
+}
+
+unsafe extern "C" fn native_worker_poll_events(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let json = worker::poll_worker_events();
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_worker_poll_inbox(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let json = worker::poll_worker_inbox();
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_worker_terminate(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let id = get_u64_arg(&args, 0);
+    let ok = worker::terminate_worker(id);
+    *vp = BooleanValue(ok);
+    true
+}
+
+unsafe extern "C" fn native_worker_is_terminated(
+    _cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    *vp = BooleanValue(worker::is_worker_terminated());
+    true
+}
+
+unsafe extern "C" fn native_sqlite_open(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let filename = get_string_arg(cx, &args, 0);
+    let json = match sqlite::db_open(&filename) {
+        Ok(id) => serde_json::json!({ "id": id }).to_string(),
+        Err(e) => serde_json::json!({ "__error": e }).to_string(),
+    };
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_sqlite_close(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let id = get_u64_arg(&args, 0);
+    let ok = sqlite::db_close(id);
+    *vp = BooleanValue(ok);
+    true
+}
+
+unsafe extern "C" fn native_sqlite_exec(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let id = get_u64_arg(&args, 0);
+    let sql = get_string_arg(cx, &args, 1);
+    let json = match sqlite::db_exec(id, &sql) {
+        Ok(()) => "{}".to_string(),
+        Err(e) => serde_json::json!({ "__error": e }).to_string(),
+    };
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_sqlite_run(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let id = get_u64_arg(&args, 0);
+    let sql = get_string_arg(cx, &args, 1);
+    let params = get_string_arg(cx, &args, 2);
+    let json = match sqlite::db_run(id, &sql, &params) {
+        Ok(s) => s,
+        Err(e) => serde_json::json!({ "__error": e }).to_string(),
+    };
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_sqlite_get(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let id = get_u64_arg(&args, 0);
+    let sql = get_string_arg(cx, &args, 1);
+    let params = get_string_arg(cx, &args, 2);
+    let json = match sqlite::db_get(id, &sql, &params) {
+        Ok(s) => s,
+        Err(e) => serde_json::json!({ "__error": e }).to_string(),
+    };
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_sqlite_all(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let id = get_u64_arg(&args, 0);
+    let sql = get_string_arg(cx, &args, 1);
+    let params = get_string_arg(cx, &args, 2);
+    let json = match sqlite::db_all(id, &sql, &params) {
+        Ok(s) => s,
+        Err(e) => serde_json::json!({ "__error": e }).to_string(),
+    };
+    set_string_rval(cx, vp, &json);
+    true
+}
+
 impl Runtime {
     pub fn new(config: RuntimeConfig) -> Result<Self, CoreError> {
         tracing::debug!("Initializing SpiderMonkey JSEngine");
-        let engine = JSEngine::init().map_err(|_| {
-            CoreError::EngineInit("Failed to initialize SpiderMonkey JSEngine".to_string())
-        })?;
+        let engine = get_shared_engine()?;
 
-        let moz_runtime = MozRuntime::new(engine.handle());
+        let moz_runtime = MozRuntime::new(engine.0.handle());
         let traps = JobQueueTraps {
             getHostDefinedData: Some(jq_get_host_defined_data),
             getHostDefinedGlobal: Some(jq_get_host_defined_global),
@@ -1639,9 +2196,9 @@ impl Runtime {
         unsafe { SetJobQueue(moz_runtime.cx_no_gc(), job_queue as *mut jsapi::JobQueue) };
 
         Ok(Self {
-            _engine: engine,
             moz_runtime: ManuallyDrop::new(moz_runtime),
             job_queue,
+            _engine: engine,
             config,
         })
     }
@@ -1672,7 +2229,7 @@ impl Runtime {
                 let mut realm = AutoRealm::new_from_handle(cx, global.handle());
                 let realm_cx = &mut realm;
 
-                let native_funcs: [(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32); 54] = [
+                let native_funcs: &[(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32)] = &[
                     ("print", native_print, 1),
                     ("__kod_now", native_now, 0),
                     ("__kod_bench_noop", native_bench_noop, 0),
@@ -1701,8 +2258,19 @@ impl Runtime {
                     ("__kod_http_poll_client_responses", native_http_poll_client_responses, 0),
                     ("__kod_https_listen", native_https_listen, 4),
                     ("__kod_crypto_hash", native_crypto_hash, 2),
+                    ("__kod_crypto_hash_hex", native_crypto_hash_hex, 2),
+                    ("__kod_crypto_hmac", native_crypto_hmac, 3),
+                    ("__kod_crypto_pbkdf2", native_crypto_pbkdf2, 5),
+                    ("__kod_crypto_timing_safe_equal", native_crypto_timing_safe_equal, 2),
+                    ("__kod_crypto_cipher", native_crypto_cipher, 7),
                     ("__kod_crypto_random_bytes", native_crypto_random_bytes, 1),
                     ("__kod_crypto_random_uuid", native_crypto_random_uuid, 0),
+                    ("__kod_ws_connect", native_ws_connect, 1),
+                    ("__kod_ws_send", native_ws_send, 3),
+                    ("__kod_ws_close", native_ws_close, 3),
+                    ("__kod_ws_server_start", native_ws_server_start, 2),
+                    ("__kod_ws_server_close", native_ws_server_close, 1),
+                    ("__kod_ws_poll_events", native_ws_poll_events, 0),
                     ("__kod_tuner_get_metrics", native_tuner_get_metrics, 0),
                     ("__kod_zlib_gzip", native_zlib_gzip, 1),
                     ("__kod_zlib_gunzip", native_zlib_gunzip, 1),
@@ -1727,9 +2295,25 @@ impl Runtime {
                     ("__kod_child_end_stdin", native_child_end_stdin, 1),
                     ("__kod_child_kill", native_child_kill, 2),
                     ("__kod_child_poll_events", native_child_poll_events, 0),
+                    ("__kod_transpile_ts", native_transpile_ts, 2),
+                    ("__kod_report_test_result", native_report_test_result, 3),
+                    ("__kod_worker_get_context", native_worker_get_context, 0),
+                    ("__kod_worker_spawn", native_worker_spawn, 2),
+                    ("__kod_worker_post_to_worker", native_worker_post_to_worker, 2),
+                    ("__kod_worker_post_to_parent", native_worker_post_to_parent, 1),
+                    ("__kod_worker_poll_events", native_worker_poll_events, 0),
+                    ("__kod_worker_poll_inbox", native_worker_poll_inbox, 0),
+                    ("__kod_worker_terminate", native_worker_terminate, 1),
+                    ("__kod_worker_is_terminated", native_worker_is_terminated, 0),
+                    ("__kod_sqlite_open", native_sqlite_open, 1),
+                    ("__kod_sqlite_close", native_sqlite_close, 1),
+                    ("__kod_sqlite_exec", native_sqlite_exec, 2),
+                    ("__kod_sqlite_run", native_sqlite_run, 3),
+                    ("__kod_sqlite_get", native_sqlite_get, 3),
+                    ("__kod_sqlite_all", native_sqlite_all, 3),
                 ];
 
-                for (name, func, nargs) in native_funcs {
+                for &(name, func, nargs) in native_funcs.iter() {
                     let cname = CString::new(name).map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
                     JS_DefineFunction(
                         realm_cx,
@@ -2016,6 +2600,81 @@ impl Runtime {
                         }}
                     }}
 
+                    if (typeof __kod_ws_poll_events === 'function' && ((globalThis.__active_ws_sockets && globalThis.__active_ws_sockets.size > 0) || (globalThis.__active_ws_servers && globalThis.__active_ws_servers.size > 0))) {{
+                        const rawWs = __kod_ws_poll_events();
+                        if (rawWs && rawWs !== '[]') {{
+                            try {{
+                                const wsEvents = JSON.parse(rawWs);
+                                for (const ev of wsEvents) {{
+                                    if (ev.type === 'server_connection') {{
+                                        const server = globalThis.__active_ws_servers.get(ev.server_id);
+                                        if (server) {{
+                                            server._handleConnection(ev.socket_id, ev.remote_addr);
+                                        }}
+                                    }} else if (ev.type === 'open') {{
+                                        const ws = globalThis.__active_ws_sockets.get(ev.id);
+                                        if (ws) ws._handleOpen(ev.protocol);
+                                    }} else if (ev.type === 'message') {{
+                                        const ws = globalThis.__active_ws_sockets.get(ev.id);
+                                        if (ws) ws._handleMessage(ev.is_binary, ev.data);
+                                    }} else if (ev.type === 'error') {{
+                                        const ws = globalThis.__active_ws_sockets.get(ev.id);
+                                        if (ws) ws._handleError(ev.error);
+                                    }} else if (ev.type === 'close') {{
+                                        const ws = globalThis.__active_ws_sockets.get(ev.id);
+                                        if (ws) ws._handleClose(ev.code, ev.reason, ev.was_clean);
+                                    }}
+                                }}
+                            }} catch (e) {{
+                                console.error('WebSocket dispatch error:', e);
+                            }}
+                        }}
+                    }}
+
+                    if (typeof __kod_worker_is_terminated === 'function' && __kod_worker_is_terminated()) {{
+                        return -1;
+                    }}
+
+                    if (typeof __kod_worker_poll_inbox === 'function' && globalThis.__kod_worker_parent_port && !globalThis.__kod_worker_parent_port._closed) {{
+                        const rawInbox = __kod_worker_poll_inbox();
+                        if (rawInbox && rawInbox !== '[]') {{
+                            try {{
+                                const msgs = JSON.parse(rawInbox);
+                                for (const msg of msgs) {{
+                                    globalThis.__kod_worker_parent_port.emit('message', msg);
+                                }}
+                            }} catch (e) {{
+                                console.error('Worker inbox dispatch error:', e);
+                            }}
+                        }}
+                    }}
+
+                    if (typeof __kod_worker_poll_events === 'function' && globalThis.__active_workers && globalThis.__active_workers.size > 0) {{
+                        const rawWorkers = __kod_worker_poll_events();
+                        if (rawWorkers && rawWorkers !== '[]') {{
+                            try {{
+                                const workerEvents = JSON.parse(rawWorkers);
+                                for (const ev of workerEvents) {{
+                                    const w = globalThis.__active_workers.get(ev.id);
+                                    if (!w) continue;
+                                    if (ev.type === 'message') {{
+                                        let parsed = null;
+                                        try {{ parsed = JSON.parse(ev.data_json); }} catch (_) {{ parsed = ev.data_json; }}
+                                        w.emit('message', parsed);
+                                    }} else if (ev.type === 'error') {{
+                                        w.emit('error', new Error(ev.error));
+                                    }} else if (ev.type === 'exit') {{
+                                        w._exited = true;
+                                        globalThis.__active_workers.delete(ev.id);
+                                        w.emit('exit', ev.code);
+                                    }}
+                                }}
+                            }} catch (e) {{
+                                console.error('Worker event dispatch error:', e);
+                            }}
+                        }}
+                    }}
+
                     const hasWork = __kod_has_async_work();
                     const hasTimers = __active_timers.size > 0;
 
@@ -2037,6 +2696,8 @@ impl Runtime {
                     const hasNetSockets = globalThis.__active_net_sockets && globalThis.__active_net_sockets.size > 0;
                     const hasTlsServers = globalThis.__active_tls_servers && globalThis.__active_tls_servers.size > 0;
                     const hasTlsSockets = globalThis.__active_tls_sockets && globalThis.__active_tls_sockets.size > 0;
+                    const hasWsSockets = globalThis.__active_ws_sockets && globalThis.__active_ws_sockets.size > 0;
+                    const hasWsServers = globalThis.__active_ws_servers && globalThis.__active_ws_servers.size > 0;
                     let hasChildren = false;
                     if (globalThis.__active_child_processes && globalThis.__active_child_processes.size > 0) {{
                         for (const ch of globalThis.__active_child_processes.values()) {{
@@ -2046,10 +2707,25 @@ impl Runtime {
                             }}
                         }}
                     }}
-                    return hasServers || hasClients || hasNetServers || hasNetSockets || hasTlsServers || hasTlsSockets || hasChildren;
+                    let hasWorkers = false;
+                    if (globalThis.__active_workers && globalThis.__active_workers.size > 0) {{
+                        for (const w of globalThis.__active_workers.values()) {{
+                            if (w._ref !== false && !w._exited) {{
+                                hasWorkers = true;
+                                break;
+                            }}
+                        }}
+                    }}
+                    const hasParentPort = Boolean(
+                        globalThis.__kod_worker_parent_port &&
+                        !globalThis.__kod_worker_parent_port._closed &&
+                        globalThis.__kod_worker_parent_port.listenerCount('message') > 0 &&
+                        !(typeof __kod_worker_is_terminated === 'function' && __kod_worker_is_terminated())
+                    );
+                    return hasServers || hasClients || hasNetServers || hasNetSockets || hasTlsServers || hasTlsSockets || hasWsSockets || hasWsServers || hasChildren || hasWorkers || hasParentPort;
                 }}
 
-                globalThis.__kod_has_pending_work = () => __active_timers.size > 0 || __kod_has_async_work();
+                globalThis.__kod_has_pending_work = () => !(typeof __kod_worker_is_terminated === 'function' && __kod_worker_is_terminated()) && (__active_timers.size > 0 || __kod_has_async_work());
 
                 globalThis.__kod_builtin_path = {:?};
                 globalThis.__kod_builtin_events = {:?};
@@ -2073,6 +2749,15 @@ impl Runtime {
                 globalThis.__kod_builtin_diagnostics_channel = {:?};
                 globalThis.__kod_builtin_child_process = {:?};
                 globalThis.__kod_builtin_async_hooks = {:?};
+                globalThis.__kod_builtin_test = {:?};
+                globalThis.__kod_builtin_streams_web = {:?};
+                globalThis.__kod_builtin_web = {:?};
+                globalThis.__kod_builtin_websocket = {:?};
+                globalThis.__kod_builtin_worker_threads = {:?};
+                globalThis.__kod_builtin_sqlite = {:?};
+                globalThis.__kod_builtin_perf_hooks = {:?};
+                globalThis.__kod_builtin_readline = {:?};
+                globalThis.__kod_builtin_vm = {:?};
                 {}
                 globalThis.__kod_esm_cache = Object.create(null);
                 globalThis.__kod_get_cjs_export_keys = function(id) {{
@@ -2091,7 +2776,7 @@ impl Runtime {
                   return JSON.stringify(keys);
                 }};
                 "#,
-                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, HTTPS_JS, CRYPTO_JS, ZLIB_JS, NET_JS, TLS_JS, STREAM_JS, DNS_JS, URL_JS, STRING_DECODER_JS, QUERYSTRING_JS, TTY_JS, ASSERT_JS, DIAGNOSTICS_CHANNEL_JS, CHILD_PROCESS_JS, ASYNC_HOOKS_JS, LOADER_JS
+                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, HTTPS_JS, CRYPTO_JS, ZLIB_JS, NET_JS, TLS_JS, STREAM_JS, DNS_JS, URL_JS, STRING_DECODER_JS, QUERYSTRING_JS, TTY_JS, ASSERT_JS, DIAGNOSTICS_CHANNEL_JS, CHILD_PROCESS_JS, ASYNC_HOOKS_JS, TEST_RUNNER_JS, STREAMS_WEB_JS, WEB_JS, WEBSOCKET_JS, WORKER_THREADS_JS, SQLITE_JS, PERF_HOOKS_JS, READLINE_JS, VM_JS, LOADER_JS
             );
             let prelude_opts = CompileOptionsWrapper::new(cx, CString::new("<prelude>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?, 1);
             let _ = evaluate_script(cx, global.handle(), &prelude, rval.handle_mut(), prelude_opts);
@@ -2101,12 +2786,21 @@ impl Runtime {
             jsapi::SetModuleLoadHook(rt, Some(esm::module_load_hook));
             jsapi::SetModuleMetadataHook(rt, Some(esm::module_metadata_hook));
 
-            let is_esm = esm::is_esm_entry(filename);
+            let clean_filename = esm::strip_esm_prefix(filename);
+            let effective_source: std::borrow::Cow<'_, str> = if ts::is_typescript_file(clean_filename) {
+                let transpiled = ts::transpile_ts(source, clean_filename)
+                    .map_err(CoreError::ExecutionFailed)?;
+                std::borrow::Cow::Owned(transpiled)
+            } else {
+                std::borrow::Cow::Borrowed(source)
+            };
+
+            let is_esm = esm::is_esm_entry_with_source(filename, &effective_source);
             let mut esm_eval_promise: Option<*mut jsapi::JSObject> = None;
             rooted!(in(raw_cx) let mut esm_eval_promise_root = ptr::null_mut::<jsapi::JSObject>());
 
             let res = if is_esm {
-                let p = esm::start_esm_entry(cx, global.handle(), source, filename)?;
+                let p = esm::start_esm_entry(cx, global.handle(), &effective_source, filename)?;
                 if let Some(ptr) = p {
                     esm_eval_promise_root.set(ptr);
                     esm_eval_promise = Some(ptr);
@@ -2137,7 +2831,7 @@ impl Runtime {
   }})(exports, localRequire, module, __filename, __dirname);
   return module.exports;
 }})( )"#,
-                    filename_str, dirname_str, source
+                    filename_str, dirname_str, effective_source
                 );
 
                 let r = evaluate_script(
@@ -2190,7 +2884,13 @@ impl Runtime {
             }
 
             if is_esm {
-                esm::finish_esm_evaluation(cx, global.handle(), esm_eval_promise, filename)?;
+                let eval_ptr = if !esm_eval_promise_root.get().is_null() {
+                    Some(esm_eval_promise_root.get())
+                } else {
+                    None
+                };
+                let _ = esm_eval_promise;
+                esm::finish_esm_evaluation(cx, global.handle(), eval_ptr, filename)?;
             }
 
             match res {
@@ -2220,5 +2920,46 @@ impl Runtime {
 
     pub fn config(&self) -> &RuntimeConfig {
         &self.config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_executes_cjs_script() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let res = rt
+            .execute_script(
+                "const path = require('node:path'); if (path.join('a', 'b') !== 'a/b') throw new Error('bad path');",
+                "test_cjs.js",
+            )
+            .expect("CJS script should execute");
+        assert!(matches!(res, JsResult::Other | JsResult::Undefined));
+    }
+
+    #[test]
+    fn runtime_executes_esm_script() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let res = rt
+            .execute_script(
+                "import { Database } from 'node:sqlite'; const db = new Database(':memory:'); db.exec('CREATE TABLE t (x INT);'); db.prepare('INSERT INTO t VALUES (?)').run(42); const row = db.prepare('SELECT x FROM t').get(); if (row.x !== 42) throw new Error('sqlite fail'); db.close();",
+                "test_esm.mjs",
+            )
+            .expect("ESM script should execute");
+        assert!(matches!(res, JsResult::Other | JsResult::Undefined));
+    }
+
+    #[test]
+    fn runtime_executes_typescript_script() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let res = rt
+            .execute_script(
+                "const add = (a: number, b: number): number => a + b; if (add(2, 3) !== 5) throw new Error('ts fail');",
+                "test_ts.ts",
+            )
+            .expect("TS script should execute");
+        assert!(matches!(res, JsResult::Other | JsResult::Undefined));
     }
 }
