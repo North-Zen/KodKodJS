@@ -207,6 +207,61 @@ const posix = {
       return '';
     }
     return path.slice(startDot, end);
+  },
+
+  relative(from, to) {
+    if (from === to) return '';
+    from = posix.resolve(from);
+    to = posix.resolve(to);
+    if (from === to) return '';
+
+    const fromParts = from.split('/').filter(Boolean);
+    const toParts = to.split('/').filter(Boolean);
+    const length = Math.min(fromParts.length, toParts.length);
+    let samePartsLength = length;
+    for (let i = 0; i < length; i++) {
+      if (fromParts[i] !== toParts[i]) {
+        samePartsLength = i;
+        break;
+      }
+    }
+    const outputParts = [];
+    for (let i = samePartsLength; i < fromParts.length; i++) {
+      outputParts.push('..');
+    }
+    for (let i = samePartsLength; i < toParts.length; i++) {
+      outputParts.push(toParts[i]);
+    }
+    return outputParts.join('/');
+  },
+
+  parse(path) {
+    if (typeof path !== 'string') {
+      throw new TypeError('Path must be a string');
+    }
+    const isAbs = path.length > 0 && path.charCodeAt(0) === 47;
+    const root = isAbs ? '/' : '';
+    const dir = posix.dirname(path);
+    const base = posix.basename(path);
+    const ext = posix.extname(path);
+    const name = ext.length > 0 ? base.slice(0, base.length - ext.length) : base;
+    return {
+      root,
+      dir: dir === '.' && !path.startsWith('.') ? '' : dir,
+      base,
+      ext,
+      name,
+    };
+  },
+
+  format(pathObject) {
+    if (pathObject === null || typeof pathObject !== 'object') {
+      throw new TypeError('The "pathObject" argument must be of type Object');
+    }
+    const dir = pathObject.dir || pathObject.root || '';
+    const base = pathObject.base || `${pathObject.name || ''}${pathObject.ext || ''}`;
+    if (!dir) return base;
+    return dir === pathObject.root ? `${dir}${base}` : `${dir}/${base}`;
   }
 };
 

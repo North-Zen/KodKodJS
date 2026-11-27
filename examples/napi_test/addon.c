@@ -4,14 +4,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <pthread.h>
 
 typedef struct napi_env__* napi_env;
 typedef struct napi_value__* napi_value;
 typedef struct napi_callback_info__* napi_callback_info;
 typedef struct napi_deferred__* napi_deferred;
 typedef struct napi_async_work__* napi_async_work;
+typedef struct napi_threadsafe_function__* napi_threadsafe_function;
 typedef int napi_status;
 typedef int napi_valuetype;
+typedef int napi_threadsafe_function_release_mode;
+typedef int napi_threadsafe_function_call_mode;
 
 #define NAPI_AUTO_LENGTH ((size_t)-1)
 
@@ -22,9 +26,21 @@ enum {
     napi_object = 6
 };
 
+enum {
+    napi_tsfn_release = 0,
+    napi_tsfn_abort = 1
+};
+
+enum {
+    napi_tsfn_nonblocking = 0,
+    napi_tsfn_blocking = 1
+};
+
 typedef napi_value (*napi_callback)(napi_env env, napi_callback_info info);
+typedef void (*napi_finalize)(napi_env env, void* finalize_data, void* finalize_hint);
 typedef void (*napi_async_execute_callback)(napi_env env, void* data);
 typedef void (*napi_async_complete_callback)(napi_env env, napi_status status, void* data);
+typedef void (*napi_threadsafe_function_call_js)(napi_env env, napi_value js_callback, void* context, void* data);
 
 typedef struct {
     const char* utf8name;
@@ -70,6 +86,12 @@ extern napi_status napi_resolve_deferred(napi_env env, napi_deferred deferred, n
 extern napi_status napi_create_async_work(napi_env env, napi_value async_resource, napi_value async_resource_name, napi_async_execute_callback execute, napi_async_complete_callback complete, void* data, napi_async_work* result);
 extern napi_status napi_delete_async_work(napi_env env, napi_async_work work);
 extern napi_status napi_queue_async_work(napi_env env, napi_async_work work);
+extern napi_status napi_create_threadsafe_function(napi_env env, napi_value func, napi_value async_resource, napi_value async_resource_name, size_t max_queue_size, size_t initial_thread_count, void* thread_finalize_data, napi_finalize thread_finalize_cb, void* context, napi_threadsafe_function_call_js call_js_cb, napi_threadsafe_function* result);
+extern napi_status napi_call_threadsafe_function(napi_threadsafe_function func, void* data, napi_threadsafe_function_call_mode is_blocking);
+extern napi_status napi_release_threadsafe_function(napi_threadsafe_function func, napi_threadsafe_function_release_mode mode);
+extern napi_status napi_acquire_threadsafe_function(napi_threadsafe_function func);
+extern napi_status napi_ref_threadsafe_function(napi_env env, napi_threadsafe_function func);
+extern napi_status napi_unref_threadsafe_function(napi_env env, napi_threadsafe_function func);
 
 static napi_value Add(napi_env env, napi_callback_info info) {
     size_t argc = 2;
@@ -230,6 +252,74 @@ static napi_value AsyncAdd(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+typedef struct {
+    napi_threadsafe_function tsfn;
+    int32_t value;
+} TsfnThreadCtx;
+
+static void TsfnCallJs(napi_env env, napi_value js_callback, void* context, void* data) {
+    (void)context;
+    int32_t* val = (int32_t*)data;
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    napi_value arg;
+    napi_create_int32(env, *val, &arg);
+    free(val);
+    napi_call_function(env, undef, js_callback, 1, &arg, NULL);
+}
+
+static void* TsfnWorkerThread(void* arg) {
+    TsfnThreadCtx* ctx = (TsfnThreadCtx*)arg;
+    int32_t* payload = (int32_t*)malloc(sizeof(int32_t));
+    *payload = ctx->value * 2;
+    napi_call_threadsafe_function(ctx->tsfn, payload, napi_tsfn_blocking);
+    napi_release_threadsafe_function(ctx->tsfn, napi_tsfn_release);
+    free(ctx);
+    return NULL;
+}
+
+static napi_value ThreadsafeTest(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2];
+    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    if (argc < 2) {
+        napi_throw_type_error(env, "ERR_INVALID_ARG", "Expected (value, callback)");
+        return NULL;
+    }
+    int32_t value = 0;
+    if (napi_get_value_int32(env, args[0], &value) != napi_ok) {
+        napi_throw_type_error(env, "ERR_INVALID_ARG", "First argument must be a number");
+        return NULL;
+    }
+
+    napi_value name;
+    napi_create_string_utf8(env, "ThreadsafeTest", NAPI_AUTO_LENGTH, &name);
+
+    napi_threadsafe_function tsfn = NULL;
+    if (napi_create_threadsafe_function(
+            env, args[1], NULL, name, 0, 1, NULL, NULL, NULL, TsfnCallJs, &tsfn) != napi_ok) {
+        napi_throw_error(env, "ERR_TSFN", "Failed to create threadsafe function");
+        return NULL;
+    }
+
+    TsfnThreadCtx* ctx = (TsfnThreadCtx*)malloc(sizeof(TsfnThreadCtx));
+    ctx->tsfn = tsfn;
+    ctx->value = value;
+
+    pthread_t tid;
+    if (pthread_create(&tid, NULL, TsfnWorkerThread, ctx) != 0) {
+        free(ctx);
+        napi_release_threadsafe_function(tsfn, napi_tsfn_abort);
+        napi_throw_error(env, "ERR_PTHREAD", "Failed to spawn pthread");
+        return NULL;
+    }
+    pthread_detach(tid);
+
+    napi_value undef;
+    napi_get_undefined(env, &undef);
+    return undef;
+}
+
 static napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor props[] = {
         { "add", NULL, Add, NULL, NULL, NULL, 0, NULL },
@@ -239,8 +329,9 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "callCallback", NULL, CallCallback, NULL, NULL, NULL, 0, NULL },
         { "makeUpperBuffer", NULL, MakeUpperBuffer, NULL, NULL, NULL, 0, NULL },
         { "asyncAdd", NULL, AsyncAdd, NULL, NULL, NULL, 0, NULL },
+        { "threadsafeTest", NULL, ThreadsafeTest, NULL, NULL, NULL, 0, NULL },
     };
-    napi_define_properties(env, exports, 7, props);
+    napi_define_properties(env, exports, 8, props);
     return exports;
 }
 

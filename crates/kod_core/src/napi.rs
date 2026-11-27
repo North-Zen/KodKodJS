@@ -23,7 +23,7 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::path::Path;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 // ============================================================================
@@ -45,6 +45,8 @@ pub const napi_pending_exception: napi_status = 10;
 pub const napi_cancelled: napi_status = 11;
 pub const napi_escape_called_twice: napi_status = 12;
 pub const napi_handle_scope_mismatch: napi_status = 13;
+pub const napi_closing: napi_status = 21;
+pub const napi_queue_full: napi_status = 22;
 
 pub type napi_valuetype = c_int;
 pub const napi_undefined: napi_valuetype = 0;
@@ -93,6 +95,15 @@ pub type napi_escapable_handle_scope = *mut c_void;
 pub type napi_callback_info = *mut NapiCallbackInfoImpl;
 pub type napi_deferred = *mut NapiDeferredImpl;
 pub type napi_async_work = *mut NapiAsyncWorkImpl;
+pub type napi_threadsafe_function = *mut NapiThreadsafeFunctionImpl;
+
+pub type napi_threadsafe_function_release_mode = c_int;
+pub const napi_tsfn_release: napi_threadsafe_function_release_mode = 0;
+pub const napi_tsfn_abort: napi_threadsafe_function_release_mode = 1;
+
+pub type napi_threadsafe_function_call_mode = c_int;
+pub const napi_tsfn_nonblocking: napi_threadsafe_function_call_mode = 0;
+pub const napi_tsfn_blocking: napi_threadsafe_function_call_mode = 1;
 
 pub type napi_callback =
     Option<unsafe extern "C" fn(env: napi_env, info: napi_callback_info) -> napi_value>;
@@ -105,6 +116,14 @@ pub type napi_async_execute_callback =
     Option<unsafe extern "C" fn(env: napi_env, data: *mut c_void)>;
 pub type napi_async_complete_callback =
     Option<unsafe extern "C" fn(env: napi_env, status: napi_status, data: *mut c_void)>;
+pub type napi_threadsafe_function_call_js = Option<
+    unsafe extern "C" fn(
+        env: napi_env,
+        js_callback: napi_value,
+        context: *mut c_void,
+        data: *mut c_void,
+    ),
+>;
 
 #[repr(C)]
 pub struct napi_property_descriptor {
@@ -162,6 +181,24 @@ pub struct NapiAsyncWorkImpl {
     data: *mut c_void,
 }
 
+pub struct NapiThreadsafeFunctionImpl {
+    env: napi_env,
+    func_ref: napi_ref,
+    max_queue_size: usize,
+    thread_count: AtomicUsize,
+    is_refed: AtomicBool,
+    closing: AtomicBool,
+    thread_finalize_data: *mut c_void,
+    thread_finalize_cb: napi_finalize,
+    context: *mut c_void,
+    call_js_cb: napi_threadsafe_function_call_js,
+}
+
+struct NapiTsfnCall {
+    tsfn: SendPtr<NapiThreadsafeFunctionImpl>,
+    data: SendPtr<c_void>,
+}
+
 struct NapiWrapEntry {
     native_object: *mut c_void,
     #[allow(dead_code)]
@@ -177,12 +214,28 @@ unsafe impl<T> Send for SendPtr<T> {}
 static PENDING_ASYNC_WORK_COUNT: AtomicUsize = AtomicUsize::new(0);
 static NAPI_ASYNC_QUEUE: OnceLock<Mutex<VecDeque<SendPtr<NapiAsyncWorkImpl>>>> = OnceLock::new();
 
+static PENDING_TSFN_CALL_COUNT: AtomicUsize = AtomicUsize::new(0);
+static ACTIVE_TSFN_REF_COUNT: AtomicUsize = AtomicUsize::new(0);
+static NAPI_TSFN_QUEUE: OnceLock<Mutex<VecDeque<NapiTsfnCall>>> = OnceLock::new();
+static NAPI_TSFN_FINALIZE_QUEUE: OnceLock<Mutex<VecDeque<SendPtr<NapiThreadsafeFunctionImpl>>>> =
+    OnceLock::new();
+
 fn async_queue() -> &'static Mutex<VecDeque<SendPtr<NapiAsyncWorkImpl>>> {
     NAPI_ASYNC_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
 }
 
+fn tsfn_queue() -> &'static Mutex<VecDeque<NapiTsfnCall>> {
+    NAPI_TSFN_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn tsfn_finalize_queue() -> &'static Mutex<VecDeque<SendPtr<NapiThreadsafeFunctionImpl>>> {
+    NAPI_TSFN_FINALIZE_QUEUE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
 pub fn has_async_work() -> bool {
     PENDING_ASYNC_WORK_COUNT.load(Ordering::SeqCst) > 0
+        || PENDING_TSFN_CALL_COUNT.load(Ordering::SeqCst) > 0
+        || ACTIVE_TSFN_REF_COUNT.load(Ordering::SeqCst) > 0
 }
 
 pub unsafe fn poll_async_work(_raw_cx: *mut jsapi::JSContext) -> usize {
@@ -190,7 +243,7 @@ pub unsafe fn poll_async_work(_raw_cx: *mut jsapi::JSContext) -> usize {
         let mut q = async_queue().lock().unwrap();
         q.drain(..).collect()
     };
-    let count = items.len();
+    let mut count = items.len();
     for item in items {
         PENDING_ASYNC_WORK_COUNT.fetch_sub(1, Ordering::SeqCst);
         let work = item.0;
@@ -208,6 +261,67 @@ pub unsafe fn poll_async_work(_raw_cx: *mut jsapi::JSContext) -> usize {
             let _ = (*env).pop_scope(scope);
         }
     }
+
+    let tsfn_calls: Vec<NapiTsfnCall> = {
+        let mut q = tsfn_queue().lock().unwrap();
+        q.drain(..).collect()
+    };
+    count += tsfn_calls.len();
+    for call in tsfn_calls {
+        PENDING_TSFN_CALL_COUNT.fetch_sub(1, Ordering::SeqCst);
+        let tsfn = call.tsfn.0;
+        if tsfn.is_null() {
+            continue;
+        }
+        let env = (*tsfn).env;
+        if env.is_null() {
+            continue;
+        }
+        let scope = (*env).push_scope(false);
+        let mut js_cb: napi_value = ptr::null_mut();
+        if !(*tsfn).func_ref.is_null() {
+            let _ = napi_get_reference_value(env, (*tsfn).func_ref, &mut js_cb);
+        } else {
+            let _ = napi_get_undefined(env, &mut js_cb);
+        }
+        if let Some(cb) = (*tsfn).call_js_cb {
+            cb(env, js_cb, (*tsfn).context, call.data.0);
+        } else if !(*tsfn).func_ref.is_null() && !js_cb.is_null() {
+            let mut undef: napi_value = ptr::null_mut();
+            let _ = napi_get_undefined(env, &mut undef);
+            let _ = napi_call_function(env, undef, js_cb, 0, ptr::null(), ptr::null_mut());
+        }
+        let _ = (*env).pop_scope(scope);
+    }
+
+    let finalize_items: Vec<SendPtr<NapiThreadsafeFunctionImpl>> = {
+        let mut q = tsfn_finalize_queue().lock().unwrap();
+        q.drain(..).collect()
+    };
+    count += finalize_items.len();
+    for item in finalize_items {
+        PENDING_TSFN_CALL_COUNT.fetch_sub(1, Ordering::SeqCst);
+        let tsfn = item.0;
+        if tsfn.is_null() {
+            continue;
+        }
+        if (*tsfn).is_refed.swap(false, Ordering::SeqCst) {
+            ACTIVE_TSFN_REF_COUNT.fetch_sub(1, Ordering::SeqCst);
+        }
+        let env = (*tsfn).env;
+        if !env.is_null() {
+            let scope = (*env).push_scope(false);
+            if let Some(fin_cb) = (*tsfn).thread_finalize_cb {
+                fin_cb(env, (*tsfn).thread_finalize_data, (*tsfn).context);
+            }
+            if !(*tsfn).func_ref.is_null() {
+                let _ = napi_delete_reference(env, (*tsfn).func_ref);
+            }
+            let _ = (*env).pop_scope(scope);
+        }
+        drop(Box::from_raw(tsfn));
+    }
+
     count
 }
 
@@ -2519,6 +2633,144 @@ pub unsafe extern "C" fn napi_queue_async_work(
 }
 
 // ============================================================================
+// Threadsafe Functions
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_create_threadsafe_function(
+    env: napi_env,
+    func: napi_value,
+    _async_resource: napi_value,
+    _async_resource_name: napi_value,
+    max_queue_size: usize,
+    initial_thread_count: usize,
+    thread_finalize_data: *mut c_void,
+    thread_finalize_cb: napi_finalize,
+    context: *mut c_void,
+    call_js_cb: napi_threadsafe_function_call_js,
+    result: *mut napi_threadsafe_function,
+) -> napi_status {
+    if env.is_null() || result.is_null() || initial_thread_count == 0 {
+        return napi_invalid_arg;
+    }
+    if func.is_null() && call_js_cb.is_none() {
+        return (*env).set_error(napi_invalid_arg, "Either func or call_js_cb must be provided");
+    }
+
+    let mut func_ref: napi_ref = ptr::null_mut();
+    if !func.is_null() {
+        let status = napi_create_reference(env, func, 1, &mut func_ref);
+        if status != napi_ok {
+            return status;
+        }
+    }
+
+    ACTIVE_TSFN_REF_COUNT.fetch_add(1, Ordering::SeqCst);
+    let tsfn = Box::new(NapiThreadsafeFunctionImpl {
+        env,
+        func_ref,
+        max_queue_size,
+        thread_count: AtomicUsize::new(initial_thread_count),
+        is_refed: AtomicBool::new(true),
+        closing: AtomicBool::new(false),
+        thread_finalize_data,
+        thread_finalize_cb,
+        context,
+        call_js_cb,
+    });
+    *result = Box::into_raw(tsfn);
+    (*env).clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_call_threadsafe_function(
+    func: napi_threadsafe_function,
+    data: *mut c_void,
+    _is_blocking: napi_threadsafe_function_call_mode,
+) -> napi_status {
+    if func.is_null() {
+        return napi_invalid_arg;
+    }
+    if (*func).closing.load(Ordering::SeqCst) {
+        return napi_closing;
+    }
+    let max_q = (*func).max_queue_size;
+    let mut q = tsfn_queue().lock().unwrap();
+    if max_q > 0 && q.len() >= max_q {
+        return napi_queue_full;
+    }
+    PENDING_TSFN_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+    q.push_back(NapiTsfnCall {
+        tsfn: SendPtr(func),
+        data: SendPtr(data),
+    });
+    napi_ok
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_acquire_threadsafe_function(
+    func: napi_threadsafe_function,
+) -> napi_status {
+    if func.is_null() {
+        return napi_invalid_arg;
+    }
+    if (*func).closing.load(Ordering::SeqCst) {
+        return napi_closing;
+    }
+    (*func).thread_count.fetch_add(1, Ordering::SeqCst);
+    napi_ok
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_release_threadsafe_function(
+    func: napi_threadsafe_function,
+    mode: napi_threadsafe_function_release_mode,
+) -> napi_status {
+    if func.is_null() {
+        return napi_invalid_arg;
+    }
+    if mode == napi_tsfn_abort {
+        (*func).closing.store(true, Ordering::SeqCst);
+    }
+    let prev = (*func).thread_count.fetch_sub(1, Ordering::SeqCst);
+    if prev == 1 {
+        (*func).closing.store(true, Ordering::SeqCst);
+        PENDING_TSFN_CALL_COUNT.fetch_add(1, Ordering::SeqCst);
+        let mut q = tsfn_finalize_queue().lock().unwrap();
+        q.push_back(SendPtr(func));
+    }
+    napi_ok
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_ref_threadsafe_function(
+    env: napi_env,
+    func: napi_threadsafe_function,
+) -> napi_status {
+    if env.is_null() || func.is_null() {
+        return napi_invalid_arg;
+    }
+    if !(*func).is_refed.swap(true, Ordering::SeqCst) {
+        ACTIVE_TSFN_REF_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+    (*env).clear_error()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn napi_unref_threadsafe_function(
+    env: napi_env,
+    func: napi_threadsafe_function,
+) -> napi_status {
+    if env.is_null() || func.is_null() {
+        return napi_invalid_arg;
+    }
+    if (*func).is_refed.swap(false, Ordering::SeqCst) {
+        ACTIVE_TSFN_REF_COUNT.fetch_sub(1, Ordering::SeqCst);
+    }
+    (*env).clear_error()
+}
+
+// ============================================================================
 // Class & Wrap
 // ============================================================================
 
@@ -2763,7 +3015,7 @@ unsafe impl Sync for SyncPtr {}
 /// Keeps all N-API symbols referenced so the linker preserves them in `.dynsym`
 /// when `-Wl,--export-dynamic` is enabled.
 #[used]
-static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 80] = [
+static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 86] = [
     SyncPtr(napi_module_register as *const ()),
     SyncPtr(napi_open_handle_scope as *const ()),
     SyncPtr(napi_close_handle_scope as *const ()),
@@ -2840,6 +3092,12 @@ static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 80] = [
     SyncPtr(napi_create_async_work as *const ()),
     SyncPtr(napi_delete_async_work as *const ()),
     SyncPtr(napi_queue_async_work as *const ()),
+    SyncPtr(napi_create_threadsafe_function as *const ()),
+    SyncPtr(napi_call_threadsafe_function as *const ()),
+    SyncPtr(napi_release_threadsafe_function as *const ()),
+    SyncPtr(napi_acquire_threadsafe_function as *const ()),
+    SyncPtr(napi_ref_threadsafe_function as *const ()),
+    SyncPtr(napi_unref_threadsafe_function as *const ()),
     SyncPtr(napi_define_class as *const ()),
     SyncPtr(napi_wrap as *const ()),
     SyncPtr(napi_unwrap as *const ()),

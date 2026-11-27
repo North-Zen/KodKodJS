@@ -6,7 +6,7 @@ const cFile = path.join(__dirname, 'addon.c');
 const nodeFile = '/tmp/kod_test_addon.node';
 
 // Compile addon.c into a shared library (.node)
-execSync(`gcc -shared -fPIC -O2 "${cFile}" -o "${nodeFile}"`, { stdio: 'inherit' });
+execSync(`gcc -shared -fPIC -O2 "${cFile}" -o "${nodeFile}" -lpthread`, { stdio: 'inherit' });
 
 const addon = require(nodeFile);
 
@@ -40,8 +40,15 @@ assert.strictEqual(outBuf.toString('utf8'), 'HELLO KODKOD');
 assert.strictEqual(inBuf.toString('utf8'), 'hello kodkod');
 
 // Test napi_create_async_work + napi_queue_async_work + napi_create_promise + napi_resolve_deferred
+// + napi_create_threadsafe_function + napi_call_threadsafe_function + napi_release_threadsafe_function
 (async () => {
   const asyncSum = await addon.asyncAdd(19, 23);
   assert.strictEqual(asyncSum, 42);
+
+  const tsfnRes = await new Promise((resolve) => {
+    addon.threadsafeTest(21, (val) => resolve(val));
+  });
+  assert.strictEqual(tsfnRes, 42);
+
   console.log('N-API addon tests passed!');
 })();

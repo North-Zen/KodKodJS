@@ -474,6 +474,85 @@ unsafe extern "C" fn native_file_exists(
     true
 }
 
+unsafe extern "C" fn native_mkdir_sync(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let arg = *args.argv_.add(0);
+        let recursive = if args.argc_ >= 2 {
+            let opt = *args.argv_.add(1);
+            opt.is_boolean() && opt.to_boolean()
+        } else {
+            false
+        };
+        if arg.is_string() {
+            if let (Some(non_null), Some(cx_non_null)) = (NonNull::new(arg.to_string()), NonNull::new(cx)) {
+                let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                let path = jsstr_to_string(&cx_wrapped, non_null);
+                let res = if recursive {
+                    std::fs::create_dir_all(&path)
+                } else {
+                    std::fs::create_dir(&path)
+                };
+                *vp = BooleanValue(res.is_ok());
+                return true;
+            }
+        }
+    }
+    *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_rm_sync(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        let arg = *args.argv_.add(0);
+        let recursive = if args.argc_ >= 2 {
+            let opt = *args.argv_.add(1);
+            opt.is_boolean() && opt.to_boolean()
+        } else {
+            false
+        };
+        let force = if args.argc_ >= 3 {
+            let opt = *args.argv_.add(2);
+            opt.is_boolean() && opt.to_boolean()
+        } else {
+            false
+        };
+        if arg.is_string() {
+            if let (Some(non_null), Some(cx_non_null)) = (NonNull::new(arg.to_string()), NonNull::new(cx)) {
+                let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                let path = jsstr_to_string(&cx_wrapped, non_null);
+                let p = Path::new(&path);
+                if !p.exists() {
+                    *vp = BooleanValue(force);
+                    return true;
+                }
+                let res = if p.is_dir() {
+                    if recursive {
+                        std::fs::remove_dir_all(p)
+                    } else {
+                        std::fs::remove_dir(p)
+                    }
+                } else {
+                    std::fs::remove_file(p)
+                };
+                *vp = BooleanValue(res.is_ok() || force);
+                return true;
+            }
+        }
+    }
+    *vp = BooleanValue(false);
+    true
+}
+
 unsafe extern "C" fn native_cwd(
     cx: *mut jsapi::JSContext,
     _argc: std::os::raw::c_uint,
@@ -2417,6 +2496,8 @@ impl Runtime {
                     ("__kod_write_file_sync", native_write_file_sync, 2),
                     ("__kod_file_exists", native_file_exists, 1),
                     ("__kod_stat_sync", native_stat_sync, 1),
+                    ("__kod_mkdir_sync", native_mkdir_sync, 2),
+                    ("__kod_rm_sync", native_rm_sync, 3),
                     ("__kod_cwd", native_cwd, 0),
                     ("__kod_pid", native_pid, 0),
                     ("__kod_read_line", native_read_line, 0),

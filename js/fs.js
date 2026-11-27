@@ -54,6 +54,25 @@ const fs = {
     return Boolean(__kod_file_exists(fullPath));
   },
 
+  mkdirSync(path, options) {
+    const fullPath = resolvePath(path);
+    const recursive = Boolean(options && options.recursive);
+    const ok = __kod_mkdir_sync(fullPath, recursive);
+    if (!ok) {
+      throw new Error(`Failed to create directory '${path}'`);
+    }
+  },
+
+  rmSync(path, options) {
+    const fullPath = resolvePath(path);
+    const recursive = Boolean(options && options.recursive);
+    const force = Boolean(options && options.force);
+    const ok = __kod_rm_sync(fullPath, recursive, force);
+    if (!ok) {
+      throw new Error(`Failed to remove '${path}'`);
+    }
+  },
+
   statSync(path) {
     const fullPath = resolvePath(path);
     const raw = __kod_stat_sync(fullPath);
@@ -182,6 +201,32 @@ fs.promises = {
         if (err) reject(err);
         else resolve();
       });
+    });
+  },
+
+  mkdir(path, options) {
+    return new Promise((resolve, reject) => {
+      setTimeout(() => {
+        try {
+          fs.mkdirSync(path, options);
+          resolve();
+        } catch (err) {
+          reject(err);
+        }
+      }, 0);
+    });
+  },
+
+  rm(path, options) {
+    return new Promise((resolve, reject) => {
+      setTimeout(() => {
+        try {
+          fs.rmSync(path, options);
+          resolve();
+        } catch (err) {
+          reject(err);
+        }
+      }, 0);
     });
   }
 };

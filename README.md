@@ -34,11 +34,29 @@ KodKodJS/
 ├── Cargo.toml              # Workspace root definition
 ├── crates/
 │   ├── kod_cli/            # Binary crate: CLI entrypoint `kod`, flags & REPL
-│   ├── kod_core/           # SpiderMonkey engine bindings, isolate lifecycle, JS context
+│   ├── kod_core/           # SpiderMonkey engine bindings, isolate lifecycle, event loop
+│   │   └── src/
+│   │       ├── lib.rs      # Runtime core, JS globals, module loader & event loop
+│   │       ├── esm.rs      # ES Modules (.mjs, import.meta, dynamic import, TLA)
+│   │       ├── ts.rs       # TypeScript/JSX transpilation via oxc
+│   │       ├── bundler.rs  # Built-in bundler (`kod build`)
+│   │       ├── pkg.rs      # Package manager (`kod install` / `kod add`)
+│   │       ├── napi.rs     # Node-API (N-API) C ABI & `.node` addon loader
+│   │       ├── http.rs     # HTTP/1.1 & HTTP/2 client/server & fetch
+│   │       ├── tls.rs      # TLS/HTTPS support (rustls)
+│   │       ├── ws.rs       # WebSocket client & server
+│   │       ├── net.rs      # TCP sockets (`node:net`)
+│   │       ├── dgram.rs    # UDP sockets (`node:dgram`)
+│   │       ├── dns.rs      # DNS resolution (`node:dns`)
+│   │       ├── zlib.rs     # Compression (`node:zlib`)
+│   │       ├── crypto.rs   # Node & Web Crypto (`node:crypto`, `crypto.subtle`)
+│   │       ├── sqlite.rs   # Built-in SQLite (`bun:sqlite` / `node:sqlite`)
+│   │       ├── child_process.rs  # Subprocess spawning & IPC
+│   │       └── worker.rs   # Worker threads (`worker_threads`)
 │   ├── kod_tuner/          # Concurrency auto-tuner (adaptive pools, cgroup governor, load shedder)
-│   └── kod_compat/         # Node.js compatibility layer (node:* APIs, Node-API / N-API)
-├── js/                     # Core JavaScript built-ins (node:path, node:events, node:url)
-├── tests/                  # Integration and Node.js test suite compatibility
+│   └── kod_compat/         # Node.js compatibility layer (`node:*` APIs)
+├── js/                     # Core JavaScript built-ins (`node:path`, `node:events`, `node:url`, etc.)
+├── examples/               # Smoke tests, integration suites, N-API & framework tests
 ├── benchmarks/             # Concurrency and latency benchmark suites
 └── assets/                 # Branding assets
 ```
@@ -67,6 +85,38 @@ cargo build --release
 
 # Run KodKodJS
 ./target/release/kod main.js
+```
+
+---
+
+## CLI Usage
+
+```bash
+# Run a JavaScript or TypeScript file
+kod <file.js|ts>
+
+# Start interactive REPL
+kod
+
+# Evaluate inline script
+kod -e "console.log(1 + 2)"
+
+# Load environment variables from a .env file
+kod --env-file=.env app.ts
+
+# Enable multi-worker SO_REUSEPORT clustering
+kod --workers auto server.js
+kod --workers 4 server.js
+
+# Run tests (*.test.js / *.test.ts)
+kod test [path]
+
+# Bundle for production
+kod build <entry> [--outfile <out>]
+
+# Install packages from package.json or add a dependency
+kod install
+kod add <package>
 ```
 
 ---
