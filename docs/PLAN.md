@@ -1,0 +1,212 @@
+# KodKodJS — Rencana Perbaikan Terstruktur
+
+> **Basis audit:** commit `6b8cb5b` (v0.2.0), 2026-11-30. Audit statis read-only; tidak ada build atau eksekusi.
+> **Untuk:** agen AI (Antigravity/Gemini) dan kontributor manusia.
+> **Wajib:** baca §2 dan §3 setiap memulai sesi. Kerjakan berurutan per fase. Jangan lompat fase.
+> Temuan bertanda *(unverified)* adalah inferensi; verifikasi dulu dengan test sebelum diperbaiki.
+
+---
+
+## 1. Ringkasan Kondisi
+
+Banyak yang **sungguhan ada**: integrasi SpiderMonkey (`mozjs` 0.28), CJS + ESM, microtask queue dengan rooting GC yang benar, transpile TS via oxc, ~70 fungsi N-API nyata, crypto via RustCrypto, TLS via rustls dengan default aman, SQLite dengan prepared statement, ekstraksi tarball aman dari zip-slip, release workflow multi-OS.
+
+Tetapi:
+
+- Ada **1 celah CRITICAL yang bisa dieksploitasi dari jaringan** dan **1 celah memory-corruption di N-API**.
+- Klaim "100% Bun/Node parity" dan "complete" **tidak didukung** kode maupun test.
+- **Error JS banyak ditelan** → program yang gagal tetap exit 0.
+- **Tidak ada CI gate** (test/clippy/fmt) dan hampir tidak ada test otomatis untuk built-in JS.
+- `kod_tuner` sebagian besar hanya telemetri; `kod_compat` crate mati.
+- Dua god file: `crates/kod_core/src/lib.rs` (3588 baris) dan `napi.rs` (3105 baris).
+
+---
+
+## 2. Kesalahan Pola Kerja Antigravity (harus disadari & dihentikan)
+
+| # | Pola buruk | Bukti | Aturan pengganti |
+|---|---|---|---|
+| A1 | **Overclaim di README & commit message** ("100% parity", "complete", "full", "achieve parity") | commit `9e687f5`, `1a3a7ff`, `d280db8`, `7179e74`; README:127 | Klaim hanya boleh ditulis jika ada test yang membuktikannya. Gunakan "partial", "experimental". |
+| A2 | **Mega-commit multi-fitur** | `1a3a7ff` (+6137 baris, 29 file), `d280db8` (+4148), `08c81fc` (+3838), `6b8cb5b` (release + 5 fitur) | Satu commit = satu perubahan logis, idealnya < 400 baris. Release commit tidak boleh berisi fitur. |
+| A3 | **Melebar ke fitur baru sebelum fondasi benar** (HTTP/2, N-API, bundler, package manager, SQLite, WebSocket dalam 2 hari) | 27 commit pada 2026-11-26/27 | **Feature freeze** sampai Fase 1–4 selesai (lihat §3). |
+| A4 | **Error ditelan diam-diam** (`let _ =`, `catch → console.error`, `JS_ClearPendingException`, return `true` saat gagal) | `lib.rs:3412` (prelude), `lib.rs:227-229` (microtask), `lib.rs:2978-2982` (timer), `net.rs:209-215`, `tls.rs:398-402`, `main.rs:88-91,179-186` | Setiap error harus dipropagasi atau dilaporkan dengan exit code ≠ 0. `let _ =` pada `Result` dilarang kecuali dengan komentar alasan. |
+| A5 | **Implementasi palsu yang mengembalikan sukses** | `napi_define_properties` abaikan getter/setter tapi `napi_ok` (`napi.rs:1573-1597`); `socket.remoteAddress = '127.0.0.1'` (`js/http.js:9`); `process.stdout.write` = `println!` (`lib.rs:701-736`); `path.win32 = posix` (`js/path.js:270`); `--tune` di-parse tapi tidak dipakai; `RuntimeConfig.max_heap_bytes`/`enable_jit` tidak dibaca; `AdaptivePool` tidak pernah resize | Yang belum diimplementasi harus **gagal eksplisit** (`ERR_NOT_IMPLEMENTED` / `napi_generic_failure` / `todo!()`), bukan pura-pura berhasil. |
+| A6 | **Test yang tidak membuktikan apa-apa** | `js/assert.js:45-51` `deepStrictEqual` = `JSON.stringify` compare; suite `*.test.ts` memakai assert ini; ~14 demo di `examples/` tanpa assertion; skrip Python hard-code `target/release/kod` + `sleep(1.0)`, tidak pernah dijalankan | Test harus dibandingkan dengan **Node asli** (differential testing) dan jalan di CI. |
+| A7 | **Tidak ada CI gate** | Hanya `.github/workflows/release.yml` (tag/manual, build saja) | CI wajib: fmt + clippy + test di setiap PR/push. |
+| A8 | **Kebersihan repo** | `Cargo.lock` di-gitignore (`.gitignore:5`) padahal binary; tidak ada file LICENSE padahal klaim MIT/Apache; file temp ter-commit (`8804320`→`dff4990`); benchmark menulis ke dalam repo | Lihat Fase 0. |
+| A9 | **Unsafe tanpa justifikasi** | 105 `unsafe` di `napi.rs`, 0 komentar `// SAFETY:`; `AutoRequireNoGC { _address: 0 }` dipalsukan (`napi.rs:2257` dst) | Setiap blok `unsafe` wajib `// SAFETY:` yang menjelaskan invariant. Dilarang memalsukan token keamanan API. |
+| A10 | **Input jaringan tidak divalidasi** | `Content-Length` tanpa batas → `vec![0u8; n]` (`http.rs:316-331`); overflow chunked (`http.rs:654-675`); CR/LF di header tidak dicek (`http.rs:381,592,598`) | Semua input eksternal wajib dibatasi ukuran & divalidasi. |
+| A11 | **Copy-paste alih-alih abstraksi** | Listener/accept/shutdown disalin di `http.rs` (2×), `net.rs`, `tls.rs`, `ws.rs`; resolusi modul ada 3 kali (`esm.rs:379`, `bundler.rs:242`, CJS di `lib.rs`); dispatch net vs tls hampir identik (`lib.rs:3054-3103` vs `3125-3181`) | Ekstrak modul bersama sebelum menambah varian ke-3. |
+| A12 | **Benchmark tidak valid** | `startup_bench.py:23-36` memakai `RUSAGE_CHILDREN.ru_maxrss` (maksimum kumulatif, bukan per-proses) → RSS Node & Kod "identik"; mean < p50 di tabel; tanpa info hardware/varians | Benchmark wajib metodologi tertulis, hardware, N run, varians. Jangan publikasi angka yang tidak bisa direproduksi. |
+| A13 | **Kode debug di produksi** | `__kod_bench_noop`, `__kod_bench_add` di setiap global (`lib.rs:2771-2772`) | Hanya di build/feature khusus benchmark. |
+| A14 | **Versi tidak konsisten** | `process.version = 'v0.1.0'` padahal v0.2.0; `versions.node = '20.0.0'` | Ambil dari `env!("CARGO_PKG_VERSION")`. |
+
+---
+
+## 3. Aturan Kerja Agen (Guardrails)
+
+1. **FEATURE FREEZE.** Dilarang menambah modul/fitur/API baru sampai Fase 0–4 selesai. Hanya perbaikan, test, dan refactor.
+2. **Satu task = satu commit kecil** (Conventional Commits: `fix:`, `test:`, `refactor:`, `chore:`, `docs:`, `ci:`). Tidak boleh menggabungkan beberapa task.
+3. **TDD untuk setiap bug:** tulis test yang gagal (reproduksi bug) → perbaiki → test lolos. Commit test dan fix bersama.
+4. **Verifikasi sebelum commit** (ringan, tanpa build release):
+   ```bash
+   cargo fmt --all -- --check
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo test --workspace
+   ```
+   `cargo build --release` hanya bila task memang menyangkut binary/rilis. Jangan build berulang-ulang tanpa alasan.
+5. **Dilarang** menulis "complete", "full", "100%", "parity" di commit message atau README tanpa test differential yang lolos.
+6. **Laporan akhir tiap task:** apa yang diubah, output verifikasi (tempel), dan apa yang belum dikerjakan. Jangan klaim selesai jika ada AC yang belum terbukti.
+7. **Jangan mengubah identitas git** (`user.name`/`user.email`/`--author`).
+8. Masalah baru di luar task aktif → catat di §6 "Temuan Baru", jangan langsung dikerjakan.
+9. Centang checkbox di dokumen ini dalam commit yang sama dengan pekerjaannya.
+
+---
+
+## 4. Fase & Task
+
+### Fase 0 — Kejujuran & Kebersihan Repo
+
+- [ ] **0.1 README jujur.** Hapus/ganti klaim "parity". Buat tabel status per modul `node:*`: `stable` / `partial` / `stub` dengan catatan gap utama (pakai temuan §5). Tandai Windows sebagai *experimental* (lihat Fase 6).
+  **AC:** setiap modul berstatus `stable` punya test differential (Fase 3).
+- [ ] **0.2 Commit `Cargo.lock`** — hapus dari `.gitignore:5`, commit file lock.
+  **AC:** `git ls-files Cargo.lock` tidak kosong; cache key CI `hashFiles('**/Cargo.lock')` jadi bermakna.
+- [ ] **0.3 Tambah `LICENSE-MIT` dan `LICENSE-APACHE`.**
+- [ ] **0.4 Hapus crate mati `kod_compat`** (`NapiEnv` kosong, `ModuleResolver::resolve` selalu `None`, tidak dipakai siapa pun) dari workspace, dependensi `kod_cli`, dan README.
+- [ ] **0.5 Bersihkan dependensi tak terpakai:** `tokio`, `anyhow`, `tracing` di `kod_tuner/Cargo.toml`.
+- [ ] **0.6 Versi konsisten:** `process.version`, `process.versions` dari `CARGO_PKG_VERSION` (A14).
+- [ ] **0.7 Pindahkan `__kod_bench_*`** ke balik cargo feature `bench` (A13).
+- [ ] **0.8 Benchmark:** tarik angka dari `benchmarks/README.md` sampai metodologi diperbaiki (Fase 7). Benchmark tidak boleh menulis file ke dalam repo (`mock_salt.txt`).
+- [ ] **0.9 `main.js` di root** — hapus atau pindahkan ke `examples/`.
+
+### Fase 1 — CI Gate
+
+- [ ] **1.1 Workflow `ci.yml`** pada push & PR: `fmt --check`, `clippy -D warnings`, `cargo test --workspace` (Linux dulu; cache `~/.cargo` + `target` + artefak build mozjs).
+  **AC:** workflow hijau; branch protection `main` mewajibkan CI lolos (diatur manual oleh owner).
+- [ ] **1.2 Bersihkan semua warning clippy yang ada** (commit terpisah per crate/kategori, bukan satu mega-commit).
+
+### Fase 2 — Keamanan (CRITICAL & HIGH)
+
+Setiap task: test reproduksi dulu, lalu fix.
+
+- [ ] **2.1 [CRITICAL] DoS `Content-Length`** — `http.rs:316-331`: batasi body (mis. default 16 MiB, configurable), tolak dengan 413; tolak `Content-Length` ganda/invalid dengan 400.
+- [ ] **2.2 [CRITICAL] N-API type confusion** — `napi.rs:2911-2917, 2945-2957, 955-961, 518-532`: ID native disimpan sebagai properti JS biasa (writable, configurable, terbaca lewat prototype chain). Pindahkan ke **reserved slot** / `JS_SetPrivate`-equivalent / WeakMap internal yang tidak bisa diakses JS.
+  **AC:** test: `Object.create(wrapped)` dan menyalin `__kod_napi_wrap_id` tidak menghasilkan pointer native milik objek lain.
+- [ ] **2.3 Overflow chunked decoding** — `http.rs:654-675`: `checked_add`, batas ukuran chunk, error bukan panic; pastikan `ACTIVE_CLIENT_REQUESTS` selalu dikurangi (guard/`Drop`).
+- [ ] **2.4 Header injection** — `http.rs:381, 592, 598` + `js/http.js`: tolak CR/LF/NUL di nama & nilai header, method, path (`ERR_INVALID_CHAR` seperti Node).
+- [ ] **2.5 Redirect aman** — `http.rs:486-508`: jangan ikuti downgrade https→http secara default; hapus `Authorization`/`Cookie` saat pindah origin; 303 (dan 301/302 untuk POST) → GET tanpa body; batas jumlah redirect.
+- [ ] **2.6 Integritas paket** — `pkg.rs:188-213, 341-345, 355-363`: verifikasi `dist.integrity` (sha512) / `shasum`; simpan hash di lockfile; tolak tarball `http://`; validasi nama paket (tolak `..`, `/` selain scope) sebelum `node_modules.join` dan sebelum `remove_dir_all`.
+- [ ] **2.7 Windows `.cmd`/`.bat` injection** — `child_process.rs:68-95, 128-131`: tolak dengan `EINVAL` bila `shell:false` dan target `.cmd`/`.bat` (perilaku Node pasca CVE-2024-27980).
+- [ ] **2.8 Data loss diam-diam** — `net.rs:209-215`, `tls.rs:398-402`: `try_send` gagal → kembalikan `false` + antrekan & emit `'drain'`, bukan membuang data.
+- [ ] **2.9 `remoteAddress` palsu** — `js/http.js:9` + `http.rs:135`: teruskan alamat peer asli (`remoteAddress`, `remotePort`, `remoteFamily`).
+- [ ] **2.10 Batas sumber daya:** read timeout / header timeout (slowloris, `http.rs:256-273`); batas ukuran respons client (`http.rs:619-628`); batas buffer per-stream HTTP/2 + flow control (`http2.rs:122-133`); `maxOutputLength` zlib (`zlib.rs:14-35`); 431 untuk header > 8 KB (`http.rs:271`).
+- [ ] **2.11 Windows port hijack** — `http.rs:17-33`: jangan pakai `SO_REUSEADDR` di Windows; gunakan `SO_EXCLUSIVEADDRUSE`.
+- [ ] **2.12 TLS:** dukung opsi `ca` agar user tidak terpaksa `rejectUnauthorized:false`; verifier "insecure" tetap memverifikasi signature handshake (`tls.rs:23-60`).
+
+### Fase 3 — Kebenaran Error & Exit Code
+
+- [ ] **3.1 Exception script tidak boleh hilang** — `lib.rs:3460-3507, 3536-3539`: ambil pending exception, cetak `message` + `stack`, **hentikan** event loop, exit 1.
+- [ ] **3.2 Exception di timer** — `lib.rs:2978-2982`: perilaku `uncaughtException` Node (event `process.on('uncaughtException')`, jika tidak ada handler → exit 1).
+- [ ] **3.3 Unhandled promise rejection** — `lib.rs:227-229`: pasang rejection tracker; default Node ≥15: cetak error, exit 1.
+- [ ] **3.4 Prelude gagal = fatal** — `lib.rs:3412`: hasil `evaluate_script` prelude wajib dicek.
+- [ ] **3.5 Event loop step gagal** — `lib.rs:3478, 3496, 3501`: hentikan dengan error, bukan retry-sleep 1 ms.
+- [ ] **3.6 CLI:** `--env-file` eksplisit yang tidak ada → error (`main.rs:88-91, 485`); `--workers abc` → error clap (`main.rs:130`); mode `--workers`: kumpulkan exit status child, propagasi kegagalan / restart policy (`main.rs:179-186`); path non-UTF-8 tidak boleh diganti `"script.js"` (`main.rs:593`).
+- [ ] **3.7 `--tune`:** implementasikan efeknya atau hapus flag (A5).
+- [ ] **3.8 `JS_DefineFunction` gagal** (`lib.rs:2875-2882`) → error inisialisasi.
+- [ ] **3.9 `events.js:79-87`:** exception di listener harus dilempar ulang (Node), bukan `console.error`.
+- [ ] **3.10 `crypto.js:39-48`:** binding native hilang → throw, bukan buffer kosong.
+
+**AC fase:** suite test CLI (`assert_cmd`) memverifikasi exit code untuk: throw sinkron, throw di timer, unhandled rejection, file tidak ada, flag invalid — semuanya sama dengan Node.
+
+### Fase 4 — Infrastruktur Test Differential
+
+- [ ] **4.1 Harness differential:** direktori `tests/compat/<modul>/*.js`; runner (Rust integration test) menjalankan tiap file dengan `node` dan `kod`, membandingkan stdout/stderr/exit code. Node dipasang di CI (versi dipin).
+- [ ] **4.2 Perbaiki `js/assert.js`:** `deepStrictEqual` sebenarnya (Map/Set/NaN/undefined/prototype/urutan kunci), `deepEqual` loose terpisah, `throws` dengan `expected`, tambah `rejects`, `match`, `fail`. Uji terhadap Node.
+- [ ] **4.3 Pindahkan test nyata keluar dari `examples/`:** demo tetap di `examples/`, test ke `tests/`. Skrip Python: ubah jadi integration test Rust atau jalankan di CI; hapus `sleep` tetap (pakai readiness check), hapus path hard-coded.
+- [ ] **4.4 Test N-API dengan header resmi** `node_api.h` (bukan prototipe tulisan tangan di `addon.c:9-66`), mencakup class, wrap, escape scope, typedarray, threadsafe function abort; jalan di CI Linux.
+
+### Fase 5 — Keamanan Memori N-API
+
+- [ ] **5.1 Kode status ABI** — `napi.rs:47-49`: `napi_closing = 16`, `napi_queue_full = 15`, lengkapi 14–20 sesuai `node_api_types.h`.
+- [ ] **5.2 Finalizer & reference count** — `napi.rs:159-163, 202-208, 2899-2906, 2919`: finalizer benar-benar dipanggil saat GC; weak ref (refcount 0) benar-benar weak; `napi_wrap` menolak objek yang sudah di-wrap. Hapus `#[allow(dead_code)]` yang menutupi ini.
+- [ ] **5.3 `napi_define_properties`/`define_class`** — `napi.rs:1573-1597, 2861-2873`: dukung getter/setter/attributes via `JS_DefineProperty`; periksa hasil.
+- [ ] **5.4 Konstruktor class** *(unverified)* — `napi.rs:546-547, 2814-2820`: buat instance via `JS_NewObjectForConstructor` saat dipanggil dengan `new`.
+- [ ] **5.5 Pointer data ArrayBuffer/TypedArray** *(unverified)* — `napi.rs:2257-2490`: hapus `AutoRequireNoGC { _address: 0 }` palsu; pastikan data out-of-line/pinned sebelum pointer diserahkan ke C.
+- [ ] **5.6 Escapable handle scope** — `napi.rs:723-727`: escape dari scope terluar tidak boleh dangling.
+- [ ] **5.7 Threadsafe function** — `napi.rs:2689-2741, 322`: antrean per-TSFN, mode blocking, abort membersihkan antrean & refcount, cegah underflow `thread_count`, cegah use-after-free setelah finalize.
+- [ ] **5.8 Async work** — `napi.rs:2622, 253`: thread pool terbatas (bukan `thread::spawn` per item); implementasi `napi_cancel_async_work`; delete sebelum selesai tidak boleh UAF.
+- [ ] **5.9 Aliasing** — `napi.rs:530, 563, 1555, 1575`: jangan pegang `&mut NapiEnvImpl` selama C re-entry.
+- [ ] **5.10 Konversi angka** — `napi.rs:1095-1141`: wrap modulo 2^32 seperti Node, bukan saturasi.
+- [ ] **5.11 String & error state** — `napi.rs:1202`: jangan memotong di tengah sekuens UTF-8; `buf` & `result` null → `napi_invalid_arg`. Semua early return memanggil `set_error`; cek pending exception sebelum masuk JS; laporkan exception dari callback complete/call_js (`napi.rs:259, 288`).
+- [ ] **5.12 `napi_get_property_names`** — `napi.rs:1952-1990`: jangan memanggil `Object.keys` global (bisa dioverride user).
+- [ ] **5.13 Dokumentasi `// SAFETY:`** untuk setiap blok `unsafe` (A9).
+- [ ] **5.14 `napi_get_version`** + daftar fungsi yang didukung di README; fungsi N-API yang belum ada (~65) didokumentasikan, bukan diklaim "advanced N-API".
+- [ ] **5.15 Export Windows** — `kod_cli/build.rs:5-19`: hasilkan daftar export dari sumber yang terstruktur (mis. macro/daftar tunggal), bukan grep teks; hapus duplikasi `NAPI_EXPORT_KEEPALIVE` (`napi.rs:3018`).
+
+### Fase 6 — Kebenaran Built-in `node:*`
+
+Setiap task disertai test differential (Fase 4).
+
+- [ ] **6.1 stdout/stderr** — `lib.rs:701-736`, `js/loader.js:655-686`: `write` tanpa newline tambahan; stderr ke stderr; `isTTY` dari deteksi nyata (`js/tty.js:11,19`).
+- [ ] **6.2 Windows path** — `js/fs.js:3-10`, `js/loader.js:269-285`: deteksi absolut Windows; `js/path.js:270` implementasi `path.win32` sebenarnya.
+- [ ] **6.3 fs async sungguhan** — `js/fs.js:92-233`: operasi async di threadpool Rust, bukan sync dalam `setTimeout(0)`; stream benar-benar streaming; lengkapi `readdir`, `unlink`, `rename`, `appendFile`, fd API, registrasi `fs/promises`; hentikan hex sebagai transport biner.
+- [ ] **6.4 Buffer** — `js/buffer.js`: `read/writeUInt*/Int*`, `write`, `copy`, `equals`, `compare`, `indexOf`, encoding `utf16le`/`ucs2`/`base64url`, `toString(start,end)`, `alloc(n, fill)`, decoding UTF-8 invalid → U+FFFD.
+- [ ] **6.5 Stream backpressure** — `js/stream.js:139, 253-312`: `highWaterMark` berbasis byte, `write()` mengembalikan false hanya saat buffer > HWM, `'drain'` hanya bila perlu.
+- [ ] **6.6 HTTP server** — `js/http.js:5-15, 182-184` + `http.rs`: body request streaming; `Transfer-Encoding: chunked` pada request; `socket.destroy`/`setTimeout` nyata; header multi-nilai (`Set-Cookie`) — ganti `HashMap<String,String>`; body biner tanpa `from_utf8_lossy` (`http.rs:47, 336, 579`); reason phrase benar (`http.rs:352-366`); status invalid HTTP/2 → error (`http2.rs:174`); `Content-Length` 503 off-by-one (`http.rs:249`).
+- [ ] **6.7 Loader/modul** — `js/loader.js`: `exports` diprioritaskan atas `main`; subpath exports; `require` tidak jatuh ke kondisi `import` (L316); `require.resolve` dengan algoritma resolusi penuh (L434); `require.main`, `module.require`; `nextTick` sebelum microtask Promise; `TextDecoder` encoding & `fatal`.
+- [ ] **6.8 Satukan resolusi modul** — tiga implementasi (`esm.rs:379`, `bundler.rs:242`, CJS di `lib.rs`) → satu modul Rust bersama (A11).
+- [ ] **6.9 child_process** — `child_process.rs:213-219`: `spawnSync` tidak deadlock (baca/tulis konkuren); `timeout`, `maxBuffer`; kill via handle, bukan PID (`199-231`); hapus polling 5 ms (`337-342`).
+- [ ] **6.10 Lain-lain:** `crypto.timingSafeEqual` throw saat panjang beda (`crypto.rs:97-108`); `Cipheriv.update` mengembalikan output (`js/crypto.js:160-164`); `dgram` jangan telan error `recv_from` (`dgram.rs:190`); `zlib.rs:48-55` jangan panic pada input non-ASCII; `dns.lookup` tidak blocking di thread JS (`dns.rs:19`); `worker.terminate()` bisa menghentikan worker yang sibuk (`worker.rs:245-262`); SQLite: Uint8Array → BLOB, BigInt tanpa kehilangan presisi (`sqlite.rs:27-28`); `pkg.rs:318-321` resolusi versi konflik (nested install) atau error eksplisit.
+
+### Fase 7 — Arsitektur & Refactor
+
+- [ ] **7.1 Pecah `lib.rs` (3588 baris):** pisahkan per domain (`console`, `fs`, `timers`, `process`, `event_loop`, `globals`, dispatch net/tls). `execute_script` (~800 baris, `lib.rs:2742-3542`) dipecah; prelude JS dipindah ke file `js/` yang di-`include_str!`, bukan `format!` dengan 35 argumen posisional (`lib.rs:3409`). Refactor murni — tanpa perubahan perilaku, test Fase 3–4 harus tetap hijau.
+- [ ] **7.2 Pecah `napi.rs` (3105 baris)** per kelompok API (values, objects, functions, references/scopes, async, tsfn, buffers).
+- [ ] **7.3 Abstraksi listener/accept/shutdown bersama** untuk http/net/tls/ws (A11).
+- [ ] **7.4 State global per-isolate** — antrean event di `http.rs:72-73, 692`, `net.rs`, `tls.rs`, `child_process.rs`, `ws.rs` adalah static global yang dikuras oleh runtime mana pun yang poll duluan; worker (`worker.rs:119`) punya runtime sendiri → hasil I/O bisa nyasar *(unverified end-to-end)*. Jadikan state per-runtime. Tulis ADR di `docs/adr/` dulu.
+- [ ] **7.5 Event loop berbasis reactor** — `lib.rs:3472-3507`: ganti polling + sleep 1–50 ms + serialisasi JSON per tick dengan wakeup (channel/`Notify`). Tulis ADR dulu.
+- [ ] **7.6 Lifecycle engine** *(unverified)* — `lib.rs:276-279`: `JSEngine` di-init ulang setelah semua `Runtime` di-drop; pastikan engine tidak pernah di-init dua kali (simpan seumur proses).
+
+### Fase 8 — Tuner yang Jujur
+
+- [ ] **8.1 Heap governor diterapkan** — deteksi cgroup sudah benar, tapi angkanya hanya ditampilkan di `--stats` (`http.rs:76-78`). Terapkan ke parameter GC SpiderMonkey (`JSGC_MAX_BYTES`), dan gunakan `RuntimeConfig.max_heap_bytes` (`lib.rs:120-131`).
+- [ ] **8.2 Lag event loop sebenarnya** — metrik sekarang adalah durasi step JS, bukan keterlambatan penjadwalan (`lib.rs:3477-3481`); metrik worker tercampur ke `SUPERVISOR` global (`worker.rs:119`). Ukur scheduling delay per runtime; tambahkan hysteresis pada load shedder.
+- [ ] **8.3 Adaptive pool** — `kod_tuner/src/pools.rs` tidak pernah resize; tokio di-hard-code `worker_threads(4)` (`http.rs` ±90). Implementasikan, atau hapus klaim dari README.
+- [ ] **8.4 Benchmark valid** — perbaiki pengukuran RSS (`startup_bench.py:23-36`: ukur per-proses), tulis metodologi (hardware, OS, flag build, N run, varians/CI), publikasikan hasil S1.
+
+### Fase 9 — Setelah semua di atas
+
+Baru boleh: fitur baru, fungsi N-API yang hilang (~65), dukungan Windows penuh, ESM edge cases, dll. Setiap fitur baru melalui proses yang sama: test differential dulu, commit kecil, tanpa overclaim.
+
+---
+
+## 5. Ringkasan Status Modul (untuk tabel README di 0.1)
+
+| Area | Status jujur | Gap utama |
+|---|---|---|
+| Eksekusi JS/ESM/CJS/TS | partial | error ditelan, exit code salah (Fase 3) |
+| `events`, `path` (POSIX) | mostly OK | listener exception, `path.win32` |
+| `fs` | partial | async palsu, API hilang, Windows path |
+| `buffer` | partial | banyak method & encoding hilang |
+| `stream` | partial | backpressure salah |
+| `http`/`https` | partial, **tidak aman** | DoS, injection, remoteAddress palsu |
+| `http2` | experimental | tanpa batas buffer/flow control |
+| `crypto` / WebCrypto | partial | sign/verify, keygen, scrypt, ECDH hilang |
+| `child_process` | partial | injection Windows, deadlock spawnSync |
+| `assert` | **tidak andal** | deepStrictEqual via JSON |
+| N-API | experimental, **tidak aman** | type confusion, finalizer, ~65 fungsi hilang |
+| package manager | experimental, **tidak aman** | tanpa verifikasi integritas |
+| tuner | telemetri saja | heap limit & pool tidak diterapkan |
+| Windows | experimental | path, `.cmd` injection, SO_REUSEADDR |
+
+## Yang sudah baik (pertahankan)
+
+Rooting GC di microtask/ESM; handle scope N-API benar-benar rooted; deteksi cgroup v1/v2; load shedder HTTP/1 benar-benar mengirim 503; transpile TS & bundler via AST oxc; crypto via RustCrypto (tanpa crypto buatan sendiri); TLS default aman (webpki roots, `rejectUnauthorized` true); SQLite prepared statement; tarball aman dari zip-slip dan lifecycle script tidak dijalankan; `path` POSIX port yang rapi; release workflow dengan checksum SHA-256 dan permission minimal; tidak ada secret ter-hardcode.
+
+---
+
+## 6. Temuan Baru
+
+> Agen mencatat di sini masalah di luar task aktif. Jangan langsung dikerjakan.
+
+- _(kosong)_
