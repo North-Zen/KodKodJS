@@ -140,3 +140,28 @@ fn integration_esm_and_typescript_scripts() {
         String::from_utf8_lossy(&ts_out.stderr)
     );
 }
+
+#[test]
+fn integration_napi_official_headers() {
+    let root = repo_root();
+    let napi_script = root.join("tests").join("napi").join("test_napi.js");
+    let out = Command::new(kod_bin())
+        .arg(&napi_script)
+        .current_dir(&root)
+        .output()
+        .expect("run kod test_napi.js");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "N-API suite failed (code {:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        stdout,
+        stderr
+    );
+    assert!(
+        stdout.contains("N-API addon tests passed!"),
+        "missing pass marker in stdout:\n{}",
+        stdout
+    );
+}

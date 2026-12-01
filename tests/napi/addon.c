@@ -1,97 +1,10 @@
-#include <stddef.h>
-#include <stdint.h>
+#include <node_api.h>
+#include <pthread.h>
 #include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdio.h>
-#include <pthread.h>
-
-typedef struct napi_env__* napi_env;
-typedef struct napi_value__* napi_value;
-typedef struct napi_callback_info__* napi_callback_info;
-typedef struct napi_deferred__* napi_deferred;
-typedef struct napi_async_work__* napi_async_work;
-typedef struct napi_threadsafe_function__* napi_threadsafe_function;
-typedef int napi_status;
-typedef int napi_valuetype;
-typedef int napi_threadsafe_function_release_mode;
-typedef int napi_threadsafe_function_call_mode;
-
-#define NAPI_AUTO_LENGTH ((size_t)-1)
-
-enum {
-    napi_ok = 0,
-    napi_number = 3,
-    napi_string = 4,
-    napi_object = 6
-};
-
-enum {
-    napi_tsfn_release = 0,
-    napi_tsfn_abort = 1
-};
-
-enum {
-    napi_tsfn_nonblocking = 0,
-    napi_tsfn_blocking = 1
-};
-
-typedef napi_value (*napi_callback)(napi_env env, napi_callback_info info);
-typedef void (*napi_finalize)(napi_env env, void* finalize_data, void* finalize_hint);
-typedef void (*napi_async_execute_callback)(napi_env env, void* data);
-typedef void (*napi_async_complete_callback)(napi_env env, napi_status status, void* data);
-typedef void (*napi_threadsafe_function_call_js)(napi_env env, napi_value js_callback, void* context, void* data);
-
-typedef struct {
-    const char* utf8name;
-    napi_value name;
-    napi_callback method;
-    napi_callback getter;
-    napi_callback setter;
-    napi_value value;
-    unsigned int attributes;
-    void* data;
-} napi_property_descriptor;
-
-typedef struct {
-    int nm_version;
-    unsigned int nm_flags;
-    const char* nm_filename;
-    napi_value (*nm_register_func)(napi_env env, napi_value exports);
-    const char* nm_modname;
-    void* nm_priv;
-    void* reserved[4];
-} napi_module;
-
-extern void napi_module_register(napi_module* mod);
-extern napi_status napi_get_cb_info(napi_env env, napi_callback_info cbinfo, size_t* argc, napi_value* argv, napi_value* this_arg, void** data);
-extern napi_status napi_typeof(napi_env env, napi_value value, napi_valuetype* result);
-extern napi_status napi_get_value_int32(napi_env env, napi_value value, int32_t* result);
-extern napi_status napi_get_value_string_utf8(napi_env env, napi_value value, char* buf, size_t bufsize, size_t* result);
-extern napi_status napi_create_int32(napi_env env, int32_t value, napi_value* result);
-extern napi_status napi_create_string_utf8(napi_env env, const char* str, size_t length, napi_value* result);
-extern napi_status napi_create_object(napi_env env, napi_value* result);
-extern napi_status napi_set_named_property(napi_env env, napi_value object, const char* utf8name, napi_value value);
-extern napi_status napi_get_named_property(napi_env env, napi_value object, const char* utf8name, napi_value* result);
-extern napi_status napi_define_properties(napi_env env, napi_value object, size_t property_count, const napi_property_descriptor* properties);
-extern napi_status napi_throw_error(napi_env env, const char* code, const char* msg);
-extern napi_status napi_throw_type_error(napi_env env, const char* code, const char* msg);
-extern napi_status napi_get_undefined(napi_env env, napi_value* result);
-extern napi_status napi_call_function(napi_env env, napi_value recv, napi_value func, size_t argc, const napi_value* argv, napi_value* result);
-extern napi_status napi_create_buffer_copy(napi_env env, size_t length, const void* data, void** result_data, napi_value* result);
-extern napi_status napi_get_buffer_info(napi_env env, napi_value value, void** data, size_t* length);
-extern napi_status napi_is_buffer(napi_env env, napi_value value, bool* result);
-extern napi_status napi_create_promise(napi_env env, napi_deferred* deferred, napi_value* promise);
-extern napi_status napi_resolve_deferred(napi_env env, napi_deferred deferred, napi_value resolution);
-extern napi_status napi_create_async_work(napi_env env, napi_value async_resource, napi_value async_resource_name, napi_async_execute_callback execute, napi_async_complete_callback complete, void* data, napi_async_work* result);
-extern napi_status napi_delete_async_work(napi_env env, napi_async_work work);
-extern napi_status napi_queue_async_work(napi_env env, napi_async_work work);
-extern napi_status napi_create_threadsafe_function(napi_env env, napi_value func, napi_value async_resource, napi_value async_resource_name, size_t max_queue_size, size_t initial_thread_count, void* thread_finalize_data, napi_finalize thread_finalize_cb, void* context, napi_threadsafe_function_call_js call_js_cb, napi_threadsafe_function* result);
-extern napi_status napi_call_threadsafe_function(napi_threadsafe_function func, void* data, napi_threadsafe_function_call_mode is_blocking);
-extern napi_status napi_release_threadsafe_function(napi_threadsafe_function func, napi_threadsafe_function_release_mode mode);
-extern napi_status napi_acquire_threadsafe_function(napi_threadsafe_function func);
-extern napi_status napi_ref_threadsafe_function(napi_env env, napi_threadsafe_function func);
-extern napi_status napi_unref_threadsafe_function(napi_env env, napi_threadsafe_function func);
 
 static napi_value Add(napi_env env, napi_callback_info info) {
     size_t argc = 2;
@@ -198,6 +111,161 @@ static napi_value MakeUpperBuffer(napi_env env, napi_callback_info info) {
     return out_buf;
 }
 
+/* --- Escapable handle scope test --- */
+static napi_value EscapeScopeMakeString(napi_env env, napi_callback_info info) {
+    (void)info;
+    napi_escapable_handle_scope scope;
+    if (napi_open_escapable_handle_scope(env, &scope) != napi_ok) {
+        napi_throw_error(env, "ERR_SCOPE", "Failed to open escapable handle scope");
+        return NULL;
+    }
+    napi_value inner;
+    napi_create_string_utf8(env, "escaped_ok", NAPI_AUTO_LENGTH, &inner);
+    napi_value escaped = NULL;
+    if (napi_escape_handle(env, scope, inner, &escaped) != napi_ok) {
+        napi_close_escapable_handle_scope(env, scope);
+        napi_throw_error(env, "ERR_ESCAPE", "Failed to escape handle");
+        return NULL;
+    }
+    napi_close_escapable_handle_scope(env, scope);
+    return escaped;
+}
+
+/* --- TypedArray test --- */
+static napi_value SumInt32TypedArray(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    bool is_ta = false;
+    if (argc < 1 || napi_is_typedarray(env, args[0], &is_ta) != napi_ok || !is_ta) {
+        napi_throw_type_error(env, "ERR_INVALID_ARG", "Expected TypedArray");
+        return NULL;
+    }
+    napi_typedarray_type ta_type;
+    size_t len = 0;
+    void* data = NULL;
+    napi_value arraybuf = NULL;
+    size_t byte_offset = 0;
+    if (napi_get_typedarray_info(env, args[0], &ta_type, &len, &data, &arraybuf, &byte_offset) != napi_ok ||
+        ta_type != napi_int32_array || data == NULL) {
+        napi_throw_type_error(env, "ERR_INVALID_ARG", "Expected Int32Array");
+        return NULL;
+    }
+    const int32_t* ints = (const int32_t*)data;
+    int32_t sum = 0;
+    for (size_t i = 0; i < len; i++) {
+        sum += ints[i];
+    }
+    napi_value res;
+    napi_create_int32(env, sum, &res);
+    return res;
+}
+
+static napi_value MakeInt32TypedArray(napi_env env, napi_callback_info info) {
+    (void)info;
+    void* data = NULL;
+    napi_value ab = NULL;
+    if (napi_create_arraybuffer(env, 3 * sizeof(int32_t), &data, &ab) != napi_ok || data == NULL) {
+        napi_throw_error(env, "ERR_AB", "Failed to create ArrayBuffer");
+        return NULL;
+    }
+    int32_t* ints = (int32_t*)data;
+    ints[0] = 10;
+    ints[1] = 20;
+    ints[2] = 30;
+    napi_value ta = NULL;
+    if (napi_create_typedarray(env, napi_int32_array, 3, ab, 0, &ta) != napi_ok) {
+        napi_throw_error(env, "ERR_TA", "Failed to create Int32Array");
+        return NULL;
+    }
+    return ta;
+}
+
+/* --- Class + Wrap test --- */
+typedef struct {
+    int32_t value;
+} CounterData;
+
+static void CounterFinalize(napi_env env, void* finalize_data, void* finalize_hint) {
+    (void)env;
+    (void)finalize_hint;
+    free(finalize_data);
+}
+
+static napi_value CounterConstructor(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_value this_arg = NULL;
+    napi_get_cb_info(env, info, &argc, args, &this_arg, NULL);
+
+    int32_t init = 0;
+    if (argc >= 1) {
+        napi_get_value_int32(env, args[0], &init);
+    }
+
+    CounterData* data = (CounterData*)malloc(sizeof(CounterData));
+    data->value = init;
+    if (napi_wrap(env, this_arg, data, CounterFinalize, NULL, NULL) != napi_ok) {
+        free(data);
+        napi_throw_error(env, "ERR_WRAP", "Failed to wrap Counter instance");
+        return NULL;
+    }
+    return this_arg;
+}
+
+static napi_value CounterIncrement(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_value this_arg = NULL;
+    napi_get_cb_info(env, info, &argc, args, &this_arg, NULL);
+
+    int32_t delta = 1;
+    if (argc >= 1) {
+        napi_get_value_int32(env, args[0], &delta);
+    }
+
+    CounterData* data = NULL;
+    if (napi_unwrap(env, this_arg, (void**)&data) != napi_ok || data == NULL) {
+        napi_throw_error(env, "ERR_UNWRAP", "Failed to unwrap Counter");
+        return NULL;
+    }
+    data->value += delta;
+    napi_value res;
+    napi_create_int32(env, data->value, &res);
+    return res;
+}
+
+static napi_value CounterGetValue(napi_env env, napi_callback_info info) {
+    napi_value this_arg = NULL;
+    napi_get_cb_info(env, info, NULL, NULL, &this_arg, NULL);
+    CounterData* data = NULL;
+    if (napi_unwrap(env, this_arg, (void**)&data) != napi_ok || data == NULL) {
+        napi_throw_error(env, "ERR_UNWRAP", "Failed to unwrap Counter");
+        return NULL;
+    }
+    napi_value res;
+    napi_create_int32(env, data->value, &res);
+    return res;
+}
+
+static napi_value RemoveCounterWrap(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    void* removed = NULL;
+    if (argc < 1 || napi_remove_wrap(env, args[0], &removed) != napi_ok) {
+        napi_throw_error(env, "ERR_REMOVE_WRAP", "Failed to remove wrap");
+        return NULL;
+    }
+    CounterData* data = (CounterData*)removed;
+    int32_t last_val = data ? data->value : -1;
+    free(data);
+    napi_value res;
+    napi_create_int32(env, last_val, &res);
+    return res;
+}
+
+/* --- Async work + Promise --- */
 typedef struct {
     int32_t a;
     int32_t b;
@@ -252,6 +320,7 @@ static napi_value AsyncAdd(napi_env env, napi_callback_info info) {
     return promise;
 }
 
+/* --- Threadsafe function & abort --- */
 typedef struct {
     napi_threadsafe_function tsfn;
     int32_t value;
@@ -320,32 +389,74 @@ static napi_value ThreadsafeTest(napi_env env, napi_callback_info info) {
     return undef;
 }
 
+static napi_value ThreadsafeAbortTest(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1];
+    napi_get_cb_info(env, info, &argc, args, NULL, NULL);
+    if (argc < 1) {
+        napi_throw_type_error(env, "ERR_INVALID_ARG", "Expected callback");
+        return NULL;
+    }
+
+    napi_value name;
+    napi_create_string_utf8(env, "ThreadsafeAbortTest", NAPI_AUTO_LENGTH, &name);
+
+    napi_threadsafe_function tsfn = NULL;
+    if (napi_create_threadsafe_function(
+            env, args[0], NULL, name, 0, 1, NULL, NULL, NULL, TsfnCallJs, &tsfn) != napi_ok) {
+        napi_throw_error(env, "ERR_TSFN", "Failed to create threadsafe function");
+        return NULL;
+    }
+
+    napi_status rel_status = napi_release_threadsafe_function(tsfn, napi_tsfn_abort);
+    if (rel_status != napi_ok) {
+        napi_throw_error(env, "ERR_TSFN_ABORT", "Failed to abort threadsafe function");
+        return NULL;
+    }
+
+    int32_t dummy = 7;
+    napi_status call_status = napi_call_threadsafe_function(tsfn, &dummy, napi_tsfn_nonblocking);
+    napi_value res;
+    napi_create_int32(env, (int32_t)call_status, &res);
+    return res;
+}
+
 static napi_value Init(napi_env env, napi_value exports) {
-    napi_property_descriptor props[] = {
-        { "add", NULL, Add, NULL, NULL, NULL, 0, NULL },
-        { "greet", NULL, Greet, NULL, NULL, NULL, 0, NULL },
-        { "mutateObj", NULL, MutateObj, NULL, NULL, NULL, 0, NULL },
-        { "throwErr", NULL, ThrowErr, NULL, NULL, NULL, 0, NULL },
-        { "callCallback", NULL, CallCallback, NULL, NULL, NULL, 0, NULL },
-        { "makeUpperBuffer", NULL, MakeUpperBuffer, NULL, NULL, NULL, 0, NULL },
-        { "asyncAdd", NULL, AsyncAdd, NULL, NULL, NULL, 0, NULL },
-        { "threadsafeTest", NULL, ThreadsafeTest, NULL, NULL, NULL, 0, NULL },
+    napi_property_descriptor counter_props[] = {
+        { "increment", NULL, CounterIncrement, NULL, NULL, NULL, napi_default, NULL },
+        { "getValue", NULL, CounterGetValue, NULL, NULL, NULL, napi_default, NULL },
     };
-    napi_define_properties(env, exports, 8, props);
+    napi_value counter_ctor = NULL;
+    if (napi_define_class(
+            env,
+            "Counter",
+            NAPI_AUTO_LENGTH,
+            CounterConstructor,
+            NULL,
+            2,
+            counter_props,
+            &counter_ctor) != napi_ok) {
+        return NULL;
+    }
+
+    napi_property_descriptor props[] = {
+        { "add", NULL, Add, NULL, NULL, NULL, napi_default, NULL },
+        { "greet", NULL, Greet, NULL, NULL, NULL, napi_default, NULL },
+        { "mutateObj", NULL, MutateObj, NULL, NULL, NULL, napi_default, NULL },
+        { "throwErr", NULL, ThrowErr, NULL, NULL, NULL, napi_default, NULL },
+        { "callCallback", NULL, CallCallback, NULL, NULL, NULL, napi_default, NULL },
+        { "makeUpperBuffer", NULL, MakeUpperBuffer, NULL, NULL, NULL, napi_default, NULL },
+        { "escapeScopeMakeString", NULL, EscapeScopeMakeString, NULL, NULL, NULL, napi_default, NULL },
+        { "sumInt32TypedArray", NULL, SumInt32TypedArray, NULL, NULL, NULL, napi_default, NULL },
+        { "makeInt32TypedArray", NULL, MakeInt32TypedArray, NULL, NULL, NULL, napi_default, NULL },
+        { "removeCounterWrap", NULL, RemoveCounterWrap, NULL, NULL, NULL, napi_default, NULL },
+        { "asyncAdd", NULL, AsyncAdd, NULL, NULL, NULL, napi_default, NULL },
+        { "threadsafeTest", NULL, ThreadsafeTest, NULL, NULL, NULL, napi_default, NULL },
+        { "threadsafeAbortTest", NULL, ThreadsafeAbortTest, NULL, NULL, NULL, napi_default, NULL },
+        { "Counter", NULL, NULL, NULL, NULL, counter_ctor, napi_default, NULL },
+    };
+    napi_define_properties(env, exports, sizeof(props) / sizeof(props[0]), props);
     return exports;
 }
 
-static napi_module _module = {
-    1,
-    0,
-    __FILE__,
-    Init,
-    "kod_test_addon",
-    NULL,
-    { NULL, NULL, NULL, NULL }
-};
-
-__attribute__((constructor))
-static void _register_kod_test_addon(void) {
-    napi_module_register(&_module);
-}
+NAPI_MODULE(NODE_GYP_MODULE_NAME, Init)
