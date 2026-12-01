@@ -44,12 +44,19 @@ function validateRequestTarget(target) {
   return s;
 }
 
-function createSocket() {
+function createSocket(data = {}) {
   const socket = new EventEmitter();
   socket.readable = true;
   socket.writable = true;
-  socket.remoteAddress = '127.0.0.1';
-  socket.remotePort = 0;
+  socket.remoteAddress = data.remote_addr !== undefined && data.remote_addr !== null
+    ? data.remote_addr
+    : (data.remoteAddress !== undefined ? data.remoteAddress : undefined);
+  socket.remotePort = data.remote_port !== undefined && data.remote_port !== null
+    ? data.remote_port
+    : (data.remotePort !== undefined ? data.remotePort : undefined);
+  socket.remoteFamily = data.remote_family !== undefined && data.remote_family !== null
+    ? data.remote_family
+    : (data.remoteFamily !== undefined ? data.remoteFamily : undefined);
   socket.encrypted = false;
   socket.destroy = () => {};
   socket.setTimeout = () => {};
@@ -224,7 +231,7 @@ class Server extends EventEmitter {
   }
 
   _handleRequest(data) {
-    const socket = createSocket();
+    const socket = createSocket(data);
     const req = new IncomingMessage(Object.assign({}, data, { socket }));
     const res = new ServerResponse(data.id, socket);
 

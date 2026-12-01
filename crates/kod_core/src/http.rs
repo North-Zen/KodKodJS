@@ -40,6 +40,9 @@ pub struct HttpRequestItem {
     pub url: String,
     pub headers: HashMap<String, String>,
     pub body: String,
+    pub remote_addr: Option<String>,
+    pub remote_port: Option<u16>,
+    pub remote_family: Option<String>,
 }
 
 pub struct HttpResponseItem {
@@ -132,9 +135,9 @@ pub fn start_listener(port: u16, host: &str) -> Result<u64, String> {
                 }
                 res = listener.accept() => {
                     match res {
-                        Ok((mut socket, _addr)) => {
+                        Ok((mut socket, addr)) => {
                             tokio::spawn(async move {
-                                handle_connection(server_id, &mut socket).await;
+                                handle_connection(server_id, &mut socket, Some(addr)).await;
                             });
                         }
                         Err(e) => {
@@ -196,12 +199,13 @@ pub fn start_https_listener(
                 }
                 res = listener.accept() => {
                     match res {
-                        Ok((tcp_stream, _addr)) => {
+                        Ok((tcp_stream, addr)) => {
                             let acceptor = acceptor.clone();
                             tokio::spawn(async move {
                                 match acceptor.accept(tcp_stream).await {
                                     Ok(mut tls_stream) => {
-                                        handle_connection(server_id, &mut tls_stream).await;
+                                        handle_connection(server_id, &mut tls_stream, Some(addr))
+                                            .await;
                                     }
                                     Err(e) => {
                                         tracing::debug!("HTTPS handshake failed: {}", e);
@@ -300,13 +304,15 @@ async fn send_http_error<S: AsyncWriteExt + Unpin>(socket: &mut S, status: u16, 
 async fn handle_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     server_id: u64,
     socket: &mut S,
+    peer_addr: Option<SocketAddr>,
 ) {
-    handle_connection_with_limit(server_id, socket, configured_max_body_bytes()).await;
+    handle_connection_with_limit(server_id, socket, peer_addr, configured_max_body_bytes()).await;
 }
 
 async fn handle_connection_with_limit<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     server_id: u64,
     socket: &mut S,
+    peer_addr: Option<SocketAddr>,
     max_body_bytes: usize,
 ) {
     SUPERVISOR.record_request_start();
@@ -412,6 +418,16 @@ async fn handle_connection_with_limit<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let (tx, rx) = oneshot::channel();
     PENDING_RESPONSES.lock().unwrap().insert(req_id, tx);
 
+    let remote_addr = peer_addr.map(|a| a.ip().to_string());
+    let remote_port = peer_addr.map(|a| a.port());
+    let remote_family = peer_addr.map(|a| {
+        if a.is_ipv6() {
+            "IPv6".to_string()
+        } else {
+            "IPv4".to_string()
+        }
+    });
+
     INCOMING_REQUESTS.lock().unwrap().push(HttpRequestItem {
         id: req_id,
         server_id,
@@ -419,6 +435,9 @@ async fn handle_connection_with_limit<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         url,
         headers,
         body,
+        remote_addr,
+        remote_port,
+        remote_family,
     });
 
     if let Ok(resp) = rx.await {
@@ -989,7 +1008,7 @@ mod tests {
         let (mut client, mut server) = tokio::io::duplex(65536);
         let req_bytes = raw_req.to_vec();
         let server_task = tokio::spawn(async move {
-            handle_connection(999_999, &mut server).await;
+            handle_connection(999_999, &mut server, None).await;
         });
         client.write_all(&req_bytes).await.unwrap();
         client.shutdown().await.unwrap();
@@ -1050,7 +1069,7 @@ mod tests {
     async fn enforces_custom_body_limit_and_accepts_valid_body() {
         let (mut client, mut server) = tokio::io::duplex(65536);
         let server_task = tokio::spawn(async move {
-            handle_connection_with_limit(999_998, &mut server, 4).await;
+            handle_connection_with_limit(999_998, &mut server, None, 4).await;
         });
         client
             .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello")
@@ -1064,8 +1083,9 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 413"), "got: {:?}", resp);
 
         let (mut client2, mut server2) = tokio::io::duplex(65536);
+        let peer: SocketAddr = "203.0.113.42:51234".parse().unwrap();
         let server_task2 = tokio::spawn(async move {
-            handle_connection_with_limit(999_997, &mut server2, 16).await;
+            handle_connection_with_limit(999_997, &mut server2, Some(peer), 16).await;
         });
         client2
             .write_all(b"POST /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello")
@@ -1080,6 +1100,9 @@ mod tests {
                 if let Some(pos) = reqs.iter().position(|r| r.server_id == 999_997) {
                     let item = reqs.remove(pos);
                     assert_eq!(item.body, "hello");
+                    assert_eq!(item.remote_addr.as_deref(), Some("203.0.113.42"));
+                    assert_eq!(item.remote_port, Some(51234));
+                    assert_eq!(item.remote_family.as_deref(), Some("IPv4"));
                     matched_id = Some(item.id);
                     break;
                 }
@@ -1359,5 +1382,41 @@ mod tests {
         .unwrap();
         assert_eq!(put_method, "GET");
         assert!(put_body.is_none());
+    }
+
+    #[test]
+    fn js_http_server_populates_real_peer_address_instead_of_hardcoded_loopback() {
+        let mut rt = crate::Runtime::new(crate::RuntimeConfig::default()).expect("Runtime::new");
+        let script = r#"
+            const http = require('node:http');
+            let captured = null;
+            const srv = http.createServer((req, res) => {
+                captured = {
+                    addr: req.socket.remoteAddress,
+                    port: req.socket.remotePort,
+                    family: req.socket.remoteFamily,
+                };
+            });
+            srv._handleRequest({
+                id: 999,
+                method: 'GET',
+                url: '/',
+                headers: {},
+                body: '',
+                remote_addr: '203.0.113.5',
+                remote_port: 44444,
+                remote_family: 'IPv4',
+            });
+            module.exports = (
+                captured !== null &&
+                captured.addr === '203.0.113.5' &&
+                captured.port === 44444 &&
+                captured.family === 'IPv4'
+            );
+        "#;
+        let out = rt
+            .execute_script(script, "test_peer_addr.js")
+            .expect("script should execute");
+        assert!(matches!(out, crate::JsResult::Boolean(true)));
     }
 }
