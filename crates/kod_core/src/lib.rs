@@ -359,6 +359,24 @@ unsafe fn format_js_value_as_error(cx: &mut JSContext, val: JSVal) -> String {
     js_val_to_rust_string(cx, val)
 }
 
+unsafe fn eval_internal_step(
+    cx: &mut JSContext,
+    global: mozjs::gc::HandleObject,
+    source: &str,
+    label: &str,
+    rval: mozjs::gc::MutableHandleValue,
+) -> Result<(), CoreError> {
+    let name = CString::new(label).map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+    let opts = CompileOptionsWrapper::new(cx, name, 1);
+    if evaluate_script(cx, global, source, rval, opts).is_err() {
+        let detail = take_and_format_pending_exception(cx, global)
+            .unwrap_or_else(|| format!("Unhandled exception in event loop ({})", label));
+        eprintln!("{}", detail);
+        return Err(CoreError::ExecutionFailed(detail));
+    }
+    Ok(())
+}
+
 unsafe fn take_and_format_pending_exception(
     cx: &mut JSContext,
     global: mozjs::gc::HandleObject,
@@ -4000,23 +4018,14 @@ impl Runtime {
                 RunJobs(cx);
                 check_microtask_and_rejections(cx, global.handle())?;
                 rooted!(in(raw_cx) let mut step_rval = UndefinedValue());
-                let loop_name = CString::new("<loop>")
-                    .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
-                let loop_opts = CompileOptionsWrapper::new(cx, loop_name, 1);
                 let tick_start = Instant::now();
-                let step_res = evaluate_script(
+                eval_internal_step(
                     cx,
                     global.handle(),
                     "__kod_step_event_loop();",
+                    "<loop>",
                     step_rval.handle_mut(),
-                    loop_opts,
-                );
-                if step_res.is_err() {
-                    let detail = take_and_format_pending_exception(cx, global.handle())
-                        .unwrap_or_else(|| "Unhandled exception in event loop".to_string());
-                    eprintln!("{}", detail);
-                    return Err(CoreError::ExecutionFailed(detail));
-                }
+                )?;
                 RunJobs(cx);
                 check_microtask_and_rejections(cx, global.handle())?;
                 let tick_lag = tick_start.elapsed();
@@ -4033,16 +4042,13 @@ impl Runtime {
 
                 if delay_ms < 0.0 {
                     rooted!(in(raw_cx) let mut has_work_rval = UndefinedValue());
-                    let work_name = CString::new("<work_check>")
-                        .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
-                    let work_opts = CompileOptionsWrapper::new(cx, work_name, 1);
-                    let _ = evaluate_script(
+                    eval_internal_step(
                         cx,
                         global.handle(),
                         "__kod_has_pending_work();",
+                        "<work_check>",
                         has_work_rval.handle_mut(),
-                        work_opts,
-                    );
+                    )?;
                     let has_more =
                         has_work_rval.get().is_boolean() && has_work_rval.get().to_boolean();
                     if !has_more {
@@ -4261,5 +4267,21 @@ mod tests {
             )
             .expect("handled unhandledRejection event should not fail");
         assert!(matches!(res, JsResult::Boolean(true)));
+    }
+
+    #[test]
+    fn event_loop_work_check_error_halts_with_error() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let err = rt
+            .execute_script(
+                "globalThis.__kod_has_pending_work = () => { throw new Error('work_check_boom'); };",
+                "test_work_check_error.js",
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("work_check_boom"),
+            "unexpected error: {}",
+            err
+        );
     }
 }
