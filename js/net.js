@@ -56,15 +56,16 @@ class Socket extends EventEmitter {
       hex = Buffer.from(data).toString('hex');
     }
 
-    if (this.socketId !== null && typeof __kod_net_write === 'function') {
-      __kod_net_write(this.socketId, hex);
+    let ok = true;
+    if (hex.length > 0 && this.socketId !== null && typeof __kod_net_write === 'function') {
+      ok = __kod_net_write(this.socketId, hex);
       this.bytesWritten += hex.length / 2;
     }
 
     if (typeof callback === 'function') {
       setTimeout(callback, 0);
     }
-    return true;
+    return ok;
   }
 
   end(data, encoding, callback) {

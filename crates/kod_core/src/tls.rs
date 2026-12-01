@@ -7,9 +7,8 @@ use std::collections::HashMap;
 use std::io::BufReader;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 static CRYPTO_INIT: Once = Once::new();
@@ -140,6 +139,8 @@ pub enum TlsEvent {
     SecureConnect { socket_id: u64 },
     #[serde(rename = "data")]
     Data { socket_id: u64, data_hex: String },
+    #[serde(rename = "drain")]
+    Drain { socket_id: u64 },
     #[serde(rename = "end")]
     End { socket_id: u64 },
     #[serde(rename = "close")]
@@ -166,7 +167,7 @@ static ACTIVE_TLS_SERVERS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_TLS_SOCKETS: AtomicU64 = AtomicU64::new(0);
 
 static TLS_EVENTS_QUEUE: LazyLock<Mutex<Vec<TlsEvent>>> = LazyLock::new(|| Mutex::new(Vec::new()));
-static TLS_SOCKET_WRITERS: LazyLock<Mutex<HashMap<u64, mpsc::Sender<Vec<u8>>>>> =
+static TLS_SOCKET_WRITERS: LazyLock<Mutex<HashMap<u64, crate::net::SocketWriter>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static TLS_SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, tokio::sync::broadcast::Sender<()>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -344,25 +345,14 @@ pub fn connect_tls_socket(host: &str, port: u16, options_json: &str) -> u64 {
 
 fn spawn_tls_socket_handlers<S>(socket_id: u64, stream: S)
 where
-    S: AsyncReadExt + AsyncWriteExt + Unpin + Send + 'static,
+    S: AsyncReadExt + tokio::io::AsyncWriteExt + Unpin + Send + 'static,
 {
-    let (mut read_half, mut write_half) = tokio::io::split(stream);
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
-
-    TLS_SOCKET_WRITERS.lock().unwrap().insert(socket_id, tx);
-
-    crate::http::get_runtime().spawn(async move {
-        while let Some(data) = rx.recv().await {
-            if data.is_empty() {
-                break;
-            }
-            if write_half.write_all(&data).await.is_err() {
-                break;
-            }
-            let _ = write_half.flush().await;
-        }
-        let _ = write_half.shutdown().await;
+    let (mut read_half, write_half) = tokio::io::split(stream);
+    let writer = crate::net::spawn_socket_writer(write_half, move || {
+        push_event(TlsEvent::Drain { socket_id });
     });
+
+    TLS_SOCKET_WRITERS.lock().unwrap().insert(socket_id, writer);
 
     crate::http::get_runtime().spawn(async move {
         let mut buf = [0u8; 8192];
@@ -396,17 +386,18 @@ where
 }
 
 pub fn write_tls_socket(socket_id: u64, bytes: Vec<u8>) -> bool {
-    if let Some(tx) = TLS_SOCKET_WRITERS.lock().unwrap().get(&socket_id) {
-        let _ = tx.try_send(bytes);
-        true
+    let writer = TLS_SOCKET_WRITERS.lock().unwrap().get(&socket_id).cloned();
+    if let Some(writer) = writer {
+        writer.send_data(bytes)
     } else {
         false
     }
 }
 
 pub fn close_tls_socket(socket_id: u64) {
-    if let Some(tx) = TLS_SOCKET_WRITERS.lock().unwrap().get(&socket_id) {
-        let _ = tx.try_send(Vec::new());
+    let writer = TLS_SOCKET_WRITERS.lock().unwrap().get(&socket_id).cloned();
+    if let Some(writer) = writer {
+        writer.close();
     }
 }
 
@@ -414,5 +405,63 @@ pub fn close_tls_server(server_id: u64) {
     if let Some(tx) = TLS_SERVER_SHUTDOWNS.lock().unwrap().remove(&server_id) {
         let _ = tx.send(());
         ACTIVE_TLS_SERVERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tls_socket_writer_queues_all_data_and_emits_drain() {
+        let rt = crate::http::get_runtime();
+        let (mut reader, writer_stream) = tokio::io::duplex(4096);
+        let socket_id = 9_999_001;
+        let writer = crate::net::spawn_socket_writer(writer_stream, move || {
+            push_event(TlsEvent::Drain { socket_id });
+        });
+        TLS_SOCKET_WRITERS.lock().unwrap().insert(socket_id, writer);
+
+        let reader_task = rt.spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            let mut total = 0usize;
+            let mut buf = [0u8; 8192];
+            loop {
+                match reader.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => total += n,
+                }
+            }
+            total
+        });
+
+        let mut saw_false = false;
+        let chunk = vec![b't'; 256];
+        let count = 300usize;
+        for _ in 0..count {
+            if !write_tls_socket(socket_id, chunk.clone()) {
+                saw_false = true;
+            }
+        }
+        close_tls_socket(socket_id);
+        TLS_SOCKET_WRITERS.lock().unwrap().remove(&socket_id);
+
+        let received = rt.block_on(reader_task).unwrap();
+        assert_eq!(received, count * 256, "no TLS bytes may be dropped");
+        assert!(
+            saw_false,
+            "write_tls_socket must return false on backpressure"
+        );
+
+        let mut saw_drain = false;
+        for _ in 0..50 {
+            let raw = poll_tls_events();
+            if raw.contains("\"type\":\"drain\"") {
+                saw_drain = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saw_drain, "expected TlsEvent::Drain after backpressure");
     }
 }

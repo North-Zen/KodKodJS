@@ -97,7 +97,7 @@ Setiap task: test reproduksi dulu, lalu fix.
 - [x] **2.5 Redirect aman** — `http.rs:486-508`: jangan ikuti downgrade https→http secara default; hapus `Authorization`/`Cookie` saat pindah origin; 303 (dan 301/302 untuk POST) → GET tanpa body; batas jumlah redirect.
 - [x] **2.6 Integritas paket** — `pkg.rs:188-213, 341-345, 355-363`: verifikasi `dist.integrity` (sha512) / `shasum`; simpan hash di lockfile; tolak tarball `http://`; validasi nama paket (tolak `..`, `/` selain scope) sebelum `node_modules.join` dan sebelum `remove_dir_all`.
 - [x] **2.7 Windows `.cmd`/`.bat` injection** — `child_process.rs:68-95, 128-131`: tolak dengan `EINVAL` bila `shell:false` dan target `.cmd`/`.bat` (perilaku Node pasca CVE-2024-27980).
-- [ ] **2.8 Data loss diam-diam** — `net.rs:209-215`, `tls.rs:398-402`: `try_send` gagal → kembalikan `false` + antrekan & emit `'drain'`, bukan membuang data.
+- [x] **2.8 Data loss diam-diam** — `net.rs:209-215`, `tls.rs:398-402`: `try_send` gagal → kembalikan `false` + antrekan & emit `'drain'`, bukan membuang data.
 - [ ] **2.9 `remoteAddress` palsu** — `js/http.js:9` + `http.rs:135`: teruskan alamat peer asli (`remoteAddress`, `remotePort`, `remoteFamily`).
 - [ ] **2.10 Batas sumber daya:** read timeout / header timeout (slowloris, `http.rs:256-273`); batas ukuran respons client (`http.rs:619-628`); batas buffer per-stream HTTP/2 + flow control (`http2.rs:122-133`); `maxOutputLength` zlib (`zlib.rs:14-35`); 431 untuk header > 8 KB (`http.rs:271`).
 - [ ] **2.11 Windows port hijack** — `http.rs:17-33`: jangan pakai `SO_REUSEADDR` di Windows; gunakan `SO_EXCLUSIVEADDRUSE`.

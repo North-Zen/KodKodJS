@@ -1,11 +1,101 @@
 //! Raw TCP networking implementation for `node:net` in KodKodJS
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
+
+pub(crate) const SOCKET_HIGH_WATER_MARK_BYTES: usize = 16 * 1024;
+pub(crate) const SOCKET_HIGH_WATER_MARK_CHUNKS: usize = 128;
+
+pub(crate) enum SocketWriteCmd {
+    Data(Vec<u8>),
+    Close,
+}
+
+#[derive(Clone)]
+pub(crate) struct SocketWriter {
+    tx: mpsc::UnboundedSender<SocketWriteCmd>,
+    pending_bytes: Arc<AtomicUsize>,
+    pending_chunks: Arc<AtomicUsize>,
+    needs_drain: Arc<AtomicBool>,
+}
+
+impl SocketWriter {
+    pub(crate) fn send_data(&self, bytes: Vec<u8>) -> bool {
+        let len = bytes.len();
+        let new_bytes = self.pending_bytes.fetch_add(len, Ordering::SeqCst) + len;
+        let new_chunks = self.pending_chunks.fetch_add(1, Ordering::SeqCst) + 1;
+        if self.tx.send(SocketWriteCmd::Data(bytes)).is_err() {
+            self.pending_bytes.fetch_sub(len, Ordering::SeqCst);
+            self.pending_chunks.fetch_sub(1, Ordering::SeqCst);
+            return false;
+        }
+        if new_bytes >= SOCKET_HIGH_WATER_MARK_BYTES || new_chunks >= SOCKET_HIGH_WATER_MARK_CHUNKS
+        {
+            self.needs_drain.store(true, Ordering::SeqCst);
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn close(&self) {
+        let _ = self.tx.send(SocketWriteCmd::Close);
+    }
+}
+
+pub(crate) fn spawn_socket_writer<W, F>(mut write_half: W, on_drain: F) -> SocketWriter
+where
+    W: AsyncWriteExt + Unpin + Send + 'static,
+    F: Fn() + Send + 'static,
+{
+    let (tx, mut rx) = mpsc::unbounded_channel::<SocketWriteCmd>();
+    let pending_bytes = Arc::new(AtomicUsize::new(0));
+    let pending_chunks = Arc::new(AtomicUsize::new(0));
+    let needs_drain = Arc::new(AtomicBool::new(false));
+
+    let pb = pending_bytes.clone();
+    let pc = pending_chunks.clone();
+    let nd = needs_drain.clone();
+
+    crate::http::get_runtime().spawn(async move {
+        while let Some(cmd) = rx.recv().await {
+            match cmd {
+                SocketWriteCmd::Close => {
+                    let _ = write_half.shutdown().await;
+                    break;
+                }
+                SocketWriteCmd::Data(data) => {
+                    let len = data.len();
+                    let res = write_half.write_all(&data).await;
+                    let _ = write_half.flush().await;
+                    let prev_bytes = pb.fetch_sub(len, Ordering::SeqCst);
+                    let prev_chunks = pc.fetch_sub(1, Ordering::SeqCst);
+                    if res.is_err() {
+                        break;
+                    }
+                    let rem_bytes = prev_bytes.saturating_sub(len);
+                    let rem_chunks = prev_chunks.saturating_sub(1);
+                    if rem_bytes < SOCKET_HIGH_WATER_MARK_BYTES
+                        && rem_chunks < SOCKET_HIGH_WATER_MARK_CHUNKS
+                        && nd.swap(false, Ordering::SeqCst)
+                    {
+                        on_drain();
+                    }
+                }
+            }
+        }
+    });
+
+    SocketWriter {
+        tx,
+        pending_bytes,
+        pending_chunks,
+        needs_drain,
+    }
+}
 
 #[derive(serde::Serialize, Clone, Debug)]
 #[serde(tag = "type")]
@@ -21,6 +111,8 @@ pub enum NetEvent {
     Connect { socket_id: u64 },
     #[serde(rename = "data")]
     Data { socket_id: u64, data_hex: String },
+    #[serde(rename = "drain")]
+    Drain { socket_id: u64 },
     #[serde(rename = "close")]
     Close { socket_id: u64 },
     #[serde(rename = "error")]
@@ -33,7 +125,7 @@ static ACTIVE_NET_SERVERS: AtomicU64 = AtomicU64::new(0);
 static ACTIVE_NET_SOCKETS: AtomicU64 = AtomicU64::new(0);
 
 static NET_EVENTS_QUEUE: LazyLock<Mutex<Vec<NetEvent>>> = LazyLock::new(|| Mutex::new(Vec::new()));
-static SOCKET_WRITERS: LazyLock<Mutex<HashMap<u64, mpsc::Sender<Vec<u8>>>>> =
+static SOCKET_WRITERS: LazyLock<Mutex<HashMap<u64, SocketWriter>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NET_SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, tokio::sync::broadcast::Sender<()>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -153,24 +245,12 @@ pub fn connect_net_socket(port: u16, host: &str) -> u64 {
 }
 
 fn spawn_socket_handlers(socket_id: u64, socket: TcpStream) {
-    let (mut read_half, mut write_half) = socket.into_split();
-    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(128);
-
-    SOCKET_WRITERS.lock().unwrap().insert(socket_id, tx);
-
-    // Write task
-    crate::http::get_runtime().spawn(async move {
-        while let Some(data) = rx.recv().await {
-            if data.is_empty() {
-                // EOF marker
-                let _ = write_half.shutdown().await;
-                break;
-            }
-            if write_half.write_all(&data).await.is_err() {
-                break;
-            }
-        }
+    let (mut read_half, write_half) = socket.into_split();
+    let writer = spawn_socket_writer(write_half, move || {
+        push_event(NetEvent::Drain { socket_id });
     });
+
+    SOCKET_WRITERS.lock().unwrap().insert(socket_id, writer);
 
     // Read task
     crate::http::get_runtime().spawn(async move {
@@ -205,17 +285,18 @@ fn spawn_socket_handlers(socket_id: u64, socket: TcpStream) {
 }
 
 pub fn write_net_socket(socket_id: u64, bytes: Vec<u8>) -> bool {
-    if let Some(tx) = SOCKET_WRITERS.lock().unwrap().get(&socket_id) {
-        let _ = tx.try_send(bytes);
-        true
+    let writer = SOCKET_WRITERS.lock().unwrap().get(&socket_id).cloned();
+    if let Some(writer) = writer {
+        writer.send_data(bytes)
     } else {
         false
     }
 }
 
 pub fn close_net_socket(socket_id: u64) {
-    if let Some(tx) = SOCKET_WRITERS.lock().unwrap().get(&socket_id) {
-        let _ = tx.try_send(Vec::new()); // send EOF marker
+    let writer = SOCKET_WRITERS.lock().unwrap().get(&socket_id).cloned();
+    if let Some(writer) = writer {
+        writer.close();
     }
 }
 
@@ -223,5 +304,73 @@ pub fn close_net_server(server_id: u64) {
     if let Some(tx) = NET_SERVER_SHUTDOWNS.lock().unwrap().remove(&server_id) {
         let _ = tx.send(());
         ACTIVE_NET_SERVERS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_net_socket_queues_all_data_and_reports_backpressure_and_drain() {
+        let rt = crate::http::get_runtime();
+        let (port, server_task) = rt.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let task = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                // Pause briefly so client writes queue up against the channel
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let mut total = 0usize;
+                let mut buf = [0u8; 8192];
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => total += n,
+                    }
+                }
+                total
+            });
+            (port, task)
+        });
+
+        let socket_id = connect_net_socket(port, "127.0.0.1");
+        // Wait for writer to be registered
+        for _ in 0..50 {
+            if SOCKET_WRITERS.lock().unwrap().contains_key(&socket_id) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(SOCKET_WRITERS.lock().unwrap().contains_key(&socket_id));
+
+        let mut saw_false = false;
+        let chunk = vec![b'x'; 256];
+        let count = 300usize;
+        for _ in 0..count {
+            if !write_net_socket(socket_id, chunk.clone()) {
+                saw_false = true;
+            }
+        }
+        close_net_socket(socket_id);
+
+        let received = rt.block_on(server_task).unwrap();
+        assert_eq!(received, count * 256, "no written bytes may be dropped");
+        assert!(
+            saw_false,
+            "write_net_socket must return false on backpressure"
+        );
+
+        // Drain events and check that drain was emitted
+        let mut saw_drain = false;
+        for _ in 0..50 {
+            let raw = poll_net_events();
+            if raw.contains("\"type\":\"drain\"") {
+                saw_drain = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(saw_drain, "expected NetEvent::Drain after backpressure");
     }
 }

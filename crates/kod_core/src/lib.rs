@@ -3189,6 +3189,11 @@ impl Runtime {
                                             sock.bytesRead += buf.length;
                                             sock.emit('data', buf);
                                         }}
+                                    }} else if (ev.type === 'drain') {{
+                                        const sock = globalThis.__active_net_sockets.get(ev.socket_id);
+                                        if (sock) {{
+                                            sock.emit('drain');
+                                        }}
                                     }} else if (ev.type === 'close') {{
                                         const sock = globalThis.__active_net_sockets.get(ev.socket_id);
                                         if (sock) {{
@@ -3261,6 +3266,11 @@ impl Runtime {
                                             const buf = typeof Buffer !== 'undefined' ? Buffer.from(ev.data_hex, 'hex') : ev.data_hex;
                                             sock.bytesRead += buf.length;
                                             sock.emit('data', buf);
+                                        }}
+                                    }} else if (ev.type === 'drain') {{
+                                        const sock = globalThis.__active_tls_sockets.get(ev.socket_id);
+                                        if (sock) {{
+                                            sock.emit('drain');
                                         }}
                                     }} else if (ev.type === 'end') {{
                                         const sock = globalThis.__active_tls_sockets.get(ev.socket_id);
