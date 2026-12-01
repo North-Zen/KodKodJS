@@ -3891,13 +3891,23 @@ impl Runtime {
                 CString::new("<prelude>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?,
                 1,
             );
-            let _ = evaluate_script(
+            if evaluate_script(
                 cx,
                 global.handle(),
                 &prelude,
                 rval.handle_mut(),
                 prelude_opts,
-            );
+            )
+            .is_err()
+            {
+                let detail = take_and_format_pending_exception(cx, global.handle())
+                    .unwrap_or_else(|| "Runtime prelude evaluation failed".to_string());
+                eprintln!("{}", detail);
+                return Err(CoreError::EngineInit(format!(
+                    "Runtime prelude failed: {}",
+                    detail
+                )));
+            }
 
             let _promise_tracker_guard = PromiseTrackerGuard(raw_cx);
             jsapi::JS::SetPromiseRejectionTrackerCallback(
