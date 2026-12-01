@@ -1769,12 +1769,29 @@ unsafe extern "C" fn native_zlib_gzip(
     true
 }
 
-unsafe extern "C" fn native_zlib_gunzip(
+unsafe fn native_zlib_decompress_impl(
     cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,
     vp: *mut JSVal,
+    is_gzip: bool,
 ) -> bool {
     let args = JS_CallArgsFromVp(argc, vp);
+    let max_output_len = if args.argc_ >= 2 {
+        let limit_val = *args.argv_.add(1);
+        if limit_val.is_int32() && limit_val.to_int32() > 0 {
+            limit_val.to_int32() as usize
+        } else if limit_val.is_double()
+            && limit_val.to_double().is_finite()
+            && limit_val.to_double() > 0.0
+        {
+            limit_val.to_double() as usize
+        } else {
+            zlib::DEFAULT_MAX_OUTPUT_LENGTH
+        }
+    } else {
+        zlib::DEFAULT_MAX_OUTPUT_LENGTH
+    };
+
     if args.argc_ >= 1 {
         let arg = *args.argv_.add(0);
         if arg.is_string() {
@@ -1782,10 +1799,24 @@ unsafe extern "C" fn native_zlib_gunzip(
                 let cx_wrapped = JSContext::from_ptr(cx_non_null);
                 let hex_in = jsstr_to_string(&cx_wrapped, NonNull::new(arg.to_string()).unwrap());
                 if let Some(bytes) = zlib::hex_to_bytes(&hex_in) {
-                    if let Ok(decompressed) = zlib::gzip_decompress(&bytes) {
-                        let hex_out = zlib::bytes_to_hex(&decompressed);
-                        set_string_rval(cx, vp, &hex_out);
-                        return true;
+                    let res = if is_gzip {
+                        zlib::gzip_decompress_with_limit(&bytes, max_output_len)
+                    } else {
+                        zlib::deflate_decompress_with_limit(&bytes, max_output_len)
+                    };
+                    match res {
+                        Ok(decompressed) => {
+                            let hex_out = zlib::bytes_to_hex(&decompressed);
+                            set_string_rval(cx, vp, &hex_out);
+                            return true;
+                        }
+                        Err(err) => {
+                            let c_err = CString::new(err).unwrap_or_else(|_| {
+                                CString::new("Zlib decompress failed").unwrap()
+                            });
+                            jsapi::JS_ReportErrorASCII(cx, c"%s".as_ptr(), c_err.as_ptr());
+                            return false;
+                        }
                     }
                 }
             }
@@ -1793,6 +1824,14 @@ unsafe extern "C" fn native_zlib_gunzip(
     }
     set_string_rval(cx, vp, "");
     true
+}
+
+unsafe extern "C" fn native_zlib_gunzip(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    native_zlib_decompress_impl(cx, argc, vp, true)
 }
 
 unsafe extern "C" fn native_zlib_deflate(
@@ -1826,25 +1865,7 @@ unsafe extern "C" fn native_zlib_inflate(
     argc: std::os::raw::c_uint,
     vp: *mut JSVal,
 ) -> bool {
-    let args = JS_CallArgsFromVp(argc, vp);
-    if args.argc_ >= 1 {
-        let arg = *args.argv_.add(0);
-        if arg.is_string() {
-            if let Some(cx_non_null) = NonNull::new(cx) {
-                let cx_wrapped = JSContext::from_ptr(cx_non_null);
-                let hex_in = jsstr_to_string(&cx_wrapped, NonNull::new(arg.to_string()).unwrap());
-                if let Some(bytes) = zlib::hex_to_bytes(&hex_in) {
-                    if let Ok(decompressed) = zlib::deflate_decompress(&bytes) {
-                        let hex_out = zlib::bytes_to_hex(&decompressed);
-                        set_string_rval(cx, vp, &hex_out);
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-    set_string_rval(cx, vp, "");
-    true
+    native_zlib_decompress_impl(cx, argc, vp, false)
 }
 
 unsafe extern "C" fn native_net_server_listen(
@@ -2916,9 +2937,9 @@ impl Runtime {
                     ("__kod_ws_poll_events", native_ws_poll_events, 0),
                     ("__kod_tuner_get_metrics", native_tuner_get_metrics, 0),
                     ("__kod_zlib_gzip", native_zlib_gzip, 1),
-                    ("__kod_zlib_gunzip", native_zlib_gunzip, 1),
+                    ("__kod_zlib_gunzip", native_zlib_gunzip, 2),
                     ("__kod_zlib_deflate", native_zlib_deflate, 1),
-                    ("__kod_zlib_inflate", native_zlib_inflate, 1),
+                    ("__kod_zlib_inflate", native_zlib_inflate, 2),
                     ("__kod_net_server_listen", native_net_server_listen, 2),
                     ("__kod_net_server_close", native_net_server_close, 1),
                     ("__kod_net_connect", native_net_connect, 2),

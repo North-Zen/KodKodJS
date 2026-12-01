@@ -17,9 +17,10 @@ function gzipSync(buf) {
   return Buffer.from(outHex, 'hex');
 }
 
-function gunzipSync(buf) {
+function gunzipSync(buf, options) {
   const inHex = toHex(buf);
-  const outHex = typeof __kod_zlib_gunzip === 'function' ? __kod_zlib_gunzip(inHex) : '';
+  const maxOut = options && Number.isFinite(options.maxOutputLength) ? Number(options.maxOutputLength) : 0;
+  const outHex = typeof __kod_zlib_gunzip === 'function' ? __kod_zlib_gunzip(inHex, maxOut) : '';
   return Buffer.from(outHex, 'hex');
 }
 
@@ -29,9 +30,10 @@ function deflateSync(buf) {
   return Buffer.from(outHex, 'hex');
 }
 
-function inflateSync(buf) {
+function inflateSync(buf, options) {
   const inHex = toHex(buf);
-  const outHex = typeof __kod_zlib_inflate === 'function' ? __kod_zlib_inflate(inHex) : '';
+  const maxOut = options && Number.isFinite(options.maxOutputLength) ? Number(options.maxOutputLength) : 0;
+  const outHex = typeof __kod_zlib_inflate === 'function' ? __kod_zlib_inflate(inHex, maxOut) : '';
   return Buffer.from(outHex, 'hex');
 }
 

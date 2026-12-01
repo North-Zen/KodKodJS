@@ -301,19 +301,49 @@ async fn send_http_error<S: AsyncWriteExt + Unpin>(socket: &mut S, status: u16, 
     let _ = socket.shutdown().await;
 }
 
+const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
+const DEFAULT_MAX_CLIENT_RESPONSE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+
 async fn handle_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     server_id: u64,
     socket: &mut S,
     peer_addr: Option<SocketAddr>,
 ) {
-    handle_connection_with_limit(server_id, socket, peer_addr, configured_max_body_bytes()).await;
+    handle_connection_with_limits(
+        server_id,
+        socket,
+        peer_addr,
+        configured_max_body_bytes(),
+        DEFAULT_HEADER_TIMEOUT,
+    )
+    .await;
 }
 
+#[cfg(test)]
 async fn handle_connection_with_limit<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     server_id: u64,
     socket: &mut S,
     peer_addr: Option<SocketAddr>,
     max_body_bytes: usize,
+) {
+    handle_connection_with_limits(
+        server_id,
+        socket,
+        peer_addr,
+        max_body_bytes,
+        DEFAULT_HEADER_TIMEOUT,
+    )
+    .await;
+}
+
+async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    server_id: u64,
+    socket: &mut S,
+    peer_addr: Option<SocketAddr>,
+    max_body_bytes: usize,
+    header_timeout: Duration,
 ) {
     SUPERVISOR.record_request_start();
     let _guard = RequestGuard;
@@ -322,7 +352,12 @@ async fn handle_connection_with_limit<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let metrics = SUPERVISOR.metrics();
     if LOAD_SHEDDER.should_shed(Duration::from_secs_f64(metrics.event_loop_lag_ms / 1000.0)) {
         SUPERVISOR.record_request_shed();
-        let wire = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 43\r\n\r\nService Overloaded (KodKodJS Load Shedding)\n";
+        let body = "Service Overloaded (KodKodJS Load Shedding)\n";
+        let wire = format!(
+            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            body
+        );
         let _ = socket.write_all(wire.as_bytes()).await;
         let _ = socket.flush().await;
         return;
@@ -332,23 +367,42 @@ async fn handle_connection_with_limit<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let mut total_read = 0;
     let mut header_end = None;
 
-    while total_read < buf.len() {
-        match socket.read(&mut buf[total_read..]).await {
-            Ok(0) => return,
-            Ok(n) => {
-                total_read += n;
-                if let Some(pos) = find_header_end(&buf[..total_read]) {
-                    header_end = Some(pos);
-                    break;
+    let header_read_res = tokio::time::timeout(header_timeout, async {
+        while total_read < buf.len() {
+            match socket.read(&mut buf[total_read..]).await {
+                Ok(0) => return Ok(false),
+                Ok(n) => {
+                    total_read += n;
+                    if let Some(pos) = find_header_end(&buf[..total_read]) {
+                        header_end = Some(pos);
+                        return Ok(true);
+                    }
                 }
+                Err(_) => return Ok(false),
             }
-            Err(_) => return,
         }
+        Ok::<bool, ()>(true)
+    })
+    .await;
+
+    match header_read_res {
+        Err(_elapsed) => {
+            send_http_error(socket, 408, "Request Timeout").await;
+            return;
+        }
+        Ok(Ok(false)) => return,
+        Ok(Ok(true)) => {}
+        Ok(Err(_)) => return,
     }
 
     let (header_bytes_len, body_start_offset) = match header_end {
         Some(pair) => pair,
-        None => return,
+        None => {
+            if total_read >= buf.len() {
+                send_http_error(socket, 431, "Request Header Fields Too Large").await;
+            }
+            return;
+        }
     };
 
     let header_str = match std::str::from_utf8(&buf[..header_bytes_len]) {
@@ -402,14 +456,25 @@ async fn handle_connection_with_limit<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         body_bytes.truncate(content_length);
     }
 
-    while body_bytes.len() < content_length {
-        let remaining = content_length - body_bytes.len();
-        let mut chunk = [0u8; 8192];
-        let to_read = remaining.min(chunk.len());
-        match socket.read(&mut chunk[..to_read]).await {
-            Ok(0) | Err(_) => return,
-            Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
+    let body_read_res = tokio::time::timeout(DEFAULT_BODY_READ_TIMEOUT, async {
+        while body_bytes.len() < content_length {
+            let remaining = content_length - body_bytes.len();
+            let mut chunk = [0u8; 8192];
+            let to_read = remaining.min(chunk.len());
+            match socket.read(&mut chunk[..to_read]).await {
+                Ok(0) | Err(_) => return Ok::<(), ()>(()),
+                Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
+            }
         }
+        Ok(())
+    })
+    .await;
+    if body_read_res.is_err() {
+        send_http_error(socket, 408, "Request Timeout").await;
+        return;
+    }
+    if body_bytes.len() < content_length {
+        return;
     }
 
     let body = String::from_utf8_lossy(&body_bytes).to_string();
@@ -795,6 +860,30 @@ async fn perform_http_exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     custom_headers: &HashMap<String, String>,
     body: &Option<String>,
 ) -> Result<HttpClientBytesResponse, String> {
+    perform_http_exchange_with_limits(
+        socket,
+        method,
+        host,
+        path,
+        custom_headers,
+        body,
+        DEFAULT_MAX_CLIENT_RESPONSE_BYTES,
+        DEFAULT_CLIENT_READ_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn perform_http_exchange_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    socket: &mut S,
+    method: &str,
+    host: &str,
+    path: &str,
+    custom_headers: &HashMap<String, String>,
+    body: &Option<String>,
+    max_resp_bytes: usize,
+    read_timeout: Duration,
+) -> Result<HttpClientBytesResponse, String> {
     if !is_valid_http_token(method) {
         return Err(format!(
             "ERR_INVALID_CHAR: Invalid HTTP method '{}'",
@@ -859,18 +948,38 @@ async fn perform_http_exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0u8; 4096];
-    loop {
-        match socket.read(&mut tmp).await {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(e)
-                if e.kind() == std::io::ErrorKind::UnexpectedEof
-                    && find_header_end(&buf).is_some() =>
-            {
-                break;
+    let read_res = tokio::time::timeout(read_timeout, async {
+        loop {
+            match socket.read(&mut tmp).await {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    let next_len = buf
+                        .len()
+                        .checked_add(n)
+                        .ok_or_else(|| "HTTP response size overflow".to_string())?;
+                    if next_len > max_resp_bytes {
+                        return Err(format!(
+                            "HTTP response exceeds maximum allowed size ({} bytes)",
+                            max_resp_bytes
+                        ));
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::UnexpectedEof
+                        && find_header_end(&buf).is_some() =>
+                {
+                    break Ok(());
+                }
+                Err(e) => break Err(format!("Read error: {}", e)),
             }
-            Err(e) => return Err(format!("Read error: {}", e)),
         }
+    })
+    .await;
+    match read_res {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(e),
+        Err(_) => return Err("HTTP client response read timed out".to_string()),
     }
 
     let (header_len, body_start) = find_header_end(&buf)
@@ -1418,5 +1527,75 @@ mod tests {
             .execute_script(script, "test_peer_addr.js")
             .expect("script should execute");
         assert!(matches!(out, crate::JsResult::Boolean(true)));
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_headers_with_431() {
+        let mut req = b"GET / HTTP/1.1\r\nHost: localhost\r\nX-Huge: ".to_vec();
+        req.extend(std::iter::repeat_n(b'a', 9000));
+        req.extend_from_slice(b"\r\n\r\n");
+        let resp = run_raw_request(&req).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 431"),
+            "expected 431 Request Header Fields Too Large, got: {:?}",
+            resp
+        );
+    }
+
+    #[tokio::test]
+    async fn slowloris_header_timeout_returns_408() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            handle_connection_with_limits(
+                999_996,
+                &mut server,
+                None,
+                DEFAULT_MAX_BODY_BYTES,
+                Duration::from_millis(50),
+            )
+            .await;
+        });
+        // Send partial header without CRLFCRLF and leave socket open
+        client
+            .write_all(b"GET / HTTP/1.1\r\nHost: slow")
+            .await
+            .unwrap();
+        let mut resp_buf = Vec::new();
+        client.read_to_end(&mut resp_buf).await.unwrap();
+        server_task.await.unwrap();
+        let resp = String::from_utf8_lossy(&resp_buf);
+        assert!(
+            resp.starts_with("HTTP/1.1 408"),
+            "expected 408, got: {:?}",
+            resp
+        );
+    }
+
+    #[tokio::test]
+    async fn client_rejects_oversized_response_beyond_limit() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = [0u8; 512];
+            let _ = server.read(&mut req_buf).await;
+            let _ = server
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n")
+                .await;
+            let _ = server.write_all(&[b'x'; 100]).await;
+            let _ = server.shutdown().await;
+        });
+        let res = perform_http_exchange_with_limits(
+            &mut client,
+            "GET",
+            "localhost",
+            "/",
+            &HashMap::new(),
+            &None,
+            64,
+            Duration::from_secs(2),
+        )
+        .await;
+        server_task.await.unwrap();
+        assert!(res.is_err());
+        assert!(res.unwrap_err().contains("maximum allowed size"));
     }
 }

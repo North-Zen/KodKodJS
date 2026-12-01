@@ -113,11 +113,32 @@ fn is_hop_by_hop_header(name_lower: &str) -> bool {
     )
 }
 
+const DEFAULT_MAX_H2_STREAM_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+const H2_INITIAL_WINDOW_SIZE: u32 = 256 * 1024; // 256 KiB
+const H2_MAX_CONCURRENT_STREAMS: u32 = 256;
+
 async fn handle_h2_server_stream(
     server_id: u64,
     is_secure: bool,
     request: http::Request<h2::RecvStream>,
+    respond: h2::server::SendResponse<Bytes>,
+) {
+    handle_h2_server_stream_with_limit(
+        server_id,
+        is_secure,
+        request,
+        respond,
+        DEFAULT_MAX_H2_STREAM_BODY_BYTES,
+    )
+    .await;
+}
+
+async fn handle_h2_server_stream_with_limit(
+    server_id: u64,
+    is_secure: bool,
+    request: http::Request<h2::RecvStream>,
     mut respond: h2::server::SendResponse<Bytes>,
+    max_stream_bytes: usize,
 ) {
     let (parts, mut body) = request.into_parts();
     let mut body_bytes = Vec::new();
@@ -125,10 +146,31 @@ async fn handle_h2_server_stream(
         match chunk_res {
             Ok(chunk) => {
                 let len = chunk.len();
+                let next_len = match body_bytes.len().checked_add(len) {
+                    Some(n) => n,
+                    None => {
+                        if let Ok(resp) = http::Response::builder()
+                            .status(http::StatusCode::PAYLOAD_TOO_LARGE)
+                            .body(())
+                        {
+                            let _ = respond.send_response(resp, true);
+                        }
+                        return;
+                    }
+                };
+                if next_len > max_stream_bytes {
+                    if let Ok(resp) = http::Response::builder()
+                        .status(http::StatusCode::PAYLOAD_TOO_LARGE)
+                        .body(())
+                    {
+                        let _ = respond.send_response(resp, true);
+                    }
+                    return;
+                }
                 body_bytes.extend_from_slice(&chunk);
                 let _ = body.flow_control().release_capacity(len);
             }
-            Err(_) => break,
+            Err(_) => return,
         }
     }
 
@@ -203,7 +245,11 @@ async fn handle_h2_server_conn<IO>(io: IO, server_id: u64, is_secure: bool)
 where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let mut conn = match h2::server::handshake(io).await {
+    let mut builder = h2::server::Builder::new();
+    builder
+        .initial_window_size(H2_INITIAL_WINDOW_SIZE)
+        .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
+    let mut conn = match builder.handshake(io).await {
         Ok(c) => c,
         Err(e) => {
             tracing::debug!("h2 server handshake failed: {}", e);
@@ -407,7 +453,11 @@ async fn run_client_session<IO>(
 ) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (send_request, conn) = match h2::client::handshake(io).await {
+    let mut client_builder = h2::client::Builder::new();
+    client_builder
+        .initial_window_size(H2_INITIAL_WINDOW_SIZE)
+        .max_concurrent_streams(H2_MAX_CONCURRENT_STREAMS);
+    let (send_request, conn) = match client_builder.handshake(io).await {
         Ok(pair) => pair,
         Err(e) => {
             push_client_event(H2ClientEvent::SessionError {
@@ -542,10 +592,25 @@ async fn run_client_session<IO>(
                     });
 
                     let mut recv_body = resp.into_body();
+                    let mut total_recv: usize = 0;
                     while let Some(chunk_res) = recv_body.data().await {
                         match chunk_res {
                             Ok(chunk) => {
                                 let len = chunk.len();
+                                total_recv = match total_recv.checked_add(len) {
+                                    Some(n) if n <= DEFAULT_MAX_H2_STREAM_BODY_BYTES => n,
+                                    _ => {
+                                        push_client_event(H2ClientEvent::StreamError {
+                                            session_id,
+                                            stream_id,
+                                            error: format!(
+                                                "h2 response stream exceeds maximum size ({} bytes)",
+                                                DEFAULT_MAX_H2_STREAM_BODY_BYTES
+                                            ),
+                                        });
+                                        return;
+                                    }
+                                };
                                 push_client_event(H2ClientEvent::Data {
                                     session_id,
                                     stream_id,
@@ -682,5 +747,58 @@ pub fn poll_client_events() -> String {
     } else {
         let drained: Vec<H2ClientEvent> = q.drain(..).collect();
         serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn h2_server_stream_rejects_oversized_body_with_413() {
+        let (client_io, server_io) = tokio::io::duplex(65536);
+
+        let srv_task = tokio::spawn(async move {
+            let mut builder = h2::server::Builder::new();
+            builder.initial_window_size(H2_INITIAL_WINDOW_SIZE);
+            let mut conn = builder.handshake(server_io).await.unwrap();
+            while let Some(res) = conn.accept().await {
+                if let Ok((req, resp)) = res {
+                    tokio::spawn(handle_h2_server_stream_with_limit(
+                        999_888, false, req, resp, 64,
+                    ));
+                }
+            }
+        });
+
+        let (mut send_req, conn) = h2::client::handshake(client_io).await.unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = http::Request::builder()
+            .method("POST")
+            .uri("http://localhost/upload")
+            .body(())
+            .unwrap();
+        let (resp_fut, mut send_stream) = send_req.send_request(req, false).unwrap();
+        send_stream
+            .send_data(Bytes::from(vec![b'a'; 128]), true)
+            .unwrap();
+
+        let resp = resp_fut.await.unwrap();
+        assert_eq!(resp.status(), http::StatusCode::PAYLOAD_TOO_LARGE);
+        drop(send_stream);
+        drop(send_req);
+        conn_task.abort();
+        srv_task.abort();
+
+        // Ensure rejected request was NOT queued for JS
+        let queued = H2_SERVER_REQUESTS
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.server_id == 999_888);
+        assert!(!queued);
     }
 }
