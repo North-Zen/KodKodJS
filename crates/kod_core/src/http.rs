@@ -236,11 +236,47 @@ fn find_header_end(bytes: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+const DEFAULT_MAX_BODY_BYTES: usize = 16 * 1024 * 1024; // 16 MiB
+
+fn configured_max_body_bytes() -> usize {
+    std::env::var("KOD_HTTP_MAX_BODY_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_BODY_BYTES)
+}
+
+struct RequestGuard;
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        SUPERVISOR.record_request_end();
+    }
+}
+
+async fn send_http_error<S: AsyncWriteExt + Unpin>(socket: &mut S, status: u16, reason: &str) {
+    let wire = format!(
+        "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        status, reason
+    );
+    let _ = socket.write_all(wire.as_bytes()).await;
+    let _ = socket.flush().await;
+    let _ = socket.shutdown().await;
+}
+
 async fn handle_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     server_id: u64,
     socket: &mut S,
 ) {
+    handle_connection_with_limit(server_id, socket, configured_max_body_bytes()).await;
+}
+
+async fn handle_connection_with_limit<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    server_id: u64,
+    socket: &mut S,
+    max_body_bytes: usize,
+) {
     SUPERVISOR.record_request_start();
+    let _guard = RequestGuard;
 
     // Check load shedder against current moving average lag
     let metrics = SUPERVISOR.metrics();
@@ -249,7 +285,6 @@ async fn handle_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         let wire = "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: 43\r\n\r\nService Overloaded (KodKodJS Load Shedding)\n";
         let _ = socket.write_all(wire.as_bytes()).await;
         let _ = socket.flush().await;
-        SUPERVISOR.record_request_end();
         return;
     }
 
@@ -259,10 +294,7 @@ async fn handle_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 
     while total_read < buf.len() {
         match socket.read(&mut buf[total_read..]).await {
-            Ok(0) => {
-                SUPERVISOR.record_request_end();
-                return;
-            }
+            Ok(0) => return,
             Ok(n) => {
                 total_read += n;
                 if let Some(pos) = find_header_end(&buf[..total_read]) {
@@ -270,36 +302,24 @@ async fn handle_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                     break;
                 }
             }
-            Err(_) => {
-                SUPERVISOR.record_request_end();
-                return;
-            }
+            Err(_) => return,
         }
     }
 
     let (header_bytes_len, body_start_offset) = match header_end {
         Some(pair) => pair,
-        None => {
-            SUPERVISOR.record_request_end();
-            return;
-        }
+        None => return,
     };
 
     let header_str = match std::str::from_utf8(&buf[..header_bytes_len]) {
         Ok(s) => s,
-        Err(_) => {
-            SUPERVISOR.record_request_end();
-            return;
-        }
+        Err(_) => return,
     };
 
     let mut lines = header_str.lines();
     let req_line = match lines.next() {
         Some(l) => l,
-        None => {
-            SUPERVISOR.record_request_end();
-            return;
-        }
+        None => return,
     };
 
     let mut parts = req_line.split_whitespace();
@@ -307,29 +327,48 @@ async fn handle_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let url = parts.next().unwrap_or("/").to_string();
 
     let mut headers = HashMap::new();
-    let mut content_length: usize = 0;
+    let mut seen_content_length: Option<usize> = None;
 
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_lowercase();
             let val = v.trim().to_string();
             if key == "content-length" {
-                if let Ok(len) = val.parse::<usize>() {
-                    content_length = len;
+                if seen_content_length.is_some() {
+                    send_http_error(socket, 400, "Bad Request").await;
+                    return;
                 }
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    send_http_error(socket, 400, "Bad Request").await;
+                    return;
+                }
+                let Ok(len) = val.parse::<usize>() else {
+                    send_http_error(socket, 413, "Payload Too Large").await;
+                    return;
+                };
+                if len > max_body_bytes {
+                    send_http_error(socket, 413, "Payload Too Large").await;
+                    return;
+                }
+                seen_content_length = Some(len);
             }
             headers.insert(key, val);
         }
     }
 
-    let already_read_body = total_read.saturating_sub(body_start_offset);
+    let content_length = seen_content_length.unwrap_or(0);
     let mut body_bytes = buf[body_start_offset..total_read].to_vec();
+    if body_bytes.len() > content_length {
+        body_bytes.truncate(content_length);
+    }
 
-    if content_length > already_read_body {
-        let remaining = content_length - already_read_body;
-        let mut extra = vec![0u8; remaining];
-        if socket.read_exact(&mut extra).await.is_ok() {
-            body_bytes.extend(extra);
+    while body_bytes.len() < content_length {
+        let remaining = content_length - body_bytes.len();
+        let mut chunk = [0u8; 8192];
+        let to_read = remaining.min(chunk.len());
+        match socket.read(&mut chunk[..to_read]).await {
+            Ok(0) | Err(_) => return,
+            Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
         }
     }
 
@@ -395,8 +434,6 @@ async fn handle_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         let _ = socket.flush().await;
         let _ = socket.shutdown().await;
     }
-
-    SUPERVISOR.record_request_end();
 }
 
 pub fn poll_requests() -> String {
@@ -722,4 +759,120 @@ pub fn poll_client_responses() -> String {
 
 pub fn has_active_client_requests() -> bool {
     ACTIVE_CLIENT_REQUESTS.load(Ordering::SeqCst) > 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn run_raw_request(raw_req: &[u8]) -> String {
+        let (mut client, mut server) = tokio::io::duplex(65536);
+        let req_bytes = raw_req.to_vec();
+        let server_task = tokio::spawn(async move {
+            handle_connection(999_999, &mut server).await;
+        });
+        client.write_all(&req_bytes).await.unwrap();
+        client.shutdown().await.unwrap();
+        let mut resp_buf = Vec::new();
+        let _ = tokio::time::timeout(
+            Duration::from_millis(200),
+            client.read_to_end(&mut resp_buf),
+        )
+        .await;
+        server_task.abort();
+        // Clean up any leaked test entries if handle_connection accepted the request
+        INCOMING_REQUESTS
+            .lock()
+            .unwrap()
+            .retain(|r| r.server_id != 999_999);
+        String::from_utf8_lossy(&resp_buf).into_owned()
+    }
+
+    #[tokio::test]
+    async fn rejects_oversized_content_length_with_413() {
+        let req = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 16777217\r\n\r\n";
+        let resp = run_raw_request(req).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 413"),
+            "expected 413 Payload Too Large, got: {:?}",
+            resp
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_duplicate_content_length_with_400() {
+        let req = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello";
+        let resp = run_raw_request(req).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "expected 400 Bad Request, got: {:?}",
+            resp
+        );
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_content_length_with_400() {
+        for bad in [b"abc".as_slice(), b"-1".as_slice(), b"".as_slice()] {
+            let mut req = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: ".to_vec();
+            req.extend_from_slice(bad);
+            req.extend_from_slice(b"\r\n\r\n");
+            let resp = run_raw_request(&req).await;
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "expected 400 Bad Request for {:?}, got: {:?}",
+                String::from_utf8_lossy(bad),
+                resp
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn enforces_custom_body_limit_and_accepts_valid_body() {
+        let (mut client, mut server) = tokio::io::duplex(65536);
+        let server_task = tokio::spawn(async move {
+            handle_connection_with_limit(999_998, &mut server, 4).await;
+        });
+        client
+            .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let mut resp_buf = Vec::new();
+        client.read_to_end(&mut resp_buf).await.unwrap();
+        server_task.await.unwrap();
+        let resp = String::from_utf8_lossy(&resp_buf);
+        assert!(resp.starts_with("HTTP/1.1 413"), "got: {:?}", resp);
+
+        let (mut client2, mut server2) = tokio::io::duplex(65536);
+        let server_task2 = tokio::spawn(async move {
+            handle_connection_with_limit(999_997, &mut server2, 16).await;
+        });
+        client2
+            .write_all(b"POST /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello")
+            .await
+            .unwrap();
+        client2.shutdown().await.unwrap();
+
+        let mut matched_id = None;
+        for _ in 0..20 {
+            {
+                let mut reqs = INCOMING_REQUESTS.lock().unwrap();
+                if let Some(pos) = reqs.iter().position(|r| r.server_id == 999_997) {
+                    let item = reqs.remove(pos);
+                    assert_eq!(item.body, "hello");
+                    matched_id = Some(item.id);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let req_id = matched_id.expect("request should have been queued");
+        assert!(send_response(req_id, 200, HashMap::new(), "ok".to_string()));
+
+        let mut resp_buf2 = Vec::new();
+        client2.read_to_end(&mut resp_buf2).await.unwrap();
+        server_task2.await.unwrap();
+        let resp2 = String::from_utf8_lossy(&resp_buf2);
+        assert!(resp2.starts_with("HTTP/1.1 200 OK"), "got: {:?}", resp2);
+    }
 }

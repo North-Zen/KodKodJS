@@ -89,7 +89,7 @@ Tetapi:
 
 Setiap task: test reproduksi dulu, lalu fix.
 
-- [ ] **2.1 [CRITICAL] DoS `Content-Length`** — `http.rs:316-331`: batasi body (mis. default 16 MiB, configurable), tolak dengan 413; tolak `Content-Length` ganda/invalid dengan 400.
+- [x] **2.1 [CRITICAL] DoS `Content-Length`** — `http.rs:316-331`: batasi body (mis. default 16 MiB, configurable), tolak dengan 413; tolak `Content-Length` ganda/invalid dengan 400.
 - [ ] **2.2 [CRITICAL] N-API type confusion** — `napi.rs:2911-2917, 2945-2957, 955-961, 518-532`: ID native disimpan sebagai properti JS biasa (writable, configurable, terbaca lewat prototype chain). Pindahkan ke **reserved slot** / `JS_SetPrivate`-equivalent / WeakMap internal yang tidak bisa diakses JS.
   **AC:** test: `Object.create(wrapped)` dan menyalin `__kod_napi_wrap_id` tidak menghasilkan pointer native milik objek lain.
 - [ ] **2.3 Overflow chunked decoding** — `http.rs:654-675`: `checked_add`, batas ukuran chunk, error bukan panic; pastikan `ACTIVE_CLIENT_REQUESTS` selalu dikurangi (guard/`Drop`).
