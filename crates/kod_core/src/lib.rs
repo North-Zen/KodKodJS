@@ -5,12 +5,13 @@
 
 use mozjs::context::JSContext;
 use mozjs::conversions::{jsstr_to_string, ToJSValConvertible};
+use mozjs::gc::RootedTraceableBox;
 use mozjs::glue::{CreateJobQueue, DeleteJobQueue, JobQueueTraps, RustJobQueue};
 use mozjs::jsapi::{
-    self, CurrentGlobalOrNull, GetExecutionGlobalFromJSMicroTask, JSTracer, JS_CallArgsFromVp,
-    JS_ClearPendingException, JS_GetProperty, JS_NewGlobalObject, JS_SetProperty,
-    MaybeGetHostDefinedDataFromJSMicroTask, MutableHandleObject, OnNewGlobalHookOption,
-    ToMaybeWrappedJSMicroTask,
+    self, CurrentGlobalOrNull, GetExecutionGlobalFromJSMicroTask, HandleValueArray, Heap, JSTracer,
+    JS_CallArgsFromVp, JS_ClearPendingException, JS_GetFunctionObject, JS_GetProperty,
+    JS_NewGlobalObject, JS_SetProperty, MaybeGetHostDefinedDataFromJSMicroTask,
+    MutableHandleObject, OnNewGlobalHookOption, ToMaybeWrappedJSMicroTask,
 };
 use mozjs::jsval::{
     BooleanValue, DoubleValue, Int32Value, JSVal, NullValue, ObjectValue, UndefinedValue,
@@ -18,13 +19,15 @@ use mozjs::jsval::{
 use mozjs::realm::AutoRealm;
 use mozjs::rooted;
 use mozjs::rust::wrappers2::{
-    HasAnyMicroTasks, JS_DefineFunction, JS_DequeueNextMicroTask, JS_GetPendingException,
-    JS_IsExceptionPending, JobQueueIsEmpty, RunJSMicroTask, RunJobs, SetJobQueue, ToStringSlow,
+    Call, HasAnyMicroTasks, JS_DefineFunction, JS_DequeueNextMicroTask, JS_GetPendingException,
+    JS_IsExceptionPending, JobQueueIsEmpty, NewFunctionWithReserved, RunJSMicroTask, RunJobs,
+    SetJobQueue, ToStringSlow,
 };
 use mozjs::rust::{
     evaluate_script, CompileOptionsWrapper, JSEngine, RealmOptions, Runtime as MozRuntime,
     SIMPLE_GLOBAL_CLASS,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::mem::ManuallyDrop;
@@ -232,7 +235,24 @@ unsafe extern "C" fn jq_run_jobs(raw_cx: *mut jsapi::JSContext) {
         }
 
         if !RunJSMicroTask(&mut realm, job.handle()) {
-            JS_ClearPendingException(raw_cx);
+            let err_msg = if JS_IsExceptionPending(&realm) {
+                rooted!(in(raw_cx) let mut exc = UndefinedValue());
+                let got = JS_GetPendingException(&mut realm, exc.handle_mut());
+                JS_ClearPendingException(raw_cx);
+                if got {
+                    format_js_value_as_error(&mut realm, exc.get())
+                } else {
+                    "Unhandled exception in microtask".to_string()
+                }
+            } else {
+                "Unhandled exception in microtask".to_string()
+            };
+            PENDING_MICROTASK_ERROR.with(|slot| {
+                let mut slot = slot.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(err_msg);
+                }
+            });
         }
 
         if need_als_swap {
@@ -357,6 +377,200 @@ unsafe fn take_and_format_pending_exception(
         return Some("Uncaught JavaScript exception".to_string());
     }
     Some(format_js_value_as_error(realm_cx, exc.get()))
+}
+
+struct TrackedRejection {
+    id: u64,
+    promise: RootedTraceableBox<Heap<*mut jsapi::JSObject>>,
+}
+
+thread_local! {
+    static PENDING_MICROTASK_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    static UNHANDLED_REJECTIONS: RefCell<Vec<TrackedRejection>> = const { RefCell::new(Vec::new()) };
+    static EXTRACTED_REJECTION_STATE: RefCell<(Option<String>, bool)> = const { RefCell::new((None, false)) };
+}
+
+struct PromiseTrackerGuard(*mut jsapi::JSContext);
+
+impl Drop for PromiseTrackerGuard {
+    fn drop(&mut self) {
+        unsafe {
+            jsapi::JS::SetPromiseRejectionTrackerCallback(self.0, None, ptr::null_mut());
+        }
+        PENDING_MICROTASK_ERROR.with(|s| *s.borrow_mut() = None);
+        UNHANDLED_REJECTIONS.with(|u| u.borrow_mut().clear());
+        EXTRACTED_REJECTION_STATE.with(|e| *e.borrow_mut() = (None, false));
+    }
+}
+
+unsafe extern "C" fn promise_rejection_tracker(
+    _cx: *mut jsapi::JSContext,
+    _muted_errors: bool,
+    promise: jsapi::HandleObject,
+    state: jsapi::JS::PromiseRejectionHandlingState,
+    _data: *mut std::ffi::c_void,
+) {
+    let id = jsapi::JS::GetPromiseID(promise);
+    match state {
+        jsapi::JS::PromiseRejectionHandlingState::Unhandled => {
+            UNHANDLED_REJECTIONS.with(|list| {
+                let mut list = list.borrow_mut();
+                if !list.iter().any(|entry| entry.id == id) {
+                    list.push(TrackedRejection {
+                        id,
+                        promise: RootedTraceableBox::from_box(Heap::boxed(promise.get())),
+                    });
+                }
+            });
+        }
+        jsapi::JS::PromiseRejectionHandlingState::Handled => {
+            UNHANDLED_REJECTIONS.with(|list| {
+                list.borrow_mut().retain(|entry| entry.id != id);
+            });
+        }
+    }
+}
+
+unsafe extern "C" fn native_capture_rejection(
+    raw_cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let Some(cx_ptr) = NonNull::new(raw_cx) else {
+        *vp = UndefinedValue();
+        return true;
+    };
+    let mut cx = JSContext::from_ptr(cx_ptr);
+    let args = JS_CallArgsFromVp(argc, vp);
+    let reason_val = if args.argc_ > 0 {
+        *args.get(0)
+    } else {
+        UndefinedValue()
+    };
+    let reason_str = format_js_value_as_error(&mut cx, reason_val);
+
+    rooted!(in(raw_cx) let callee = args.callee());
+    let mut promise_val = UndefinedValue();
+    if jsapi::js::FunctionHasNativeReserved(callee.get()) {
+        promise_val = *jsapi::js::GetFunctionNativeReserved(callee.get(), 0);
+    }
+
+    let raw_global = CurrentGlobalOrNull(raw_cx);
+    if !raw_global.is_null() {
+        rooted!(in(raw_cx) let global = raw_global);
+        rooted!(in(raw_cx) let mut dispatch_fn = UndefinedValue());
+        if JS_GetProperty(
+            raw_cx,
+            global.handle().into(),
+            c"__kod_dispatch_unhandled_rejection".as_ptr(),
+            dispatch_fn.handle_mut().into(),
+        ) && dispatch_fn.get().is_object()
+        {
+            rooted!(in(raw_cx) let reason_root = reason_val);
+            rooted!(in(raw_cx) let promise_root = promise_val);
+            let args_arr = [reason_root.get(), promise_root.get()];
+            let args_handle = HandleValueArray {
+                length_: 2,
+                elements_: args_arr.as_ptr() as *mut JSVal,
+            };
+            rooted!(in(raw_cx) let global_val = ObjectValue(global.get()));
+            rooted!(in(raw_cx) let mut ret_val = UndefinedValue());
+            let ok = Call(
+                &mut cx,
+                global_val.handle(),
+                dispatch_fn.handle(),
+                &args_handle,
+                ret_val.handle_mut(),
+            );
+            if !ok {
+                let err_detail = take_and_format_pending_exception(&mut cx, global.handle())
+                    .unwrap_or_else(|| reason_str.clone());
+                EXTRACTED_REJECTION_STATE.with(|s| {
+                    *s.borrow_mut() = (Some(err_detail), false);
+                });
+                *vp = UndefinedValue();
+                return true;
+            }
+            if ret_val.get().is_boolean() && ret_val.get().to_boolean() {
+                EXTRACTED_REJECTION_STATE.with(|s| {
+                    *s.borrow_mut() = (None, true);
+                });
+                *vp = UndefinedValue();
+                return true;
+            }
+        } else {
+            JS_ClearPendingException(raw_cx);
+        }
+    }
+
+    EXTRACTED_REJECTION_STATE.with(|s| {
+        *s.borrow_mut() = (Some(reason_str), false);
+    });
+    *vp = UndefinedValue();
+    true
+}
+
+unsafe fn check_microtask_and_rejections(
+    cx: &mut JSContext,
+    global: mozjs::gc::HandleObject,
+) -> Result<(), CoreError> {
+    if let Some(msg) = PENDING_MICROTASK_ERROR.with(|s| s.borrow_mut().take()) {
+        eprintln!("{}", msg);
+        return Err(CoreError::ExecutionFailed(msg));
+    }
+
+    let pending: Vec<TrackedRejection> =
+        UNHANDLED_REJECTIONS.with(|list| std::mem::take(&mut *list.borrow_mut()));
+    if pending.is_empty() {
+        return Ok(());
+    }
+
+    let raw_cx = cx.raw_cx();
+    for entry in pending {
+        EXTRACTED_REJECTION_STATE.with(|s| *s.borrow_mut() = (None, false));
+        {
+            let mut realm = AutoRealm::new_from_handle(cx, global);
+            let realm_cx = &mut *realm;
+            rooted!(in(raw_cx) let promise_obj = entry.promise.get());
+            let fun = NewFunctionWithReserved(
+                realm_cx,
+                Some(native_capture_rejection),
+                1,
+                0,
+                c"captureRejection".as_ptr(),
+            );
+            rooted!(in(raw_cx) let null_obj = ptr::null_mut::<jsapi::JSObject>());
+            rooted!(in(raw_cx) let reject_fn = if fun.is_null() {
+                ptr::null_mut::<jsapi::JSObject>()
+            } else {
+                JS_GetFunctionObject(fun)
+            });
+            if !reject_fn.get().is_null() {
+                rooted!(in(raw_cx) let p_val = ObjectValue(promise_obj.get()));
+                jsapi::js::SetFunctionNativeReserved(reject_fn.get(), 0, &p_val.get());
+                let _ = jsapi::JS::AddPromiseReactions(
+                    raw_cx,
+                    promise_obj.handle().into(),
+                    null_obj.handle().into(),
+                    reject_fn.handle().into(),
+                );
+            }
+        }
+        RunJobs(cx);
+        if let Some(msg) = PENDING_MICROTASK_ERROR.with(|s| s.borrow_mut().take()) {
+            eprintln!("{}", msg);
+            return Err(CoreError::ExecutionFailed(msg));
+        }
+        let (reason_opt, handled) = EXTRACTED_REJECTION_STATE.with(|s| s.borrow_mut().clone());
+        if !handled {
+            let detail = reason_opt.unwrap_or_else(|| "Unhandled promise rejection".to_string());
+            let formatted = format!("UnhandledPromiseRejection: {}", detail);
+            eprintln!("{}", formatted);
+            return Err(CoreError::ExecutionFailed(formatted));
+        }
+    }
+
+    Ok(())
 }
 
 unsafe fn set_string_rval(cx: *mut jsapi::JSContext, vp: *mut JSVal, s: &str) {
@@ -3115,6 +3329,18 @@ impl Runtime {
                     globalThis.__kod_active_http_servers.delete(id);
                 }};
 
+                globalThis.__kod_dispatch_unhandled_rejection = (reason, promise) => {{
+                    if (
+                        globalThis.process &&
+                        typeof globalThis.process.listenerCount === 'function' &&
+                        globalThis.process.listenerCount('unhandledRejection') > 0
+                    ) {{
+                        globalThis.process.emit('unhandledRejection', reason, promise);
+                        return true;
+                    }}
+                    return false;
+                }};
+
                 const __alsBind = (fn) => (typeof globalThis.__kod_als_wrap === 'function' ? globalThis.__kod_als_wrap(fn) : fn);
 
                 globalThis.setTimeout = (callback, delay = 0, ...args) => {{
@@ -3673,6 +3899,13 @@ impl Runtime {
                 prelude_opts,
             );
 
+            let _promise_tracker_guard = PromiseTrackerGuard(raw_cx);
+            jsapi::JS::SetPromiseRejectionTrackerCallback(
+                raw_cx,
+                Some(promise_rejection_tracker),
+                ptr::null_mut(),
+            );
+
             let _esm_cache_guard = esm::EsmCacheGuard::new();
             let rt = jsapi::JS_GetRuntime(raw_cx);
             jsapi::SetModuleLoadHook(rt, Some(esm::module_load_hook));
@@ -3711,6 +3944,8 @@ impl Runtime {
                         return Err(CoreError::ExecutionFailed(detail));
                     }
                 }
+                RunJobs(cx);
+                check_microtask_and_rejections(cx, global.handle())?;
             } else {
                 let c_filename = CString::new(filename)
                     .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
@@ -3747,11 +3982,13 @@ impl Runtime {
                     eprintln!("{}", detail);
                     return Err(CoreError::ExecutionFailed(detail));
                 }
+                check_microtask_and_rejections(cx, global.handle())?;
             }
 
             // Drive Event Loop while there are active pending timers
             loop {
                 RunJobs(cx);
+                check_microtask_and_rejections(cx, global.handle())?;
                 rooted!(in(raw_cx) let mut step_rval = UndefinedValue());
                 let loop_name = CString::new("<loop>")
                     .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
@@ -3771,6 +4008,7 @@ impl Runtime {
                     return Err(CoreError::ExecutionFailed(detail));
                 }
                 RunJobs(cx);
+                check_microtask_and_rejections(cx, global.handle())?;
                 let tick_lag = tick_start.elapsed();
                 http::SUPERVISOR.record_tick(tick_lag);
 
@@ -3972,6 +4210,46 @@ mod tests {
                 "test_timer_uncaught_handler.js",
             )
             .expect("handled uncaughtException in timer should allow script to finish");
+        assert!(matches!(res, JsResult::Boolean(true)));
+    }
+
+    #[test]
+    fn unhandled_promise_rejection_fails_with_error() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let err = rt
+            .execute_script(
+                "Promise.reject(new Error('boom_unhandled_rejection'));",
+                "test_unhandled_rejection.js",
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("boom_unhandled_rejection"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn handled_promise_rejection_succeeds() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let res = rt
+            .execute_script(
+                "Promise.reject(new Error('caught_rejection')).catch(() => {}); module.exports = true;",
+                "test_handled_rejection.js",
+            )
+            .expect("handled promise rejection should not fail");
+        assert!(matches!(res, JsResult::Boolean(true)));
+    }
+
+    #[test]
+    fn process_unhandled_rejection_listener_handles_rejection() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let res = rt
+            .execute_script(
+                "let seen = ''; process.on('unhandledRejection', (err) => { seen = err.message; }); Promise.reject(new Error('event_handled')); setTimeout(() => { process.removeAllListeners('unhandledRejection'); if (seen !== 'event_handled') throw new Error('missing'); }, 15); module.exports = true;",
+                "test_unhandled_rejection_listener.js",
+            )
+            .expect("handled unhandledRejection event should not fail");
         assert!(matches!(res, JsResult::Boolean(true)));
     }
 }
