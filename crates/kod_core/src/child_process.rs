@@ -64,8 +64,7 @@ pub fn poll_child_events() -> String {
     }
 }
 
-#[cfg(windows)]
-fn should_use_windows_cmd(cmd: &str, opts: &serde_json::Value) -> bool {
+fn is_windows_batch_target(cmd: &str, opts: &serde_json::Value) -> bool {
     let lower = cmd.to_ascii_lowercase();
     if lower.ends_with(".cmd") || lower.ends_with(".bat") {
         return true;
@@ -95,39 +94,51 @@ fn should_use_windows_cmd(cmd: &str, opts: &serde_json::Value) -> bool {
     false
 }
 
-#[cfg(not(windows))]
-fn should_use_windows_cmd(_cmd: &str, _opts: &serde_json::Value) -> bool {
-    false
+fn build_command(
+    cmd: &str,
+    args: &[String],
+    opts: &serde_json::Value,
+) -> Result<Command, std::io::Error> {
+    build_command_for_platform(cmd, args, opts, cfg!(windows))
 }
 
-fn build_command(cmd: &str, args: &[String], opts: &serde_json::Value) -> Command {
+fn build_command_for_platform(
+    cmd: &str,
+    args: &[String],
+    opts: &serde_json::Value,
+    is_windows: bool,
+) -> Result<Command, std::io::Error> {
     let use_shell = match opts.get("shell") {
         Some(serde_json::Value::Bool(b)) => *b,
         Some(serde_json::Value::String(s)) => !s.is_empty(),
         _ => false,
     };
 
+    // CVE-2024-27980: On Windows, refuse executing .cmd/.bat targets when shell: false.
+    if !use_shell && is_windows && is_windows_batch_target(cmd, opts) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("EINVAL: spawn {} EINVAL", cmd),
+        ));
+    }
+
     let mut command = if use_shell {
         let shell_bin = opts
             .get("shell")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty())
-            .unwrap_or(if cfg!(windows) { "cmd" } else { "sh" });
+            .unwrap_or(if is_windows { "cmd" } else { "sh" });
         let full_cmd = if args.is_empty() {
             cmd.to_string()
         } else {
             format!("{} {}", cmd, args.join(" "))
         };
         let mut c = Command::new(shell_bin);
-        if cfg!(windows) {
+        if is_windows {
             c.arg("/C").arg(full_cmd);
         } else {
             c.arg("-c").arg(full_cmd);
         }
-        c
-    } else if should_use_windows_cmd(cmd, opts) {
-        let mut c = Command::new("cmd");
-        c.arg("/C").arg(cmd).args(args);
         c
     } else {
         let mut c = Command::new(cmd);
@@ -150,7 +161,7 @@ fn build_command(cmd: &str, args: &[String], opts: &serde_json::Value) -> Comman
         }
     }
 
-    command
+    Ok(command)
 }
 
 fn status_code_and_signal(status: &ExitStatus) -> (Option<i32>, Option<String>) {
@@ -177,7 +188,20 @@ pub fn spawn_sync(cmd: &str, args_json: &str, options_json: &str) -> String {
     let opts: serde_json::Value =
         serde_json::from_str(options_json).unwrap_or(serde_json::Value::Null);
 
-    let mut command = build_command(cmd, &args, &opts);
+    let mut command = match build_command(cmd, &args, &opts) {
+        Ok(c) => c,
+        Err(e) => {
+            return serde_json::json!({
+                "pid": 0,
+                "status": null,
+                "signal": null,
+                "stdout_hex": "",
+                "stderr_hex": "",
+                "error": e.to_string(),
+            })
+            .to_string();
+        }
+    };
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let input_bytes = opts
@@ -247,7 +271,21 @@ pub fn spawn_async(cmd: &str, args_json: &str, options_json: &str) -> String {
     let opts: serde_json::Value =
         serde_json::from_str(options_json).unwrap_or(serde_json::Value::Null);
 
-    let mut command = build_command(cmd, &args, &opts);
+    let mut command = match build_command(cmd, &args, &opts) {
+        Ok(c) => c,
+        Err(e) => {
+            push_event(ChildEvent::Error {
+                id,
+                error: e.to_string(),
+            });
+            push_event(ChildEvent::Close {
+                id,
+                code: None,
+                signal: None,
+            });
+            return serde_json::json!({ "id": id, "pid": 0 }).to_string();
+        }
+    };
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -428,5 +466,38 @@ pub fn child_kill(id: u64, signal: &str) -> bool {
             .status()
             .map(|s| s.success())
             .unwrap_or(false)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_rejects_cmd_and_bat_when_shell_false() {
+        let opts = serde_json::json!({ "shell": false });
+        for target in ["build.cmd", "RUN.BAT", "C:\\tools\\script.cmd"] {
+            let err = build_command_for_platform(target, &["--arg".to_string()], &opts, true)
+                .unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(err.to_string().contains("EINVAL"));
+        }
+
+        // PATH lookup resolving to a .cmd file must also be rejected when shell: false
+        let tmp = std::env::temp_dir().join(format!("kod_cp_cmd_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("mytool.cmd"), "@echo off\n").unwrap();
+        let path_opts = serde_json::json!({
+            "shell": false,
+            "env": { "PATH": tmp.to_string_lossy() }
+        });
+        let err = build_command_for_platform("mytool", &[], &path_opts, true).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // Allowed when shell: true
+        let shell_opts = serde_json::json!({ "shell": true });
+        assert!(build_command_for_platform("build.cmd", &[], &shell_opts, true).is_ok());
     }
 }
