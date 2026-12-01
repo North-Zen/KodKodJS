@@ -69,7 +69,7 @@ Tetapi:
 
 - [x] **0.1 README jujur.** Hapus/ganti klaim "parity". Buat tabel status per modul `node:*`: `stable` / `partial` / `stub` dengan catatan gap utama (pakai temuan §5). Tandai Windows sebagai *experimental* (lihat Fase 6).
   **AC:** setiap modul berstatus `stable` punya test differential (Fase 3).
-- [ ] **0.2 Commit `Cargo.lock`** — hapus dari `.gitignore:5`, commit file lock.
+- [x] **0.2 Commit `Cargo.lock`** — hapus dari `.gitignore:5`, commit file lock.
   **AC:** `git ls-files Cargo.lock` tidak kosong; cache key CI `hashFiles('**/Cargo.lock')` jadi bermakna.
 - [ ] **0.3 Tambah `LICENSE-MIT` dan `LICENSE-APACHE`.**
 - [ ] **0.4 Hapus crate mati `kod_compat`** (`NapiEnv` kosong, `ModuleResolver::resolve` selalu `None`, tidak dipakai siapa pun) dari workspace, dependensi `kod_cli`, dan README.

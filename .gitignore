@@ -2,7 +2,6 @@
 /target/
 /dist/
 **/*.rs.bk
-Cargo.lock
 
 # Node / JS artifacts
 node_modules/
