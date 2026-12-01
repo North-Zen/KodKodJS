@@ -568,44 +568,9 @@ pub struct HttpClientBytesResponse {
     pub body: Vec<u8>,
 }
 
-pub async fn execute_client_request_bytes(
-    method: &str,
-    url_str: &str,
-    custom_headers: HashMap<String, String>,
-    body: Option<String>,
-    reject_unauthorized: bool,
-) -> Result<HttpClientBytesResponse, String> {
-    let mut current_url = url_str.to_string();
-    for _ in 0..=5 {
-        let resp = execute_single_request_bytes(
-            method,
-            &current_url,
-            &custom_headers,
-            &body,
-            reject_unauthorized,
-        )
-        .await?;
+const MAX_HTTP_REDIRECTS: usize = 5;
 
-        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
-            if let Some(location) = resp.headers.get("location") {
-                if location.starts_with("http://") || location.starts_with("https://") {
-                    current_url = location.clone();
-                    continue;
-                }
-            }
-        }
-        return Ok(resp);
-    }
-    Err(format!("Too many redirects fetching {}", url_str))
-}
-
-async fn execute_single_request_bytes(
-    method: &str,
-    url_str: &str,
-    custom_headers: &HashMap<String, String>,
-    body: &Option<String>,
-    reject_unauthorized: bool,
-) -> Result<HttpClientBytesResponse, String> {
+fn parse_http_url(url_str: &str) -> Result<(bool, String, u16, String), String> {
     let (is_https, url_without_scheme) = if let Some(stripped) = url_str.strip_prefix("https://") {
         (true, stripped)
     } else if let Some(stripped) = url_str.strip_prefix("http://") {
@@ -630,10 +595,138 @@ async fn execute_single_request_bytes(
         None => (host_port, default_port),
     };
 
+    if host.is_empty() {
+        return Err("Missing host in URL".to_string());
+    }
+
+    Ok((is_https, host.to_string(), port, path.to_string()))
+}
+
+fn resolve_redirect_url(current_url: &str, location: &str) -> Result<String, String> {
+    let loc = location.trim();
+    if loc.starts_with("https://") || loc.starts_with("http://") {
+        return Ok(loc.to_string());
+    }
+    if loc.contains("://") {
+        return Err(format!("Unsupported redirect URL scheme in '{}'", loc));
+    }
+    let (is_https, host, port, cur_path) = parse_http_url(current_url)?;
+    let scheme = if is_https { "https" } else { "http" };
+    let default_port = if is_https { 443 } else { 80 };
+    if let Some(rest) = loc.strip_prefix("//") {
+        return Ok(format!("{}://{}", scheme, rest));
+    }
+    let authority = if port == default_port {
+        host
+    } else {
+        format!("{}:{}", host, port)
+    };
+    if loc.starts_with('/') {
+        Ok(format!("{}://{}{}", scheme, authority, loc))
+    } else {
+        let base_dir = match cur_path.rfind('/') {
+            Some(idx) => &cur_path[..=idx],
+            None => "/",
+        };
+        Ok(format!("{}://{}{}{}", scheme, authority, base_dir, loc))
+    }
+}
+
+fn apply_redirect_step(
+    status: u16,
+    current_url: &str,
+    location: &str,
+    method: &mut String,
+    headers: &mut HashMap<String, String>,
+    body: &mut Option<String>,
+) -> Result<String, String> {
+    let next_url = resolve_redirect_url(current_url, location)?;
+    let (cur_https, cur_host, cur_port, _) = parse_http_url(current_url)?;
+    let (next_https, next_host, next_port, _) = parse_http_url(&next_url)?;
+
+    if cur_https && !next_https {
+        return Err(format!(
+            "Refusing insecure HTTPS-to-HTTP redirect from '{}' to '{}'",
+            current_url, next_url
+        ));
+    }
+
+    let same_origin = cur_https == next_https
+        && cur_host.eq_ignore_ascii_case(&next_host)
+        && cur_port == next_port;
+    if !same_origin {
+        headers.retain(|k, _| {
+            !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("cookie")
+                && !k.eq_ignore_ascii_case("proxy-authorization")
+        });
+    }
+
+    let should_rewrite_to_get = (status == 303 && !method.eq_ignore_ascii_case("HEAD"))
+        || (matches!(status, 301 | 302) && method.eq_ignore_ascii_case("POST"));
+    if should_rewrite_to_get {
+        *method = "GET".to_string();
+        *body = None;
+        headers.retain(|k, _| {
+            !k.eq_ignore_ascii_case("content-length")
+                && !k.eq_ignore_ascii_case("content-type")
+                && !k.eq_ignore_ascii_case("transfer-encoding")
+        });
+    }
+
+    Ok(next_url)
+}
+
+pub async fn execute_client_request_bytes(
+    method: &str,
+    url_str: &str,
+    mut custom_headers: HashMap<String, String>,
+    mut body: Option<String>,
+    reject_unauthorized: bool,
+) -> Result<HttpClientBytesResponse, String> {
+    let mut current_url = url_str.to_string();
+    let mut current_method = method.to_string();
+    for _ in 0..=MAX_HTTP_REDIRECTS {
+        let resp = execute_single_request_bytes(
+            &current_method,
+            &current_url,
+            &custom_headers,
+            &body,
+            reject_unauthorized,
+        )
+        .await?;
+
+        if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+            if let Some(location) = resp.headers.get("location") {
+                current_url = apply_redirect_step(
+                    resp.status,
+                    &current_url,
+                    location,
+                    &mut current_method,
+                    &mut custom_headers,
+                    &mut body,
+                )?;
+                continue;
+            }
+        }
+        return Ok(resp);
+    }
+    Err(format!("Too many redirects fetching {}", url_str))
+}
+
+async fn execute_single_request_bytes(
+    method: &str,
+    url_str: &str,
+    custom_headers: &HashMap<String, String>,
+    body: &Option<String>,
+    reject_unauthorized: bool,
+) -> Result<HttpClientBytesResponse, String> {
+    let (is_https, host, port, path) = parse_http_url(url_str)?;
+
     let connect_host = if host == "localhost" {
         "127.0.0.1"
     } else {
-        host
+        host.as_str()
     };
     let addr = format!("{}:{}", connect_host, port);
     let tcp_stream = tokio::net::TcpStream::connect(&addr)
@@ -643,15 +736,15 @@ async fn execute_single_request_bytes(
     if is_https {
         let client_config = crate::tls::build_client_config(reject_unauthorized);
         let connector = tokio_rustls::TlsConnector::from(client_config);
-        let server_name = crate::tls::parse_server_name(host)?;
+        let server_name = crate::tls::parse_server_name(&host)?;
         let mut tls_stream = connector
             .connect(server_name, tcp_stream)
             .await
             .map_err(|e| format!("TLS handshake error {}: {}", addr, e))?;
-        perform_http_exchange(&mut tls_stream, method, host, path, custom_headers, body).await
+        perform_http_exchange(&mut tls_stream, method, &host, &path, custom_headers, body).await
     } else {
         let mut tcp_stream = tcp_stream;
-        perform_http_exchange(&mut tcp_stream, method, host, path, custom_headers, body).await
+        perform_http_exchange(&mut tcp_stream, method, &host, &path, custom_headers, body).await
     }
 }
 
@@ -1139,5 +1232,132 @@ mod tests {
             .execute_script(script, "test_header_injection.js")
             .expect("script should execute");
         assert!(matches!(out, crate::JsResult::Boolean(true)));
+    }
+
+    #[tokio::test]
+    async fn redirect_strips_sensitive_headers_cross_origin_and_downgrades_post_to_get() {
+        let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_b = listener_b.local_addr().unwrap().port();
+        let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port_a = listener_a.local_addr().unwrap().port();
+
+        let captured_b = std::sync::Arc::new(Mutex::new(String::new()));
+        let captured_b_clone = captured_b.clone();
+
+        let srv_a = tokio::spawn(async move {
+            let (mut sock, _) = listener_a.accept().await.unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = sock.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                port_b
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let srv_b = tokio::spawn(async move {
+            let (mut sock, _) = listener_b.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap_or(0);
+            *captured_b_clone.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+            let _ = sock.write_all(resp.as_bytes()).await;
+            let _ = sock.shutdown().await;
+        });
+
+        let mut headers = HashMap::new();
+        headers.insert("Authorization".to_string(), "Bearer secret".to_string());
+        headers.insert("Cookie".to_string(), "sid=123".to_string());
+        headers.insert("X-Custom".to_string(), "keep".to_string());
+
+        let url_a = format!("http://127.0.0.1:{}/start", port_a);
+        let resp = execute_client_request_bytes(
+            "POST",
+            &url_a,
+            headers,
+            Some("secret-body".to_string()),
+            true,
+        )
+        .await
+        .expect("redirected request should succeed");
+        assert_eq!(resp.status, 200);
+        srv_a.await.unwrap();
+        srv_b.await.unwrap();
+
+        let raw_b = captured_b.lock().unwrap().clone();
+        assert!(
+            raw_b.starts_with("GET /final HTTP/1.1\r\n"),
+            "302 POST redirect must become GET, got:\n{}",
+            raw_b
+        );
+        let lower = raw_b.to_ascii_lowercase();
+        assert!(
+            !lower.contains("authorization:"),
+            "cross-origin redirect leaked Authorization:\n{}",
+            raw_b
+        );
+        assert!(
+            !lower.contains("cookie:"),
+            "cross-origin redirect leaked Cookie:\n{}",
+            raw_b
+        );
+        assert!(
+            !raw_b.contains("secret-body"),
+            "GET redirect must drop request body:\n{}",
+            raw_b
+        );
+        assert!(lower.contains("x-custom: keep"));
+    }
+
+    #[test]
+    fn redirect_policy_blocks_https_downgrade_and_preserves_307_and_same_origin() {
+        let mut method = "POST".to_string();
+        let mut hdrs = HashMap::new();
+        hdrs.insert("Authorization".to_string(), "Bearer tok".to_string());
+        hdrs.insert("Cookie".to_string(), "a=b".to_string());
+        let mut body = Some("payload".to_string());
+
+        // HTTPS -> HTTP downgrade must be rejected
+        let err = apply_redirect_step(
+            302,
+            "https://example.com/login",
+            "http://example.com/next",
+            &mut method,
+            &mut hdrs,
+            &mut body,
+        );
+        assert!(err.is_err());
+
+        // Same-origin 307 preserves method, body, and credentials
+        let next = apply_redirect_step(
+            307,
+            "https://example.com/a",
+            "/b",
+            &mut method,
+            &mut hdrs,
+            &mut body,
+        )
+        .unwrap();
+        assert_eq!(next, "https://example.com/b");
+        assert_eq!(method, "POST");
+        assert_eq!(body.as_deref(), Some("payload"));
+        assert!(hdrs.contains_key("Authorization"));
+        assert!(hdrs.contains_key("Cookie"));
+
+        // 303 rewrites PUT -> GET and drops body
+        let mut put_method = "PUT".to_string();
+        let mut put_body = Some("data".to_string());
+        let _ = apply_redirect_step(
+            303,
+            "https://example.com/b",
+            "https://example.com/done",
+            &mut put_method,
+            &mut hdrs,
+            &mut put_body,
+        )
+        .unwrap();
+        assert_eq!(put_method, "GET");
+        assert!(put_body.is_none());
     }
 }

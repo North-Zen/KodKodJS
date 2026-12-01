@@ -94,7 +94,7 @@ Setiap task: test reproduksi dulu, lalu fix.
   **AC:** test: `Object.create(wrapped)` dan menyalin `__kod_napi_wrap_id` tidak menghasilkan pointer native milik objek lain.
 - [x] **2.3 Overflow chunked decoding** — `http.rs:654-675`: `checked_add`, batas ukuran chunk, error bukan panic; pastikan `ACTIVE_CLIENT_REQUESTS` selalu dikurangi (guard/`Drop`).
 - [x] **2.4 Header injection** — `http.rs:381, 592, 598` + `js/http.js`: tolak CR/LF/NUL di nama & nilai header, method, path (`ERR_INVALID_CHAR` seperti Node).
-- [ ] **2.5 Redirect aman** — `http.rs:486-508`: jangan ikuti downgrade https→http secara default; hapus `Authorization`/`Cookie` saat pindah origin; 303 (dan 301/302 untuk POST) → GET tanpa body; batas jumlah redirect.
+- [x] **2.5 Redirect aman** — `http.rs:486-508`: jangan ikuti downgrade https→http secara default; hapus `Authorization`/`Cookie` saat pindah origin; 303 (dan 301/302 untuk POST) → GET tanpa body; batas jumlah redirect.
 - [ ] **2.6 Integritas paket** — `pkg.rs:188-213, 341-345, 355-363`: verifikasi `dist.integrity` (sha512) / `shasum`; simpan hash di lockfile; tolak tarball `http://`; validasi nama paket (tolak `..`, `/` selain scope) sebelum `node_modules.join` dan sebelum `remove_dir_all`.
 - [ ] **2.7 Windows `.cmd`/`.bat` injection** — `child_process.rs:68-95, 128-131`: tolak dengan `EINVAL` bila `shell:false` dan target `.cmd`/`.bat` (perilaku Node pasca CVE-2024-27980).
 - [ ] **2.8 Data loss diam-diam** — `net.rs:209-215`, `tls.rs:398-402`: `try_send` gagal → kembalikan `false` + antrekan & emit `'drain'`, bukan membuang data.
