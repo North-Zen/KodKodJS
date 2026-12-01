@@ -14,11 +14,10 @@ use mozjs::jsval::{
 use mozjs::rooted;
 use mozjs::rust::wrappers2::{
     Call, Construct, CurrentGlobalOrNull, GetArrayLength, IsArray, JS_ClearPendingException,
-    JS_DefineProperty, JS_DeletePropertyById, JS_GetElement, JS_GetPendingException,
-    JS_GetProperty, JS_GetPropertyById, JS_HasInstance, JS_HasProperty, JS_HasPropertyById,
-    JS_IsExceptionPending, JS_NewPlainObject, JS_SetElement, JS_SetPendingException,
-    JS_SetProperty, JS_SetPropertyById, JS_ValueToId, NewArrayObject1, NewFunctionWithReserved,
-    StrictlyEqual,
+    JS_DeletePropertyById, JS_GetElement, JS_GetPendingException, JS_GetProperty,
+    JS_GetPropertyById, JS_HasInstance, JS_HasProperty, JS_HasPropertyById, JS_IsExceptionPending,
+    JS_NewPlainObject, JS_SetElement, JS_SetPendingException, JS_SetProperty, JS_SetPropertyById,
+    JS_ValueToId, NewArrayObject1, NewFunctionWithReserved, StrictlyEqual,
 };
 use mozjs::rust::HandleObject;
 use std::cell::RefCell;
@@ -354,6 +353,8 @@ pub struct NapiEnvImpl {
     next_cb_id: u32,
     wraps: HashMap<u64, NapiWrapEntry>,
     next_wrap_id: u64,
+    // Internal WeakMap (never exposed to JS) mapping wrapped JSObjects -> wrap_id
+    wrap_map: Option<RootedTraceableBox<Heap<*mut jsapi::JSObject>>>,
 }
 
 impl NapiEnvImpl {
@@ -372,7 +373,82 @@ impl NapiEnvImpl {
             next_cb_id: 1,
             wraps: HashMap::new(),
             next_wrap_id: 1,
+            wrap_map: None,
         }
+    }
+
+    unsafe fn ensure_wrap_map(&mut self) -> Result<*mut jsapi::JSObject, napi_status> {
+        if let Some(ref wm) = self.wrap_map {
+            return Ok(wm.get());
+        }
+        let wm = jsapi::JS::NewWeakMapObject(self.cx);
+        if wm.is_null() {
+            return Err(self.set_error(napi_generic_failure, "Failed to create wrap WeakMap"));
+        }
+        self.wrap_map = Some(RootedTraceableBox::from_box(Heap::boxed(wm)));
+        Ok(wm)
+    }
+
+    unsafe fn get_wrap_id(
+        &mut self,
+        obj: *mut jsapi::JSObject,
+    ) -> Result<Option<u64>, napi_status> {
+        let Some(wm_ptr) = self.wrap_map.as_ref().map(|w| w.get()) else {
+            return Ok(None);
+        };
+        let raw_cx = self.cx;
+        let mut cx = self.js_cx();
+        rooted!(in(raw_cx) let wm_root = wm_ptr);
+        let mut realm = mozjs::realm::AutoRealm::new_from_handle(&mut cx, wm_root.handle());
+        rooted!(in(raw_cx) let mut key_obj = obj);
+        if !mozjs::rust::wrappers2::JS_WrapObject(&mut realm, key_obj.handle_mut()) {
+            return Err(self.set_error(napi_generic_failure, "Failed to wrap object for WeakMap"));
+        }
+        rooted!(in(raw_cx) let key_val = ObjectValue(key_obj.get()));
+        rooted!(in(raw_cx) let mut out_val = UndefinedValue());
+        if !jsapi::JS::GetWeakMapEntry(
+            realm.raw_cx(),
+            wm_root.handle().into(),
+            key_val.handle().into(),
+            out_val.handle_mut().into(),
+        ) {
+            return Err(self.set_error(napi_generic_failure, "Failed to query wrap WeakMap"));
+        }
+        if out_val.get().is_number() {
+            Ok(Some(out_val.get().to_number() as u64))
+        } else {
+            Ok(None)
+        }
+    }
+
+    unsafe fn set_wrap_id(
+        &mut self,
+        obj: *mut jsapi::JSObject,
+        wrap_id: Option<u64>,
+    ) -> Result<(), napi_status> {
+        let wm_ptr = self.ensure_wrap_map()?;
+        let raw_cx = self.cx;
+        let mut cx = self.js_cx();
+        rooted!(in(raw_cx) let wm_root = wm_ptr);
+        let mut realm = mozjs::realm::AutoRealm::new_from_handle(&mut cx, wm_root.handle());
+        rooted!(in(raw_cx) let mut key_obj = obj);
+        if !mozjs::rust::wrappers2::JS_WrapObject(&mut realm, key_obj.handle_mut()) {
+            return Err(self.set_error(napi_generic_failure, "Failed to wrap object for WeakMap"));
+        }
+        rooted!(in(raw_cx) let key_val = ObjectValue(key_obj.get()));
+        rooted!(in(raw_cx) let val = match wrap_id {
+            Some(id) => DoubleValue(id as f64),
+            None => UndefinedValue(),
+        });
+        if !jsapi::JS::SetWeakMapEntry(
+            realm.raw_cx(),
+            wm_root.handle().into(),
+            key_val.handle().into(),
+            val.handle().into(),
+        ) {
+            return Err(self.set_error(napi_generic_failure, "Failed to update wrap WeakMap"));
+        }
+        Ok(())
     }
 
     fn set_error(&mut self, code: napi_status, msg: &str) -> napi_status {
@@ -529,22 +605,20 @@ unsafe extern "C" fn napi_js_trampoline(
     argc: c_uint,
     vp: *mut JSVal,
 ) -> bool {
-    let mut cx = JSContext::from_ptr(NonNull::new_unchecked(raw_cx));
+    let cx = JSContext::from_ptr(NonNull::new_unchecked(raw_cx));
     let args = JS_CallArgsFromVp(argc, vp);
 
     rooted!(in(raw_cx) let callee = args.callee());
-    rooted!(in(raw_cx) let mut cb_id_val = UndefinedValue());
-    let ok = JS_GetProperty(
-        &mut cx,
-        callee.handle(),
-        c"__kod_napi_id".as_ptr(),
-        cb_id_val.handle_mut(),
-    );
-    if !ok || !cb_id_val.get().is_number() {
+    if !jsapi::js::FunctionHasNativeReserved(callee.get()) {
         *vp = UndefinedValue();
         return true;
     }
-    let cb_id = cb_id_val.get().to_number() as u32;
+    let cb_id_val = *jsapi::js::GetFunctionNativeReserved(callee.get(), 0);
+    if !cb_id_val.is_number() {
+        *vp = UndefinedValue();
+        return true;
+    }
+    let cb_id = cb_id_val.to_number() as u32;
     let env_ptr = get_or_create_env(raw_cx);
     let env = &mut *env_ptr;
 
@@ -1017,13 +1091,7 @@ pub unsafe extern "C" fn napi_create_function(
         return env_ref.set_error(napi_generic_failure, "Failed to get function object");
     }
     rooted!(in(raw_cx) let id_val = DoubleValue(cb_id as f64));
-    let _ = JS_DefineProperty(
-        &mut cx,
-        fun_obj.handle(),
-        c"__kod_napi_id".as_ptr(),
-        id_val.handle(),
-        0,
-    );
+    jsapi::js::SetFunctionNativeReserved(fun_obj.get(), 0, &id_val.get());
 
     *result = env_ref.alloc_value(ObjectValue(fun_obj.get()));
     env_ref.clear_error()
@@ -3123,13 +3191,7 @@ pub unsafe extern "C" fn napi_define_class(
         return env_ref.set_error(napi_generic_failure, "Failed to get constructor object");
     }
     rooted!(in(raw_cx) let id_val = DoubleValue(cb_id as f64));
-    let _ = JS_DefineProperty(
-        &mut cx,
-        fun_obj.handle(),
-        c"__kod_napi_id".as_ptr(),
-        id_val.handle(),
-        0,
-    );
+    jsapi::js::SetFunctionNativeReserved(fun_obj.get(), 0, &id_val.get());
 
     rooted!(in(raw_cx) let mut proto_val = UndefinedValue());
     let _ = JS_GetProperty(
@@ -3194,8 +3256,16 @@ pub unsafe extern "C" fn napi_wrap(
         Some(v) if v.is_object() => v.to_object(),
         _ => return env_ref.set_error(napi_object_expected, "Expected object"),
     };
+    match env_ref.get_wrap_id(obj) {
+        Ok(Some(_)) => return env_ref.set_error(napi_invalid_arg, "Object is already wrapped"),
+        Ok(None) => {}
+        Err(st) => return st,
+    }
     let wrap_id = env_ref.next_wrap_id;
     env_ref.next_wrap_id = env_ref.next_wrap_id.wrapping_add(1);
+    if let Err(st) = env_ref.set_wrap_id(obj, Some(wrap_id)) {
+        return st;
+    }
     env_ref.wraps.insert(
         wrap_id,
         NapiWrapEntry {
@@ -3203,17 +3273,6 @@ pub unsafe extern "C" fn napi_wrap(
             finalize_cb,
             finalize_hint,
         },
-    );
-    let raw_cx = env_ref.cx;
-    let mut cx = env_ref.js_cx();
-    rooted!(in(raw_cx) let obj_root = obj);
-    rooted!(in(raw_cx) let id_val = DoubleValue(wrap_id as f64));
-    let _ = JS_DefineProperty(
-        &mut cx,
-        obj_root.handle(),
-        c"__kod_napi_wrap_id".as_ptr(),
-        id_val.handle(),
-        0,
     );
     if !result.is_null() {
         let st = napi_create_reference(env, js_object, 0, result);
@@ -3240,20 +3299,13 @@ pub unsafe extern "C" fn napi_unwrap(
         Some(v) if v.is_object() => v.to_object(),
         _ => return env_ref.set_error(napi_object_expected, "Expected object"),
     };
-    let raw_cx = env_ref.cx;
-    let mut cx = env_ref.js_cx();
-    rooted!(in(raw_cx) let obj_root = obj);
-    rooted!(in(raw_cx) let mut id_val = UndefinedValue());
-    if !JS_GetProperty(
-        &mut cx,
-        obj_root.handle(),
-        c"__kod_napi_wrap_id".as_ptr(),
-        id_val.handle_mut(),
-    ) || !id_val.get().is_number()
-    {
-        return env_ref.set_error(napi_invalid_arg, "Object has no wrapped native pointer");
-    }
-    let wrap_id = id_val.get().to_number() as u64;
+    let wrap_id = match env_ref.get_wrap_id(obj) {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return env_ref.set_error(napi_invalid_arg, "Object has no wrapped native pointer")
+        }
+        Err(st) => return st,
+    };
     match env_ref.wraps.get(&wrap_id) {
         Some(entry) => {
             *result = entry.native_object;
@@ -3279,28 +3331,17 @@ pub unsafe extern "C" fn napi_remove_wrap(
         Some(v) if v.is_object() => v.to_object(),
         _ => return env_ref.set_error(napi_object_expected, "Expected object"),
     };
-    let raw_cx = env_ref.cx;
-    let mut cx = env_ref.js_cx();
-    rooted!(in(raw_cx) let obj_root = obj);
-    rooted!(in(raw_cx) let mut id_val = UndefinedValue());
-    if !JS_GetProperty(
-        &mut cx,
-        obj_root.handle(),
-        c"__kod_napi_wrap_id".as_ptr(),
-        id_val.handle_mut(),
-    ) || !id_val.get().is_number()
-    {
-        return env_ref.set_error(napi_invalid_arg, "Object has no wrapped native pointer");
-    }
-    let wrap_id = id_val.get().to_number() as u64;
+    let wrap_id = match env_ref.get_wrap_id(obj) {
+        Ok(Some(id)) => id,
+        Ok(None) => {
+            return env_ref.set_error(napi_invalid_arg, "Object has no wrapped native pointer")
+        }
+        Err(st) => return st,
+    };
     let entry = env_ref.wraps.remove(&wrap_id);
-    rooted!(in(raw_cx) let undef = UndefinedValue());
-    let _ = JS_SetProperty(
-        &mut cx,
-        obj_root.handle(),
-        c"__kod_napi_wrap_id".as_ptr(),
-        undef.handle(),
-    );
+    if let Err(st) = env_ref.set_wrap_id(obj, None) {
+        return st;
+    }
     match entry {
         Some(e) => {
             if !result.is_null() {
@@ -3407,3 +3448,269 @@ static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 86] = [
     SyncPtr(napi_unwrap as *const ()),
     SyncPtr(napi_remove_wrap as *const ()),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mozjs::jsapi::{JS_NewGlobalObject, OnNewGlobalHookOption};
+    use mozjs::realm::AutoRealm;
+    use mozjs::rust::{
+        evaluate_script, CompileOptionsWrapper, RealmOptions, Runtime as MozRuntime,
+        SIMPLE_GLOBAL_CLASS,
+    };
+
+    unsafe extern "C" fn test_cb_return_magic(
+        env: napi_env,
+        info: napi_callback_info,
+    ) -> napi_value {
+        let mut data: *mut c_void = ptr::null_mut();
+        let _ = napi_get_cb_info(
+            env,
+            info,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &mut data,
+        );
+        let mut out: napi_value = ptr::null_mut();
+        let magic = data as usize as i32;
+        let _ = napi_create_int32(env, magic, &mut out);
+        out
+    }
+
+    fn run_with_napi_env<F>(f: F)
+    where
+        F: FnOnce(napi_env, &mut JSContext, HandleObject),
+    {
+        let engine = crate::get_shared_engine().expect("engine init");
+        let mut moz_rt = MozRuntime::new(engine.0.handle());
+        let cx = moz_rt.cx();
+        let raw_cx = unsafe { cx.raw_cx() };
+        unsafe {
+            let realm_options = RealmOptions::default();
+            rooted!(in(raw_cx) let global = JS_NewGlobalObject(
+                raw_cx,
+                &SIMPLE_GLOBAL_CLASS,
+                ptr::null_mut(),
+                OnNewGlobalHookOption::FireOnNewGlobalHook,
+                &*realm_options,
+            ));
+            assert!(!global.get().is_null());
+            let mut realm = AutoRealm::new_from_handle(cx, global.handle());
+            let env = get_or_create_env(raw_cx);
+            let mut scope: napi_handle_scope = ptr::null_mut();
+            assert_eq!(napi_open_handle_scope(env, &mut scope), napi_ok);
+            f(env, &mut realm, global.handle());
+            assert_eq!(napi_close_handle_scope(env, scope), napi_ok);
+            NAPI_ENVS.with(|envs| {
+                if let Some(removed) = envs.borrow_mut().remove(&(raw_cx as usize)) {
+                    drop(Box::from_raw(removed));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn wrap_id_is_not_accessible_or_spoofable_via_prototype_or_property() {
+        run_with_napi_env(|env, cx, global| unsafe {
+            let raw_cx = cx.raw_cx();
+            let mut wrapped_val: napi_value = ptr::null_mut();
+            assert_eq!(napi_create_object(env, &mut wrapped_val), napi_ok);
+
+            let secret_ptr = 0xDEAD_BEEFusize as *mut c_void;
+            assert_eq!(
+                napi_wrap(
+                    env,
+                    wrapped_val,
+                    secret_ptr,
+                    None,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                napi_ok
+            );
+
+            // Expose wrapped object as globalThis.wrapped
+            let mut global_napi: napi_value = ptr::null_mut();
+            assert_eq!(napi_get_global(env, &mut global_napi), napi_ok);
+            assert_eq!(
+                napi_set_named_property(env, global_napi, c"wrapped".as_ptr(), wrapped_val),
+                napi_ok
+            );
+
+            // Create child = Object.create(wrapped), spoofed = { __kod_napi_wrap_id: wrapped.__kod_napi_wrap_id },
+            // and try overwriting wrapped.__kod_napi_wrap_id
+            let script = r#"
+                globalThis.child = Object.create(globalThis.wrapped);
+                globalThis.spoof = { __kod_napi_wrap_id: globalThis.wrapped.__kod_napi_wrap_id || 1 };
+                globalThis.leakedProp = globalThis.wrapped.__kod_napi_wrap_id;
+                try { globalThis.wrapped.__kod_napi_wrap_id = 999999; } catch (_) {}
+            "#;
+            rooted!(in(raw_cx) let mut rval = UndefinedValue());
+            let opts = CompileOptionsWrapper::new(cx, CString::new("wrap_test.js").unwrap(), 1);
+            assert!(evaluate_script(cx, global, script, rval.handle_mut(), opts).is_ok());
+
+            // 1. Wrapped object must NOT expose __kod_napi_wrap_id to JS
+            let mut leaked_prop: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_get_named_property(env, global_napi, c"leakedProp".as_ptr(), &mut leaked_prop),
+                napi_ok
+            );
+            let mut leaked_type = -1;
+            assert_eq!(napi_typeof(env, leaked_prop, &mut leaked_type), napi_ok);
+            assert_eq!(leaked_type, napi_undefined, "wrap id leaked to JS");
+
+            // 2. Object.create(wrapped) must NOT unwrap to parent's native pointer
+            let mut child_val: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_get_named_property(env, global_napi, c"child".as_ptr(), &mut child_val),
+                napi_ok
+            );
+            let mut out_ptr: *mut c_void = ptr::null_mut();
+            assert_ne!(
+                napi_unwrap(env, child_val, &mut out_ptr),
+                napi_ok,
+                "Object.create(wrapped) must not unwrap"
+            );
+            assert!(out_ptr.is_null());
+
+            // 3. Spoofed object with __kod_napi_wrap_id must NOT unwrap
+            let mut spoof_val: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_get_named_property(env, global_napi, c"spoof".as_ptr(), &mut spoof_val),
+                napi_ok
+            );
+            assert_ne!(
+                napi_unwrap(env, spoof_val, &mut out_ptr),
+                napi_ok,
+                "spoofed __kod_napi_wrap_id must not unwrap"
+            );
+
+            // 4. Original wrapped object must still unwrap even after JS tried overwriting __kod_napi_wrap_id
+            assert_eq!(napi_unwrap(env, wrapped_val, &mut out_ptr), napi_ok);
+            assert_eq!(out_ptr, secret_ptr);
+
+            // 5. Removing wrap must clear the internal mapping
+            let mut removed_ptr: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                napi_remove_wrap(env, wrapped_val, &mut removed_ptr),
+                napi_ok
+            );
+            assert_eq!(removed_ptr, secret_ptr);
+            assert_ne!(napi_unwrap(env, wrapped_val, &mut out_ptr), napi_ok);
+        });
+    }
+
+    #[test]
+    fn function_and_class_callback_ids_are_not_tamperable_from_js() {
+        run_with_napi_env(|env, cx, global| unsafe {
+            let raw_cx = cx.raw_cx();
+            let mut fn1: napi_value = ptr::null_mut();
+            let mut fn2: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_create_function(
+                    env,
+                    c"fn1".as_ptr(),
+                    3,
+                    Some(test_cb_return_magic),
+                    42usize as *mut c_void,
+                    &mut fn1,
+                ),
+                napi_ok
+            );
+            assert_eq!(
+                napi_create_function(
+                    env,
+                    c"fn2".as_ptr(),
+                    3,
+                    Some(test_cb_return_magic),
+                    99usize as *mut c_void,
+                    &mut fn2,
+                ),
+                napi_ok
+            );
+
+            let mut cls: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_define_class(
+                    env,
+                    c"MyCls".as_ptr(),
+                    5,
+                    Some(test_cb_return_magic),
+                    77usize as *mut c_void,
+                    0,
+                    ptr::null(),
+                    &mut cls,
+                ),
+                napi_ok
+            );
+
+            let mut global_napi: napi_value = ptr::null_mut();
+            assert_eq!(napi_get_global(env, &mut global_napi), napi_ok);
+            assert_eq!(
+                napi_set_named_property(env, global_napi, c"fn1".as_ptr(), fn1),
+                napi_ok
+            );
+            assert_eq!(
+                napi_set_named_property(env, global_napi, c"fn2".as_ptr(), fn2),
+                napi_ok
+            );
+            assert_eq!(
+                napi_set_named_property(env, global_napi, c"MyCls".as_ptr(), cls),
+                napi_ok
+            );
+
+            let script = r#"
+                globalThis.fn1Id = globalThis.fn1.__kod_napi_id;
+                globalThis.clsId = globalThis.MyCls.__kod_napi_id;
+                try { globalThis.fn2.__kod_napi_id = 1; } catch (_) {}
+                globalThis.res1 = globalThis.fn1();
+                globalThis.res2 = globalThis.fn2();
+                globalThis.resCls = globalThis.MyCls();
+            "#;
+            rooted!(in(raw_cx) let mut rval = UndefinedValue());
+            let opts = CompileOptionsWrapper::new(cx, CString::new("fn_test.js").unwrap(), 1);
+            assert!(evaluate_script(cx, global, script, rval.handle_mut(), opts).is_ok());
+
+            let mut fn1_id: napi_value = ptr::null_mut();
+            let mut cls_id: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_get_named_property(env, global_napi, c"fn1Id".as_ptr(), &mut fn1_id),
+                napi_ok
+            );
+            assert_eq!(
+                napi_get_named_property(env, global_napi, c"clsId".as_ptr(), &mut cls_id),
+                napi_ok
+            );
+            let mut t1 = -1;
+            let mut t2 = -1;
+            assert_eq!(napi_typeof(env, fn1_id, &mut t1), napi_ok);
+            assert_eq!(napi_typeof(env, cls_id, &mut t2), napi_ok);
+            assert_eq!(t1, napi_undefined, "fn1.__kod_napi_id must not exist");
+            assert_eq!(t2, napi_undefined, "MyCls.__kod_napi_id must not exist");
+
+            let mut res1: napi_value = ptr::null_mut();
+            let mut res2: napi_value = ptr::null_mut();
+            let mut res_cls: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_get_named_property(env, global_napi, c"res1".as_ptr(), &mut res1),
+                napi_ok
+            );
+            assert_eq!(
+                napi_get_named_property(env, global_napi, c"res2".as_ptr(), &mut res2),
+                napi_ok
+            );
+            assert_eq!(
+                napi_get_named_property(env, global_napi, c"resCls".as_ptr(), &mut res_cls),
+                napi_ok
+            );
+            let (mut i1, mut i2, mut i3) = (0, 0, 0);
+            assert_eq!(napi_get_value_int32(env, res1, &mut i1), napi_ok);
+            assert_eq!(napi_get_value_int32(env, res2, &mut i2), napi_ok);
+            assert_eq!(napi_get_value_int32(env, res_cls, &mut i3), napi_ok);
+            assert_eq!(i1, 42);
+            assert_eq!(i2, 99);
+            assert_eq!(i3, 77);
+        });
+    }
+}
