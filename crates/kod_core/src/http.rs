@@ -21,10 +21,41 @@ pub fn bind_reuseport_listener(addr: SocketAddr) -> std::io::Result<std::net::Tc
         Domain::IPV4
     };
     let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-    socket.set_reuse_address(true)?;
     #[cfg(unix)]
     {
+        socket.set_reuse_address(true)?;
         let _ = socket.set_reuse_port(true);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        const SOL_SOCKET: i32 = 0xffff;
+        const SO_EXCLUSIVEADDRUSE: i32 = !0x0004;
+        #[link(name = "ws2_32")]
+        extern "system" {
+            fn setsockopt(
+                s: usize,
+                level: i32,
+                optname: i32,
+                optval: *const std::ffi::c_char,
+                optlen: i32,
+            ) -> i32;
+        }
+        let val: i32 = 1;
+        // SAFETY: `socket.as_raw_socket()` is a live WinSock2 SOCKET owned by `socket`,
+        // and `val` points to a valid initialized 4-byte `i32` for the duration of the call.
+        let rc = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as usize,
+                SOL_SOCKET,
+                SO_EXCLUSIVEADDRUSE,
+                (&val as *const i32).cast::<std::ffi::c_char>(),
+                std::mem::size_of::<i32>() as i32,
+            )
+        };
+        if rc != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
     }
     socket.set_nonblocking(true)?;
     socket.bind(&socket2::SockAddr::from(addr))?;
@@ -1597,5 +1628,12 @@ mod tests {
         server_task.await.unwrap();
         assert!(res.is_err());
         assert!(res.unwrap_err().contains("maximum allowed size"));
+    }
+
+    #[test]
+    fn bind_reuseport_listener_binds_ephemeral_port() {
+        let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        let listener = bind_reuseport_listener(addr).unwrap();
+        assert_ne!(listener.local_addr().unwrap().port(), 0);
     }
 }
