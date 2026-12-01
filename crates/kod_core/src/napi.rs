@@ -238,6 +238,8 @@ pub fn has_async_work() -> bool {
         || ACTIVE_TSFN_REF_COUNT.load(Ordering::SeqCst) > 0
 }
 
+/// # Safety
+/// Caller must pass valid SpiderMonkey context and JS object pointers on the active JS thread.
 pub unsafe fn poll_async_work(_raw_cx: *mut jsapi::JSContext) -> usize {
     let items: Vec<SendPtr<NapiAsyncWorkImpl>> = {
         let mut q = async_queue().lock().unwrap();
@@ -581,6 +583,8 @@ unsafe extern "C" fn napi_js_trampoline(
 // ============================================================================
 
 /// Load a `.node` N-API shared library and initialize it against `exports_obj`.
+/// # Safety
+/// Caller must pass valid SpiderMonkey context and JS object pointers on the active JS thread.
 pub unsafe fn dlopen_node_addon(
     raw_cx: *mut jsapi::JSContext,
     filename: &str,
@@ -639,6 +643,8 @@ pub unsafe fn dlopen_node_addon(
 // N-API C ABI Exported Functions
 // ============================================================================
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_module_register(mod_ptr: *const napi_module) {
     LAST_REGISTERED_MODULE.with(|slot| {
@@ -646,6 +652,8 @@ pub unsafe extern "C" fn napi_module_register(mod_ptr: *const napi_module) {
     });
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_open_handle_scope(
     env: napi_env,
@@ -659,6 +667,8 @@ pub unsafe extern "C" fn napi_open_handle_scope(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_close_handle_scope(
     env: napi_env,
@@ -670,6 +680,8 @@ pub unsafe extern "C" fn napi_close_handle_scope(
     (*env).pop_scope(scope)
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_open_escapable_handle_scope(
     env: napi_env,
@@ -683,6 +695,8 @@ pub unsafe extern "C" fn napi_open_escapable_handle_scope(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_close_escapable_handle_scope(
     env: napi_env,
@@ -694,6 +708,8 @@ pub unsafe extern "C" fn napi_close_escapable_handle_scope(
     (*env).pop_scope(scope)
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_escape_handle(
     env: napi_env,
@@ -731,6 +747,8 @@ pub unsafe extern "C" fn napi_escape_handle(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_undefined(env: napi_env, result: *mut napi_value) -> napi_status {
     if env.is_null() || result.is_null() {
@@ -740,6 +758,8 @@ pub unsafe extern "C" fn napi_get_undefined(env: napi_env, result: *mut napi_val
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_null(env: napi_env, result: *mut napi_value) -> napi_status {
     if env.is_null() || result.is_null() {
@@ -749,6 +769,8 @@ pub unsafe extern "C" fn napi_get_null(env: napi_env, result: *mut napi_value) -
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_boolean(
     env: napi_env,
@@ -762,6 +784,8 @@ pub unsafe extern "C" fn napi_get_boolean(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_global(env: napi_env, result: *mut napi_value) -> napi_status {
     if env.is_null() || result.is_null() {
@@ -777,6 +801,8 @@ pub unsafe extern "C" fn napi_get_global(env: napi_env, result: *mut napi_value)
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_int32(
     env: napi_env,
@@ -790,6 +816,8 @@ pub unsafe extern "C" fn napi_create_int32(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_uint32(
     env: napi_env,
@@ -808,6 +836,8 @@ pub unsafe extern "C" fn napi_create_uint32(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_int64(
     env: napi_env,
@@ -821,6 +851,8 @@ pub unsafe extern "C" fn napi_create_int64(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_double(
     env: napi_env,
@@ -834,6 +866,8 @@ pub unsafe extern "C" fn napi_create_double(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_string_utf8(
     env: napi_env,
@@ -861,6 +895,8 @@ pub unsafe extern "C" fn napi_create_string_utf8(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_object(env: napi_env, result: *mut napi_value) -> napi_status {
     if env.is_null() || result.is_null() {
@@ -876,6 +912,8 @@ pub unsafe extern "C" fn napi_create_object(env: napi_env, result: *mut napi_val
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_array(env: napi_env, result: *mut napi_value) -> napi_status {
     if env.is_null() || result.is_null() {
@@ -891,6 +929,8 @@ pub unsafe extern "C" fn napi_create_array(env: napi_env, result: *mut napi_valu
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_array_with_length(
     env: napi_env,
@@ -910,6 +950,8 @@ pub unsafe extern "C" fn napi_create_array_with_length(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_function(
     env: napi_env,
@@ -966,6 +1008,8 @@ pub unsafe extern "C" fn napi_create_function(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_error(
     env: napi_env,
@@ -1004,6 +1048,8 @@ pub unsafe extern "C" fn napi_create_error(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_type_error(
     env: napi_env,
@@ -1042,6 +1088,8 @@ pub unsafe extern "C" fn napi_create_type_error(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_typeof(
     env: napi_env,
@@ -1081,6 +1129,8 @@ pub unsafe extern "C" fn napi_typeof(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_value_int32(
     env: napi_env,
@@ -1102,6 +1152,8 @@ pub unsafe extern "C" fn napi_get_value_int32(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_value_uint32(
     env: napi_env,
@@ -1123,6 +1175,8 @@ pub unsafe extern "C" fn napi_get_value_uint32(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_value_int64(
     env: napi_env,
@@ -1144,6 +1198,8 @@ pub unsafe extern "C" fn napi_get_value_int64(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_value_double(
     env: napi_env,
@@ -1161,6 +1217,8 @@ pub unsafe extern "C" fn napi_get_value_double(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_value_bool(
     env: napi_env,
@@ -1178,6 +1236,8 @@ pub unsafe extern "C" fn napi_get_value_bool(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_value_string_utf8(
     env: napi_env,
@@ -1213,6 +1273,8 @@ pub unsafe extern "C" fn napi_get_value_string_utf8(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_cb_info(
     env: napi_env,
@@ -1248,6 +1310,8 @@ pub unsafe extern "C" fn napi_get_cb_info(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_set_named_property(
     env: napi_env,
@@ -1274,6 +1338,8 @@ pub unsafe extern "C" fn napi_set_named_property(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_named_property(
     env: napi_env,
@@ -1300,6 +1366,8 @@ pub unsafe extern "C" fn napi_get_named_property(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_has_named_property(
     env: napi_env,
@@ -1326,6 +1394,8 @@ pub unsafe extern "C" fn napi_has_named_property(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_set_element(
     env: napi_env,
@@ -1352,6 +1422,8 @@ pub unsafe extern "C" fn napi_set_element(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_element(
     env: napi_env,
@@ -1378,6 +1450,8 @@ pub unsafe extern "C" fn napi_get_element(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_array_length(
     env: napi_env,
@@ -1402,6 +1476,8 @@ pub unsafe extern "C" fn napi_get_array_length(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_throw(env: napi_env, error: napi_value) -> napi_status {
     if env.is_null() {
@@ -1415,6 +1491,8 @@ pub unsafe extern "C" fn napi_throw(env: napi_env, error: napi_value) -> napi_st
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_throw_error(
     env: napi_env,
@@ -1433,6 +1511,8 @@ pub unsafe extern "C" fn napi_throw_error(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_throw_type_error(
     env: napi_env,
@@ -1451,6 +1531,8 @@ pub unsafe extern "C" fn napi_throw_type_error(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_is_exception_pending(
     env: napi_env,
@@ -1464,6 +1546,8 @@ pub unsafe extern "C" fn napi_is_exception_pending(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_and_clear_last_exception(
     env: napi_env,
@@ -1483,6 +1567,8 @@ pub unsafe extern "C" fn napi_get_and_clear_last_exception(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_last_error_info(
     env: napi_env,
@@ -1495,6 +1581,8 @@ pub unsafe extern "C" fn napi_get_last_error_info(
     napi_ok
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_reference(
     env: napi_env,
@@ -1517,6 +1605,8 @@ pub unsafe extern "C" fn napi_create_reference(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_delete_reference(env: napi_env, ref_ptr: napi_ref) -> napi_status {
     if env.is_null() || ref_ptr.is_null() {
@@ -1526,6 +1616,8 @@ pub unsafe extern "C" fn napi_delete_reference(env: napi_env, ref_ptr: napi_ref)
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_reference_value(
     env: napi_env,
@@ -1540,6 +1632,8 @@ pub unsafe extern "C" fn napi_get_reference_value(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_define_properties(
     env: napi_env,
@@ -1605,6 +1699,8 @@ pub unsafe extern "C" fn napi_define_properties(
 // Call & Coercion
 // ============================================================================
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_call_function(
     env: napi_env,
@@ -1666,6 +1762,8 @@ pub unsafe extern "C" fn napi_call_function(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_new_instance(
     env: napi_env,
@@ -1723,6 +1821,8 @@ pub unsafe extern "C" fn napi_new_instance(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_new_target(
     env: napi_env,
@@ -1736,6 +1836,8 @@ pub unsafe extern "C" fn napi_get_new_target(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_coerce_to_bool(
     env: napi_env,
@@ -1757,6 +1859,8 @@ pub unsafe extern "C" fn napi_coerce_to_bool(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_coerce_to_number(
     env: napi_env,
@@ -1785,6 +1889,8 @@ pub unsafe extern "C" fn napi_coerce_to_number(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_coerce_to_object(
     env: napi_env,
@@ -1813,6 +1919,8 @@ pub unsafe extern "C" fn napi_coerce_to_object(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_coerce_to_string(
     env: napi_env,
@@ -1841,6 +1949,8 @@ pub unsafe extern "C" fn napi_coerce_to_string(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_strict_equals(
     env: napi_env,
@@ -1872,6 +1982,8 @@ pub unsafe extern "C" fn napi_strict_equals(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_instanceof(
     env: napi_env,
@@ -1906,6 +2018,8 @@ pub unsafe extern "C" fn napi_instanceof(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_is_array(
     env: napi_env,
@@ -1935,6 +2049,8 @@ pub unsafe extern "C" fn napi_is_array(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_property_names(
     env: napi_env,
@@ -1991,6 +2107,8 @@ pub unsafe extern "C" fn napi_get_property_names(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_set_property(
     env: napi_env,
@@ -2029,6 +2147,8 @@ pub unsafe extern "C" fn napi_set_property(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_property(
     env: napi_env,
@@ -2067,6 +2187,8 @@ pub unsafe extern "C" fn napi_get_property(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_has_property(
     env: napi_env,
@@ -2105,6 +2227,8 @@ pub unsafe extern "C" fn napi_has_property(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_delete_property(
     env: napi_env,
@@ -2149,6 +2273,8 @@ pub unsafe extern "C" fn napi_delete_property(
 // Buffer / ArrayBuffer / TypedArray
 // ============================================================================
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_is_buffer(
     env: napi_env,
@@ -2239,6 +2365,8 @@ unsafe fn create_buffer_object(env_ref: &mut NapiEnvImpl, length: usize) -> Resu
     Ok(ta)
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_buffer(
     env: napi_env,
@@ -2264,6 +2392,8 @@ pub unsafe extern "C" fn napi_create_buffer(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_buffer_copy(
     env: napi_env,
@@ -2293,6 +2423,8 @@ pub unsafe extern "C" fn napi_create_buffer_copy(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_buffer_info(
     env: napi_env,
@@ -2319,6 +2451,8 @@ pub unsafe extern "C" fn napi_get_buffer_info(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_is_arraybuffer(
     env: napi_env,
@@ -2337,6 +2471,8 @@ pub unsafe extern "C" fn napi_is_arraybuffer(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_arraybuffer(
     env: napi_env,
@@ -2361,6 +2497,8 @@ pub unsafe extern "C" fn napi_create_arraybuffer(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_arraybuffer_info(
     env: napi_env,
@@ -2387,6 +2525,8 @@ pub unsafe extern "C" fn napi_get_arraybuffer_info(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_is_typedarray(
     env: napi_env,
@@ -2405,6 +2545,8 @@ pub unsafe extern "C" fn napi_is_typedarray(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_typedarray(
     env: napi_env,
@@ -2446,6 +2588,8 @@ pub unsafe extern "C" fn napi_create_typedarray(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_get_typedarray_info(
     env: napi_env,
@@ -2509,6 +2653,8 @@ pub unsafe extern "C" fn napi_get_typedarray_info(
 // Promise & Async Work
 // ============================================================================
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_promise(
     env: napi_env,
@@ -2531,6 +2677,8 @@ pub unsafe extern "C" fn napi_create_promise(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_resolve_deferred(
     env: napi_env,
@@ -2552,6 +2700,8 @@ pub unsafe extern "C" fn napi_resolve_deferred(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_reject_deferred(
     env: napi_env,
@@ -2573,6 +2723,8 @@ pub unsafe extern "C" fn napi_reject_deferred(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_async_work(
     env: napi_env,
@@ -2596,6 +2748,8 @@ pub unsafe extern "C" fn napi_create_async_work(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_delete_async_work(
     env: napi_env,
@@ -2608,6 +2762,8 @@ pub unsafe extern "C" fn napi_delete_async_work(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_queue_async_work(
     env: napi_env,
@@ -2638,6 +2794,8 @@ pub unsafe extern "C" fn napi_queue_async_work(
 // Threadsafe Functions
 // ============================================================================
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_create_threadsafe_function(
     env: napi_env,
@@ -2684,6 +2842,8 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_call_threadsafe_function(
     func: napi_threadsafe_function,
@@ -2709,6 +2869,8 @@ pub unsafe extern "C" fn napi_call_threadsafe_function(
     napi_ok
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_acquire_threadsafe_function(
     func: napi_threadsafe_function,
@@ -2723,6 +2885,8 @@ pub unsafe extern "C" fn napi_acquire_threadsafe_function(
     napi_ok
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_release_threadsafe_function(
     func: napi_threadsafe_function,
@@ -2744,6 +2908,8 @@ pub unsafe extern "C" fn napi_release_threadsafe_function(
     napi_ok
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_ref_threadsafe_function(
     env: napi_env,
@@ -2758,6 +2924,8 @@ pub unsafe extern "C" fn napi_ref_threadsafe_function(
     (*env).clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_unref_threadsafe_function(
     env: napi_env,
@@ -2776,6 +2944,8 @@ pub unsafe extern "C" fn napi_unref_threadsafe_function(
 // Class & Wrap
 // ============================================================================
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_define_class(
     env: napi_env,
@@ -2879,6 +3049,8 @@ pub unsafe extern "C" fn napi_define_class(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_wrap(
     env: napi_env,
@@ -2926,6 +3098,8 @@ pub unsafe extern "C" fn napi_wrap(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_unwrap(
     env: napi_env,
@@ -2963,6 +3137,8 @@ pub unsafe extern "C" fn napi_unwrap(
     }
 }
 
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
 pub unsafe extern "C" fn napi_remove_wrap(
     env: napi_env,
