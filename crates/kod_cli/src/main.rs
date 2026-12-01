@@ -98,12 +98,11 @@ fn load_env_file(path: &Path) -> std::io::Result<()> {
         if let Some((key, val)) = line.split_once('=') {
             let key = key.trim();
             let mut val = val.trim();
-            if (val.starts_with('"') && val.ends_with('"'))
-                || (val.starts_with('\'') && val.ends_with('\''))
+            if val.len() >= 2
+                && ((val.starts_with('"') && val.ends_with('"'))
+                    || (val.starts_with('\'') && val.ends_with('\'')))
             {
-                if val.len() >= 2 {
-                    val = &val[1..val.len() - 1];
-                }
+                val = &val[1..val.len() - 1];
             }
             if !key.is_empty() {
                 std::env::set_var(key, val);
