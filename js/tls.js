@@ -72,9 +72,19 @@ class TLSSocket extends EventEmitter {
       this.once('secureConnect', cb);
     }
 
+    let caPem;
+    if (opts.ca !== undefined && opts.ca !== null) {
+      if (Array.isArray(opts.ca)) {
+        caPem = opts.ca.map(pemToString).filter(Boolean).join('\n');
+      } else {
+        caPem = pemToString(opts.ca);
+      }
+    }
+
     const nativeOpts = {
       rejectUnauthorized: opts.rejectUnauthorized !== false,
-      servername: opts.servername || host
+      servername: opts.servername || host,
+      ca: caPem || undefined
     };
 
     if (typeof __kod_tls_connect === 'function') {

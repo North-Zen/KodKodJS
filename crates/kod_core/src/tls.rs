@@ -36,20 +36,30 @@ impl ServerCertVerifier for NoCertificateVerification {
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Ok(HandshakeSignatureValid::assertion())
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &rustls::crypto::ring::default_provider().signature_verification_algorithms,
+        )
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -67,11 +77,36 @@ pub fn build_client_config_alpn(
     reject_unauthorized: bool,
     alpn_protocols: Vec<Vec<u8>>,
 ) -> Arc<ClientConfig> {
+    build_client_config_with_ca(reject_unauthorized, None, alpn_protocols)
+        .expect("default TLS root store configuration should never fail")
+}
+
+pub fn build_client_config_with_ca(
+    reject_unauthorized: bool,
+    ca_pem: Option<&str>,
+    alpn_protocols: Vec<Vec<u8>>,
+) -> Result<Arc<ClientConfig>, String> {
     ensure_crypto_provider();
     let mut cfg = if !reject_unauthorized {
         ClientConfig::builder()
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(NoCertificateVerification))
+            .with_no_client_auth()
+    } else if let Some(pem) = ca_pem.filter(|s| !s.trim().is_empty()) {
+        let certs: Vec<CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut BufReader::new(pem.as_bytes()))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("Failed to parse CA certificate PEM: {}", e))?;
+        if certs.is_empty() {
+            return Err("No certificates found in CA PEM".to_string());
+        }
+        let mut root_store = RootCertStore::empty();
+        let (added, _ignored) = root_store.add_parsable_certificates(certs);
+        if added == 0 {
+            return Err("No valid CA certificates found in CA PEM".to_string());
+        }
+        ClientConfig::builder()
+            .with_root_certificates(root_store)
             .with_no_client_auth()
     } else {
         let mut root_store = RootCertStore::empty();
@@ -83,7 +118,7 @@ pub fn build_client_config_alpn(
     if !alpn_protocols.is_empty() {
         cfg.alpn_protocols = alpn_protocols;
     }
-    Arc::new(cfg)
+    Ok(Arc::new(cfg))
 }
 
 pub fn build_server_config(cert_pem: &str, key_pem: &str) -> Result<Arc<ServerConfig>, String> {
@@ -155,6 +190,7 @@ struct TlsConnectOptions {
     #[serde(default = "default_true")]
     reject_unauthorized: bool,
     servername: Option<String>,
+    ca: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -292,13 +328,26 @@ pub fn connect_tls_socket(host: &str, port: u16, options_json: &str) -> u64 {
         });
     let addr = format!("{}:{}", target_host, port);
     let reject_unauthorized = opts.reject_unauthorized;
+    let ca_pem = opts.ca;
 
     let socket_id = NEXT_TLS_SOCKET_ID.fetch_add(1, Ordering::SeqCst);
     ACTIVE_TLS_SOCKETS.fetch_add(1, Ordering::SeqCst);
 
     let rt = crate::http::get_runtime();
     rt.spawn(async move {
-        let client_config = build_client_config(reject_unauthorized);
+        let client_config =
+            match build_client_config_with_ca(reject_unauthorized, ca_pem.as_deref(), Vec::new()) {
+                Ok(cfg) => cfg,
+                Err(e) => {
+                    push_event(TlsEvent::Error {
+                        socket_id,
+                        error: e,
+                    });
+                    push_event(TlsEvent::Close { socket_id });
+                    ACTIVE_TLS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
+            };
         let connector = TlsConnector::from(client_config);
 
         let server_name = match parse_server_name(&sni_host) {
@@ -463,5 +512,50 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert!(saw_drain, "expected TlsEvent::Drain after backpressure");
+    }
+
+    const TEST_CERT_PEM: &str = "\
+-----BEGIN CERTIFICATE-----\n\
+MIIBfTCCASOgAwIBAgIUIgNX0PItobOx13Dz9N+mwa+zY+cwCgYIKoZIzj0EAwIw\n\
+FDESMBAGA1UEAwwJbG9jYWxob3N0MB4XDTI2MTIwMTE3MTQxNFoXDTM2MTEyODE3\n\
+MTQxNFowFDESMBAGA1UEAwwJbG9jYWxob3N0MFkwEwYHKoZIzj0CAQYIKoZIzj0D\n\
+AQcDQgAEuVhGRe5/j7uH2AwfKfvWHIvbjC0E9EbDjCuSCRsZ+h/BAR2JeYHw21HT\n\
+CUWwaWE0Efad7lC2LnWNdxJ0Uo/vl6NTMFEwHQYDVR0OBBYEFMkLIOdeMkxm9fZC\n\
+VYkTt9m8bJfRMB8GA1UdIwQYMBaAFMkLIOdeMkxm9fZCVYkTt9m8bJfRMA8GA1Ud\n\
+EwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgGkosVnNV1UQP0eOKXO05hQw/\n\
+U414z1qZDtTrI7yx1tkCIQCR9l3nOEJZjy+jQYHyu9IhWESq09Azccj4r5PcMGPF\n\
+VA==\n\
+-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn insecure_verifier_still_verifies_handshake_signatures() {
+        ensure_crypto_provider();
+        let certs: Vec<CertificateDer<'static>> =
+            rustls_pemfile::certs(&mut BufReader::new(TEST_CERT_PEM.as_bytes()))
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+        use rustls::internal::msgs::codec::Codec;
+        let verifier = NoCertificateVerification;
+        let forged_dss =
+            DigitallySignedStruct::read_bytes(&[0x04, 0x03, 0x00, 0x04, 0xDE, 0xAD, 0xBE, 0xEF])
+                .unwrap();
+        assert!(
+            verifier
+                .verify_tls13_signature(b"handshake-transcript", &certs[0], &forged_dss)
+                .is_err(),
+            "forged TLS 1.3 handshake signature must be rejected even with rejectUnauthorized: false"
+        );
+        assert!(
+            verifier
+                .verify_tls12_signature(b"handshake-transcript", &certs[0], &forged_dss)
+                .is_err(),
+            "forged TLS 1.2 handshake signature must be rejected even with rejectUnauthorized: false"
+        );
+    }
+
+    #[test]
+    fn build_client_config_with_ca_loads_custom_pem_and_rejects_invalid_pem() {
+        assert!(build_client_config_with_ca(true, Some(TEST_CERT_PEM), Vec::new()).is_ok());
+        assert!(build_client_config_with_ca(true, Some("not a pem cert"), Vec::new()).is_err());
     }
 }
