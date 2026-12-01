@@ -18,8 +18,8 @@ use mozjs::jsval::{
 use mozjs::realm::AutoRealm;
 use mozjs::rooted;
 use mozjs::rust::wrappers2::{
-    HasAnyMicroTasks, JS_DefineFunction, JS_DequeueNextMicroTask, JobQueueIsEmpty, RunJSMicroTask,
-    RunJobs, SetJobQueue,
+    HasAnyMicroTasks, JS_DefineFunction, JS_DequeueNextMicroTask, JS_GetPendingException,
+    JS_IsExceptionPending, JobQueueIsEmpty, RunJSMicroTask, RunJobs, SetJobQueue, ToStringSlow,
 };
 use mozjs::rust::{
     evaluate_script, CompileOptionsWrapper, JSEngine, RealmOptions, Runtime as MozRuntime,
@@ -30,7 +30,7 @@ use std::ffi::CString;
 use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -257,20 +257,18 @@ struct SyncJsEngine(JSEngine);
 unsafe impl Send for SyncJsEngine {}
 unsafe impl Sync for SyncJsEngine {}
 
-static SHARED_JS_ENGINE: Mutex<Option<Weak<SyncJsEngine>>> = Mutex::new(None);
+static SHARED_JS_ENGINE: Mutex<Option<Arc<SyncJsEngine>>> = Mutex::new(None);
 
 fn get_shared_engine() -> Result<Arc<SyncJsEngine>, CoreError> {
     let mut guard = SHARED_JS_ENGINE.lock().unwrap();
-    if let Some(weak) = guard.as_ref() {
-        if let Some(arc) = weak.upgrade() {
-            return Ok(arc);
-        }
+    if let Some(arc) = guard.as_ref() {
+        return Ok(Arc::clone(arc));
     }
     let engine = JSEngine::init().map_err(|_| {
         CoreError::EngineInit("Failed to initialize SpiderMonkey JSEngine".to_string())
     })?;
     let arc = Arc::new(SyncJsEngine(engine));
-    *guard = Some(Arc::downgrade(&arc));
+    *guard = Some(Arc::clone(&arc));
     Ok(arc)
 }
 
@@ -284,6 +282,81 @@ impl Drop for Runtime {
             }
         }
     }
+}
+
+unsafe fn js_val_to_rust_string(cx: &mut JSContext, val: JSVal) -> String {
+    if val.is_string() {
+        if let Some(s) = NonNull::new(val.to_string()) {
+            return jsstr_to_string(cx, s);
+        }
+    }
+    let raw_cx = cx.raw_cx();
+    rooted!(in(raw_cx) let v_root = val);
+    let jsstr = ToStringSlow(cx, v_root.handle());
+    if let Some(s) = NonNull::new(jsstr) {
+        jsstr_to_string(cx, s)
+    } else {
+        JS_ClearPendingException(raw_cx);
+        "<unprintable value>".to_string()
+    }
+}
+
+unsafe fn format_js_value_as_error(cx: &mut JSContext, val: JSVal) -> String {
+    let raw_cx = cx.raw_cx();
+    if val.is_object() {
+        rooted!(in(raw_cx) let obj = val.to_object());
+        let get_str_prop =
+            |cx: &mut JSContext, name: *const std::os::raw::c_char| -> Option<String> {
+                rooted!(in(raw_cx) let mut prop = UndefinedValue());
+                if JS_GetProperty(raw_cx, obj.handle().into(), name, prop.handle_mut().into()) {
+                    if !prop.get().is_undefined() && !prop.get().is_null() {
+                        return Some(js_val_to_rust_string(cx, prop.get()));
+                    }
+                } else {
+                    JS_ClearPendingException(raw_cx);
+                }
+                None
+            };
+        let err_name = get_str_prop(cx, c"name".as_ptr());
+        let err_msg = get_str_prop(cx, c"message".as_ptr());
+        let err_stack = get_str_prop(cx, c"stack".as_ptr());
+        if err_name.is_some() || err_msg.is_some() {
+            let header = match (err_name, err_msg) {
+                (Some(n), Some(m)) if !m.is_empty() => format!("{}: {}", n, m),
+                (Some(n), _) => n,
+                (None, Some(m)) => m,
+                (None, None) => unreachable!(),
+            };
+            if let Some(st) = err_stack {
+                let st_trimmed = st.trim();
+                if !st_trimmed.is_empty() {
+                    return format!("{}\n{}", header, st_trimmed);
+                }
+            }
+            return header;
+        }
+    }
+    js_val_to_rust_string(cx, val)
+}
+
+unsafe fn take_and_format_pending_exception(
+    cx: &mut JSContext,
+    global: mozjs::gc::HandleObject,
+) -> Option<String> {
+    let raw_cx = cx.raw_cx();
+    if !JS_IsExceptionPending(cx) {
+        return None;
+    }
+    // SpiderMonkey requires an active realm when inspecting properties or stringifying the error.
+    let mut realm = AutoRealm::new_from_handle(cx, global);
+    let realm_cx = &mut *realm;
+    rooted!(in(raw_cx) let mut exc = UndefinedValue());
+    let got = JS_GetPendingException(realm_cx, exc.handle_mut());
+    JS_ClearPendingException(raw_cx);
+    if !got {
+        return Some("Uncaught JavaScript exception".to_string());
+    }
+    Some(format_js_value_as_error(realm_cx, exc.get()))
 }
 
 unsafe fn set_string_rval(cx: *mut jsapi::JSContext, vp: *mut JSVal, s: &str) {
@@ -3614,13 +3687,22 @@ impl Runtime {
             let mut esm_eval_promise: Option<*mut jsapi::JSObject> = None;
             rooted!(in(raw_cx) let mut esm_eval_promise_root = ptr::null_mut::<jsapi::JSObject>());
 
-            let res = if is_esm {
-                let p = esm::start_esm_entry(cx, global.handle(), &effective_source, filename)?;
-                if let Some(ptr) = p {
-                    esm_eval_promise_root.set(ptr);
-                    esm_eval_promise = Some(ptr);
+            if is_esm {
+                match esm::start_esm_entry(cx, global.handle(), &effective_source, filename) {
+                    Ok(p) => {
+                        if let Some(ptr) = p {
+                            esm_eval_promise_root.set(ptr);
+                            esm_eval_promise = Some(ptr);
+                        }
+                    }
+                    Err(err) => {
+                        let detail = take_and_format_pending_exception(cx, global.handle())
+                            .map(|ex| format!("{}\n{}", err, ex))
+                            .unwrap_or_else(|| err.to_string());
+                        eprintln!("{}", detail);
+                        return Err(CoreError::ExecutionFailed(detail));
+                    }
                 }
-                Ok(())
             } else {
                 let c_filename = CString::new(filename)
                     .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
@@ -3646,9 +3728,18 @@ impl Runtime {
                     rval.handle_mut(),
                     options,
                 );
+                if r.is_err() {
+                    let detail = take_and_format_pending_exception(cx, global.handle())
+                        .unwrap_or_else(|| format!("Script evaluation failed in '{}'", filename));
+                    eprintln!("{}", detail);
+                    return Err(CoreError::ExecutionFailed(detail));
+                }
                 RunJobs(cx);
-                r
-            };
+                if let Some(detail) = take_and_format_pending_exception(cx, global.handle()) {
+                    eprintln!("{}", detail);
+                    return Err(CoreError::ExecutionFailed(detail));
+                }
+            }
 
             // Drive Event Loop while there are active pending timers
             loop {
@@ -3710,30 +3801,30 @@ impl Runtime {
                     None
                 };
                 let _ = esm_eval_promise;
-                esm::finish_esm_evaluation(cx, global.handle(), eval_ptr, filename)?;
+                if let Err(err) =
+                    esm::finish_esm_evaluation(cx, global.handle(), eval_ptr, filename)
+                {
+                    let detail = take_and_format_pending_exception(cx, global.handle())
+                        .map(|ex| format!("{}\n{}", err, ex))
+                        .unwrap_or_else(|| err.to_string());
+                    eprintln!("{}", detail);
+                    return Err(CoreError::ExecutionFailed(detail));
+                }
             }
 
-            match res {
-                Ok(()) => {
-                    let val = rval.get();
-                    if val.is_int32() {
-                        Ok(JsResult::Int32(val.to_int32()))
-                    } else if val.is_double() {
-                        Ok(JsResult::Double(val.to_double()))
-                    } else if val.is_boolean() {
-                        Ok(JsResult::Boolean(val.to_boolean()))
-                    } else if val.is_null() {
-                        Ok(JsResult::Null)
-                    } else if val.is_undefined() {
-                        Ok(JsResult::Undefined)
-                    } else {
-                        Ok(JsResult::Other)
-                    }
-                }
-                Err(()) => Err(CoreError::ExecutionFailed(format!(
-                    "Script evaluation failed in '{}'",
-                    filename
-                ))),
+            let val = rval.get();
+            if val.is_int32() {
+                Ok(JsResult::Int32(val.to_int32()))
+            } else if val.is_double() {
+                Ok(JsResult::Double(val.to_double()))
+            } else if val.is_boolean() {
+                Ok(JsResult::Boolean(val.to_boolean()))
+            } else if val.is_null() {
+                Ok(JsResult::Null)
+            } else if val.is_undefined() {
+                Ok(JsResult::Undefined)
+            } else {
+                Ok(JsResult::Other)
             }
         }
     }
@@ -3813,5 +3904,27 @@ mod tests {
             .execute_script(&script, "test_bench_gate.js")
             .expect("bench gate script should execute");
         assert!(matches!(res, JsResult::Boolean(true)));
+    }
+
+    #[test]
+    fn sync_throw_halts_before_event_loop_and_preserves_message() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let start = Instant::now();
+        let err = rt
+            .execute_script(
+                "setTimeout(() => {}, 2000); throw new Error('boom_sync_test');",
+                "test_sync_throw.js",
+            )
+            .unwrap_err();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(1000),
+            "event loop should not run after synchronous throw"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("boom_sync_test"),
+            "error message should preserve JS exception, got: {}",
+            msg
+        );
     }
 }
