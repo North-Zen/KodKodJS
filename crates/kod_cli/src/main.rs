@@ -77,18 +77,48 @@ struct Cli {
     tune: String,
 
     /// Number of worker processes (e.g. --workers 4 or --workers auto)
-    #[arg(long, value_name = "COUNT", num_args = 0..=1, default_missing_value = "auto")]
-    workers: Option<String>,
+    #[arg(
+        long,
+        value_name = "COUNT",
+        num_args = 0..=1,
+        default_missing_value = "auto",
+        value_parser = parse_workers_arg
+    )]
+    workers: Option<WorkersArg>,
 
     /// Watch for file changes and restart automatically
     #[arg(long, default_value_t = false)]
     watch: bool,
 }
 
-fn load_env_file(path: &Path) -> std::io::Result<()> {
-    if !path.exists() {
-        return Ok(());
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WorkersArg {
+    Auto,
+    Count(usize),
+}
+
+fn parse_workers_arg(raw: &str) -> Result<WorkersArg, String> {
+    if raw.eq_ignore_ascii_case("auto") {
+        return Ok(WorkersArg::Auto);
     }
+    let count: usize = raw.parse().map_err(|_| {
+        format!(
+            "invalid value '{}' for '--workers <COUNT>': expected a positive integer or 'auto'",
+            raw
+        )
+    })?;
+    if count == 0 {
+        return Err("invalid value '0' for '--workers <COUNT>': must be >= 1".to_string());
+    }
+    Ok(WorkersArg::Count(count))
+}
+
+fn script_path_to_utf8_str(path: &Path) -> anyhow::Result<&str> {
+    path.to_str()
+        .ok_or_else(|| anyhow::anyhow!("Script path '{}' is not valid UTF-8", path.display()))
+}
+
+fn load_env_file(path: &Path) -> std::io::Result<()> {
     let content = fs::read_to_string(path)?;
     for line in content.lines() {
         let line = line.trim();
@@ -118,13 +148,13 @@ fn run_repl(mut runtime: Runtime) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn get_worker_count(workers_opt: &Option<String>) -> usize {
+fn get_worker_count(workers_opt: Option<WorkersArg>) -> usize {
     match workers_opt {
         None => 1,
-        Some(val) if val.is_empty() || val == "auto" => std::thread::available_parallelism()
+        Some(WorkersArg::Auto) => std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1),
-        Some(val) => val.parse::<usize>().unwrap_or(1).max(1),
+        Some(WorkersArg::Count(n)) => n.max(1),
     }
 }
 
@@ -173,12 +203,29 @@ fn run_master(worker_count: usize) -> anyhow::Result<()> {
             } => {
                 tracing::debug!("Received termination signal, stopping workers...");
             }
-            _ = async {
+            failure_code = async {
+                let mut first_failure: Option<i32> = None;
                 for child in &mut children {
-                    let _ = child.wait().await;
+                    match child.wait().await {
+                        Ok(status) => {
+                            if !status.success() && first_failure.is_none() {
+                                first_failure = Some(status.code().unwrap_or(1));
+                            }
+                        }
+                        Err(err) => {
+                            tracing::error!("Failed waiting for worker process: {}", err);
+                            if first_failure.is_none() {
+                                first_failure = Some(1);
+                            }
+                        }
+                    }
                 }
+                first_failure
             } => {
-                tracing::debug!("All workers have exited.");
+                if let Some(code) = failure_code {
+                    anyhow::bail!("Worker process exited with non-zero status ({})", code);
+                }
+                tracing::debug!("All workers exited cleanly.");
                 return Ok(());
             }
         }
@@ -479,15 +526,23 @@ fn main() -> anyhow::Result<()> {
 
     // 1. Handle .env loading
     if let Some(env_path) = &args.env_file {
-        let _ = load_env_file(env_path);
+        load_env_file(env_path).map_err(|e| {
+            anyhow::anyhow!("Failed to load env file '{}': {}", env_path.display(), e)
+        })?;
     } else {
         let default_env = Path::new(".env");
         if default_env.exists() {
-            let _ = load_env_file(default_env);
+            load_env_file(default_env).map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to load default env file '{}': {}",
+                    default_env.display(),
+                    e
+                )
+            })?;
         }
     }
 
-    let worker_count = get_worker_count(&args.workers);
+    let worker_count = get_worker_count(args.workers);
     let is_child = std::env::var("KOD_WORKER_CHILD").is_ok();
 
     if worker_count > 1 && !is_child {
@@ -587,7 +642,7 @@ fn main() -> anyhow::Result<()> {
     }
 
     if let Some(script_path) = &args.script {
-        let filename = script_path.to_str().unwrap_or("script.js");
+        let filename = script_path_to_utf8_str(script_path)?;
 
         let source = fs::read_to_string(script_path)?;
         let result = runtime.execute_script(&source, filename)?;
