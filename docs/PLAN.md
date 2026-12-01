@@ -112,7 +112,7 @@ Setiap task: test reproduksi dulu, lalu fix.
 - [x] **3.5 Event loop step gagal** — `lib.rs:3478, 3496, 3501`: hentikan dengan error, bukan retry-sleep 1 ms.
 - [ ] **3.6 CLI:** `--env-file` eksplisit yang tidak ada → error (`main.rs:88-91, 485`); `--workers abc` → error clap (`main.rs:130`); mode `--workers`: kumpulkan exit status child, propagasi kegagalan / restart policy (`main.rs:179-186`); path non-UTF-8 tidak boleh diganti `"script.js"` (`main.rs:593`).
 - [ ] **3.7 `--tune`:** implementasikan efeknya atau hapus flag (A5).
-- [ ] **3.8 `JS_DefineFunction` gagal** (`lib.rs:2875-2882`) → error inisialisasi.
+- [x] **3.8 `JS_DefineFunction` gagal** (`lib.rs:2875-2882`) → error inisialisasi.
 - [ ] **3.9 `events.js:79-87`:** exception di listener harus dilempar ulang (Node), bukan `console.error`.
 - [ ] **3.10 `crypto.js:39-48`:** binding native hilang → throw, bukan buffer kosong.
 

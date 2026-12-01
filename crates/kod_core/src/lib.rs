@@ -3304,7 +3304,7 @@ impl Runtime {
                 for &(name, func, nargs) in native_funcs.iter() {
                     let cname = CString::new(name)
                         .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
-                    JS_DefineFunction(
+                    let defined = JS_DefineFunction(
                         realm_cx,
                         global.handle(),
                         cname.as_ptr(),
@@ -3312,6 +3312,13 @@ impl Runtime {
                         nargs,
                         0,
                     );
+                    if defined.is_null() {
+                        JS_ClearPendingException(raw_cx);
+                        return Err(CoreError::EngineInit(format!(
+                            "Failed to register native binding '{}'",
+                            name
+                        )));
+                    }
                 }
             }
 
