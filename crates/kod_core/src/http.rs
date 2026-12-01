@@ -590,7 +590,11 @@ async fn perform_http_exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     body: &Option<String>,
 ) -> Result<HttpClientBytesResponse, String> {
     let mut req_wire = format!(
-        "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: KodKodJS/0.1.0\r\nConnection: close\r\n",
+        concat!(
+            "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: KodKodJS/",
+            env!("CARGO_PKG_VERSION"),
+            "\r\nConnection: close\r\n"
+        ),
         method, path, host
     );
 

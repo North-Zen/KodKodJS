@@ -656,6 +656,15 @@ unsafe extern "C" fn native_arch(
     true
 }
 
+unsafe extern "C" fn native_version(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    set_string_rval(cx, vp, env!("CARGO_PKG_VERSION"));
+    true
+}
+
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 
 fn get_start_time() -> &'static Instant {
@@ -2784,6 +2793,7 @@ impl Runtime {
                     ("__kod_get_argv", native_get_argv, 0),
                     ("__kod_platform", native_platform, 0),
                     ("__kod_arch", native_arch, 0),
+                    ("__kod_version", native_version, 0),
                     ("__kod_os_cpus", native_os_cpus, 0),
                     ("__kod_os_memory", native_os_memory, 0),
                     ("__kod_os_homedir", native_os_homedir, 0),
@@ -3584,5 +3594,19 @@ mod tests {
             )
             .expect("TS script should execute");
         assert!(matches!(res, JsResult::Other | JsResult::Undefined));
+    }
+
+    #[test]
+    fn process_version_matches_cargo_pkg_version() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let expected_ver = env!("CARGO_PKG_VERSION");
+        let script = format!(
+            "module.exports = (process.version === 'v{}' && process.versions.kod === '{}' && process.versions.node === undefined);",
+            expected_ver, expected_ver
+        );
+        let res = rt
+            .execute_script(&script, "test_version.js")
+            .expect("version script should execute");
+        assert!(matches!(res, JsResult::Boolean(true)));
     }
 }

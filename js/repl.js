@@ -1,6 +1,7 @@
 // KodKodJS Interactive REPL
 (function() {
-  console.log('KodKodJS v0.1.0 (SpiderMonkey ESR 153)');
+  const ver = (typeof process !== 'undefined' && process.version) ? process.version : '';
+  console.log(`KodKodJS ${ver} (SpiderMonkey ESR 153)`);
   console.log('Type ".exit" or press Ctrl+C / Ctrl+D to exit\n');
 
   const util = require('node:util');

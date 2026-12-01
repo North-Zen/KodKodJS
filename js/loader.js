@@ -4,6 +4,8 @@
   const envObj = JSON.parse(__kod_get_env() || '{}');
   const argvArr = JSON.parse(__kod_get_argv() || '[]');
 
+  const kodVersion = typeof __kod_version === 'function' ? __kod_version() : '0.0.0';
+
   global.process = {
     argv: argvArr,
     env: envObj,
@@ -12,11 +14,10 @@
     exit: (code = 0) => __kod_exit(Number(code) || 0),
     platform: typeof __kod_platform === 'function' ? __kod_platform() : 'linux',
     arch: typeof __kod_arch === 'function' ? __kod_arch() : 'x64',
-    version: 'v0.1.0',
+    version: 'v' + kodVersion,
     versions: {
-      kod: '0.1.0',
-      spidermonkey: '153.8.0',
-      node: '20.0.0'
+      kod: kodVersion,
+      spidermonkey: '153.8.0'
     },
     isWorker: !!envObj.KOD_WORKER_CHILD,
     workerId: envObj.KOD_WORKER_ID !== undefined ? Number(envObj.KOD_WORKER_ID) : null,
