@@ -681,6 +681,7 @@ unsafe extern "C" fn native_now(
     true
 }
 
+#[cfg(feature = "bench")]
 unsafe extern "C" fn native_bench_noop(
     _cx: *mut jsapi::JSContext,
     _argc: std::os::raw::c_uint,
@@ -690,6 +691,7 @@ unsafe extern "C" fn native_bench_noop(
     true
 }
 
+#[cfg(feature = "bench")]
 unsafe extern "C" fn native_bench_add(
     _cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,
@@ -2777,7 +2779,9 @@ impl Runtime {
                 let native_funcs: &[(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32)] = &[
                     ("print", native_print, 1),
                     ("__kod_now", native_now, 0),
+                    #[cfg(feature = "bench")]
                     ("__kod_bench_noop", native_bench_noop, 0),
+                    #[cfg(feature = "bench")]
                     ("__kod_bench_add", native_bench_add, 2),
                     ("__kod_read_file_sync", native_read_file_sync, 1),
                     ("__kod_write_file_sync", native_write_file_sync, 2),
@@ -3607,6 +3611,24 @@ mod tests {
         let res = rt
             .execute_script(&script, "test_version.js")
             .expect("version script should execute");
+        assert!(matches!(res, JsResult::Boolean(true)));
+    }
+
+    #[test]
+    fn bench_globals_gated_behind_bench_feature() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let expected_type = if cfg!(feature = "bench") {
+            "function"
+        } else {
+            "undefined"
+        };
+        let script = format!(
+            "module.exports = (typeof __kod_bench_noop === '{0}' && typeof __kod_bench_add === '{0}');",
+            expected_type
+        );
+        let res = rt
+            .execute_script(&script, "test_bench_gate.js")
+            .expect("bench gate script should execute");
         assert!(matches!(res, JsResult::Boolean(true)));
     }
 }

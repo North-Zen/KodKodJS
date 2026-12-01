@@ -7,6 +7,9 @@ license.workspace = true
 description.workspace = true
 repository.workspace = true
 
+[features]
+bench = []
+
 [dependencies]
 kod_tuner = { workspace = true }
 mozjs = { workspace = true }
