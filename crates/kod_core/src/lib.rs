@@ -182,7 +182,7 @@ unsafe extern "C" fn jq_run_jobs(raw_cx: *mut jsapi::JSContext) {
 
     while HasAnyMicroTasks(&cx) {
         rooted!(in(raw_cx) let mut dequeued = UndefinedValue());
-        JS_DequeueNextMicroTask(&cx, dequeued.handle_mut().into());
+        JS_DequeueNextMicroTask(&cx, dequeued.handle_mut());
 
         let raw_job = ToMaybeWrappedJSMicroTask(&dequeued.get());
         if !HasAnyMicroTasks(&cx) {
@@ -778,15 +778,15 @@ unsafe extern "C" fn native_os_memory(
                 {
                     total = val * 1024;
                 }
-            } else if line.starts_with("MemAvailable:") || line.starts_with("MemFree:") {
-                if free == 0 {
-                    if let Some(val) = line
-                        .split_whitespace()
-                        .nth(1)
-                        .and_then(|v| v.parse::<u64>().ok())
-                    {
-                        free = val * 1024;
-                    }
+            } else if (line.starts_with("MemAvailable:") || line.starts_with("MemFree:"))
+                && free == 0
+            {
+                if let Some(val) = line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|v| v.parse::<u64>().ok())
+                {
+                    free = val * 1024;
                 }
             }
         }
@@ -1958,14 +1958,14 @@ unsafe extern "C" fn native_dlopen(
     let args = JS_CallArgsFromVp(argc, vp);
     if args.argc_ < 2 {
         let msg = CString::new("dlopen requires (filename, exports)").unwrap();
-        jsapi::JS_ReportErrorASCII(cx, b"%s\0".as_ptr() as *const _, msg.as_ptr());
+        jsapi::JS_ReportErrorASCII(cx, c"%s".as_ptr(), msg.as_ptr());
         return false;
     }
     let filename_val = *args.argv_.add(0);
     let exports_val = *args.argv_.add(1);
     if !filename_val.is_string() || !exports_val.is_object() {
         let msg = CString::new("dlopen requires (string, object)").unwrap();
-        jsapi::JS_ReportErrorASCII(cx, b"%s\0".as_ptr() as *const _, msg.as_ptr());
+        jsapi::JS_ReportErrorASCII(cx, c"%s".as_ptr(), msg.as_ptr());
         return false;
     }
     let Some(cx_non_null) = NonNull::new(cx) else {
@@ -1983,7 +1983,7 @@ unsafe extern "C" fn native_dlopen(
         Err(err) => {
             if !jsapi::JS_IsExceptionPending(cx) {
                 let c_err = CString::new(err).unwrap_or_else(|_| CString::new("dlopen failed").unwrap());
-                jsapi::JS_ReportErrorASCII(cx, b"%s\0".as_ptr() as *const _, c_err.as_ptr());
+                jsapi::JS_ReportErrorASCII(cx, c"%s".as_ptr(), c_err.as_ptr());
             }
             false
         }

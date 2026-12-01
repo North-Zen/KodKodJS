@@ -78,6 +78,12 @@ impl EsmCacheGuard {
     }
 }
 
+impl Default for EsmCacheGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for EsmCacheGuard {
     fn drop(&mut self) {
         ESM_CACHE.with(|c| c.borrow_mut().clear());
@@ -589,6 +595,9 @@ unsafe fn report_js_error(cx: *mut jsapi::JSContext, msg: &str) {
 }
 
 /// SpiderMonkey `HostLoadImportedModule` hook (handles both static `import` and dynamic `import()`).
+///
+/// # Safety
+/// Caller (`mozjs` runtime) must pass valid, non-dangling SpiderMonkey `JSContext` and handle pointers.
 pub unsafe extern "C" fn module_load_hook(
     raw_cx: *mut jsapi::JSContext,
     referrer: jsapi::Handle<*mut jsapi::JSScript>,
@@ -764,6 +773,9 @@ pub unsafe extern "C" fn module_load_hook(
 }
 
 /// SpiderMonkey `HostGetImportMetaProperties` hook (populates `import.meta.url`).
+///
+/// # Safety
+/// Caller (`mozjs` runtime) must pass valid SpiderMonkey `JSContext`, module, and metadata handles.
 pub unsafe extern "C" fn module_metadata_hook(
     raw_cx: *mut jsapi::JSContext,
     module_record: jsapi::Handle<*mut jsapi::JSObject>,
@@ -798,6 +810,9 @@ pub unsafe extern "C" fn module_metadata_hook(
 /// Compile, link, and start evaluating an entry ES Module.
 /// Returns the module evaluation promise object (if any) so the caller can drive
 /// the event loop and then call `finish_esm_evaluation`.
+///
+/// # Safety
+/// `cx` must be a valid active SpiderMonkey `JSContext` and `global` must be a rooted global object in `cx`.
 pub unsafe fn start_esm_entry(
     cx: &mut JSContext,
     global: HandleObject,
@@ -869,6 +884,9 @@ pub unsafe fn start_esm_entry(
 }
 
 /// Verify the module evaluation promise did not reject after the event loop completes.
+///
+/// # Safety
+/// `cx` must be a valid active SpiderMonkey `JSContext`, `global` a rooted global, and `eval_promise_ptr` (if `Some`) a valid `JSObject` pointer.
 pub unsafe fn finish_esm_evaluation(
     cx: &mut JSContext,
     global: HandleObject,

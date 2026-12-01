@@ -57,10 +57,12 @@ pub fn transpile_ts_with_map(
         .build(&program);
     let scoping = sem_ret.semantic.into_scoping();
 
-    let mut transform_options = TransformOptions::default();
-    transform_options.jsx = JsxOptions {
-        runtime: JsxRuntime::Classic,
-        ..JsxOptions::enable()
+    let transform_options = TransformOptions {
+        jsx: JsxOptions {
+            runtime: JsxRuntime::Classic,
+            ..JsxOptions::enable()
+        },
+        ..Default::default()
     };
 
     let tr_ret = Transformer::new(&allocator, path, &transform_options)

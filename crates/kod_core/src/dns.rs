@@ -23,7 +23,7 @@ pub fn lookup_sync(hostname: &str, family: u8) -> Result<Vec<DnsLookupEntry>, St
     let addrs = match addrs {
         Ok(a) if !a.is_empty() => a,
         Ok(_) => return Err(format!("ENOTFOUND: getaddrinfo ENOTFOUND {}", hostname)),
-        Err(e) => return Err(format!("{}: getaddrinfo {}", e.to_string(), hostname)),
+        Err(e) => return Err(format!("{}: getaddrinfo {}", e, hostname)),
     };
 
     let mut entries = Vec::new();

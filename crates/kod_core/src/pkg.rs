@@ -149,11 +149,12 @@ fn select_best_version(
     let range_str = range.unwrap_or("latest").trim();
 
     // Fast path: if requesting "latest" or "*" and dist-tags.latest exists, prefer it.
-    if (range_str.is_empty() || range_str == "latest") && latest_tag.is_some() {
-        let tag_ver = latest_tag.unwrap();
-        if let Some(entry) = versions_obj.get(tag_ver) {
-            if let Ok(ver) = Version::parse(tag_ver) {
-                return extract_resolved_version(ver, entry, pkg_name);
+    if range_str.is_empty() || range_str == "latest" {
+        if let Some(tag_ver) = latest_tag {
+            if let Some(entry) = versions_obj.get(tag_ver) {
+                if let Ok(ver) = Version::parse(tag_ver) {
+                    return extract_resolved_version(ver, entry, pkg_name);
+                }
             }
         }
     }

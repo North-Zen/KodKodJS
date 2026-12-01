@@ -215,7 +215,7 @@ pub fn poll_worker_events() -> String {
         if q.is_empty() {
             "[]".to_string()
         } else {
-            let drained: Vec<WorkerEvent> = q.drain(..).collect();
+            let drained: Vec<WorkerEvent> = std::mem::take(q);
             serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
         }
     } else {
