@@ -67,7 +67,7 @@ Tetapi:
 
 ### Fase 0 — Kejujuran & Kebersihan Repo
 
-- [ ] **0.1 README jujur.** Hapus/ganti klaim "parity". Buat tabel status per modul `node:*`: `stable` / `partial` / `stub` dengan catatan gap utama (pakai temuan §5). Tandai Windows sebagai *experimental* (lihat Fase 6).
+- [x] **0.1 README jujur.** Hapus/ganti klaim "parity". Buat tabel status per modul `node:*`: `stable` / `partial` / `stub` dengan catatan gap utama (pakai temuan §5). Tandai Windows sebagai *experimental* (lihat Fase 6).
   **AC:** setiap modul berstatus `stable` punya test differential (Fase 3).
 - [ ] **0.2 Commit `Cargo.lock`** — hapus dari `.gitignore:5`, commit file lock.
   **AC:** `git ls-files Cargo.lock` tidak kosong; cache key CI `hashFiles('**/Cargo.lock')` jadi bermakna.
@@ -77,7 +77,7 @@ Tetapi:
 - [ ] **0.6 Versi konsisten:** `process.version`, `process.versions` dari `CARGO_PKG_VERSION` (A14).
 - [ ] **0.7 Pindahkan `__kod_bench_*`** ke balik cargo feature `bench` (A13).
 - [ ] **0.8 Benchmark:** tarik angka dari `benchmarks/README.md` sampai metodologi diperbaiki (Fase 7). Benchmark tidak boleh menulis file ke dalam repo (`mock_salt.txt`).
-- [ ] **0.9 `main.js` di root** — hapus atau pindahkan ke `examples/`.
+- [x] **0.9 `main.js` di root** — hapus atau pindahkan ke `examples/`.
 
 ### Fase 1 — CI Gate
 

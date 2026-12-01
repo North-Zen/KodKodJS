@@ -10,15 +10,15 @@ JavaScript Runtime powered by SpiderMonkey and Rust.
 
 ## Overview
 
-KodKodJS focuses on runtime-level concurrency and resource management for server workloads:
+KodKodJS is an **experimental, pre-1.0** JavaScript runtime. It is not a drop-in replacement for Node.js or Bun; see [Module Status](#module-status) for what works today.
 
 - **Engine**: Mozilla SpiderMonkey (via `mozjs`).
-- **Compatibility**: Targets Node.js built-in APIs (`node:*`) and Node-API (N-API).
-- **Concurrency & Scheduling**:
-  - Class-based threadpools (separate pools for blocking I/O, CPU tasks, and DNS).
+- **Compatibility**: Implements a partial subset of Node.js built-in APIs (`node:*`) and an experimental subset of Node-API (N-API).
+- **Concurrency & Scheduling** (experimental):
   - Multi-worker distribution (`SO_REUSEPORT` / IOCP).
-  - Container-aware memory boundaries (cgroups v1/v2).
-  - Event loop lag monitoring and load shedding.
+  - cgroup v1/v2 memory detection (reported via `--stats`; not yet applied as a heap limit).
+  - Event loop lag measurement and HTTP/1 load shedding.
+  - Adaptive pool sizing is not implemented yet.
 - **Binary**: Standalone executable `kod` (`kod <file.js>`).
 
 ---
@@ -84,7 +84,7 @@ cargo check
 cargo build --release
 
 # Run KodKodJS
-./target/release/kod main.js
+./target/release/kod examples/hello.js
 ```
 
 ---
@@ -121,12 +121,35 @@ kod add <package>
 
 ---
 
-## Runtime Capabilities & Design
+## Runtime Capabilities & Status
 
-- **Module & Language Support**: CommonJS (`require`, `node_modules`, `exports`), ES Modules (`.mjs`, `"type": "module"`, `import.meta.url`, dynamic `import()`, top-level `await`), and native TypeScript/JSX (`.ts`, `.tsx`, `.mts`, `.cts` via `oxc`).
-- **Node.js & Native Addons**: Core `node:*` modules (`fs`, `path`, `events`, `buffer`, `http`, `https`, `tls`, `net`, `dgram`, `http2`, `dns`, `crypto`, `zlib`, `stream`, `url`, `child_process`, `worker_threads`, `cluster`, `async_hooks`/`AsyncLocalStorage`, `vm`, `readline`, `perf_hooks`) plus N-API `.node` addon loading (`process.dlopen`).
-- **Web / WinterTC & Built-in Tooling**: `fetch`, `WebSocket`, `AbortController`, `Headers`/`Request`/`Response`, `FormData`, `Blob`/`File`, WHATWG Streams, `crypto.subtle`, `bun:sqlite`/`node:sqlite`, `kod test`, `kod build`, and `kod install` / `kod add`.
-- **Concurrency & Resource Control**: Isolated threadpools per workload class (I/O, CPU, DNS), `SO_REUSEPORT` multi-worker clustering (`--workers [N|auto]`), cgroup-aware heap limits, and event-loop lag load shedding (HTTP 503).
+> **Status notice:** KodKodJS is **experimental / pre-1.0**. Do not treat it as drop-in Node.js or Bun parity yet. Windows support is **experimental**.
+
+- **Module & Language Support (`partial`)**: CommonJS (`require`, `node_modules`, `exports`), ES Modules (`.mjs`, `"type": "module"`, `import.meta.url`, dynamic `import()`, top-level `await`), and TypeScript/JSX transpilation (`.ts`, `.tsx`, `.mts`, `.cts` via `oxc`).
+- **Node.js & Native Addons (`partial` / `experimental`)**: Subset of `node:*` modules (`fs`, `path`, `events`, `buffer`, `http`, `https`, `tls`, `net`, `dgram`, `http2`, `dns`, `crypto`, `zlib`, `stream`, `url`, `child_process`, `worker_threads`, `cluster`, `async_hooks`/`AsyncLocalStorage`, `vm`, `readline`, `perf_hooks`) plus experimental N-API `.node` addon loading (`process.dlopen`).
+- **Web / WinterTC & Built-in Tooling (`partial` / `experimental`)**: `fetch`, `WebSocket`, `AbortController`, `Headers`/`Request`/`Response`, `FormData`, `Blob`/`File`, WHATWG Streams, `crypto.subtle` (subset), `bun:sqlite`/`node:sqlite`, `kod test`, `kod build`, and `kod install` / `kod add`.
+- **Concurrency (experimental)**: `SO_REUSEPORT` multi-worker clustering (`--workers [N|auto]`), cgroup v1/v2 memory detection (telemetry only), and HTTP/1 event-loop lag load shedding (HTTP 503).
+
+### Module Status
+
+Status legend: `stable` = backed by passing differential tests against Node.js; `partial` = works for common cases with known gaps; `experimental` = may be unsafe or incomplete; `stub` = not reliable. **No module is `stable` yet**, because the differential test harness does not exist yet.
+
+| Area | Status | Known Gaps |
+| :--- | :--- | :--- |
+| JS / ESM / CJS / TS execution | `partial` | Error propagation, uncaught exceptions, and exit codes are incomplete; differential tests pending |
+| `node:events`, `node:path` (POSIX) | `partial` | Listener exception handling; `path.win32` is a stub |
+| `node:fs` | `partial` | Async methods wrap sync calls; missing several fd/stream APIs; Windows path handling |
+| `node:buffer` | `partial` | Missing several typed read/write methods and encodings (`utf16le`, `base64url`) |
+| `node:stream` | `partial` | Byte-based `highWaterMark` backpressure not yet enforced |
+| `node:http` / `node:https` | `partial` | Hardening in progress (bounds, header validation, streaming bodies, real `remoteAddress`) |
+| `node:http2` | `experimental` | Missing per-stream buffer bounds and full flow control |
+| `node:crypto` / WebCrypto | `partial` | Missing `sign`/`verify` asymmetric keys, `generateKeyPair`, `scrypt`, `ECDH` |
+| `node:child_process` | `partial` | `spawnSync` concurrency/bounds and Windows `.cmd`/`.bat` handling need fixes |
+| `node:assert` | `stub` | `deepStrictEqual` currently uses `JSON.stringify` (unreliable for Map/Set/NaN/prototypes) |
+| N-API (`process.dlopen`) | `experimental` | Subset of N-API; finalizers, refcounting, and ~65 N-API functions missing or incomplete |
+| Package manager (`kod install` / `add`) | `experimental` | Integrity verification (`shasum`/`sha512`) and conflict resolution incomplete |
+| Auto-tuner (`kod_tuner`) | `stub` | Currently telemetry-only (`--stats`); heap limit and adaptive pool resizing not yet applied |
+| Windows support | `experimental` | Path handling, `.cmd` spawning, and socket options need hardening |
 
 ---
 
