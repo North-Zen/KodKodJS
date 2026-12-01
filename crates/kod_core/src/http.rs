@@ -4,6 +4,7 @@
 //! response dispatching for `node:http`, and outbound client HTTP requests (`fetch`).
 
 use kod_tuner::{ConcurrencySupervisor, HeapGovernor, LoadShedder};
+use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -12,7 +13,6 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
-use socket2::{Domain, Protocol, Socket, Type};
 
 pub fn bind_reuseport_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
     let domain = if addr.is_ipv6() {
@@ -452,7 +452,8 @@ pub fn send_client_request(
 ) {
     ACTIVE_CLIENT_REQUESTS.fetch_add(1, Ordering::SeqCst);
     get_runtime().spawn(async move {
-        let res = execute_client_request(&method, &url_str, headers, body, reject_unauthorized).await;
+        let res =
+            execute_client_request(&method, &url_str, headers, body, reject_unauthorized).await;
         let mut item = match res {
             Ok(resp) => resp,
             Err(err) => HttpClientResponseItem {
@@ -540,7 +541,11 @@ async fn execute_single_request_bytes(
         None => (host_port, default_port),
     };
 
-    let connect_host = if host == "localhost" { "127.0.0.1" } else { host };
+    let connect_host = if host == "localhost" {
+        "127.0.0.1"
+    } else {
+        host
+    };
     let addr = format!("{}:{}", connect_host, port);
     let tcp_stream = tokio::net::TcpStream::connect(&addr)
         .await
@@ -603,7 +608,10 @@ async fn perform_http_exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     }
 
     if let Some(ref b) = body {
-        if !custom_headers.keys().any(|k| k.eq_ignore_ascii_case("content-length")) {
+        if !custom_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("content-length"))
+        {
             req_wire.push_str(&format!("Content-Length: {}\r\n", b.len()));
         }
         req_wire.push_str("\r\n");
@@ -627,7 +635,10 @@ async fn perform_http_exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         match socket.read(&mut tmp).await {
             Ok(0) => break,
             Ok(n) => buf.extend_from_slice(&tmp[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && find_header_end(&buf).is_some() => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::UnexpectedEof
+                    && find_header_end(&buf).is_some() =>
+            {
                 break;
             }
             Err(e) => return Err(format!("Read error: {}", e)),

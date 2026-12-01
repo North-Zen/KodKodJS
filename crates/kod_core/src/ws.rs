@@ -245,10 +245,7 @@ pub fn ws_server_start(port: u16, host: &str) -> Result<(u64, u16), String> {
         .map_err(|e| format!("Invalid address {}: {}", addr_str, e))?;
     let std_listener =
         crate::http::bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
-    let bound_port = std_listener
-        .local_addr()
-        .map_err(|e| e.to_string())?
-        .port();
+    let bound_port = std_listener.local_addr().map_err(|e| e.to_string())?.port();
 
     let server_id = NEXT_WS_SERVER_ID.fetch_add(1, Ordering::SeqCst);
     ACTIVE_WS_SERVERS.fetch_add(1, Ordering::SeqCst);

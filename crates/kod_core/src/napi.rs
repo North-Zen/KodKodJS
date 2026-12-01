@@ -8,14 +8,17 @@ use mozjs::context::JSContext;
 use mozjs::conversions::{jsstr_to_string, ToJSValConvertible};
 use mozjs::gc::RootedTraceableBox;
 use mozjs::jsapi::{self, Heap, JS_CallArgsFromVp, JS_GetFunctionObject, JS_ObjectIsFunction};
-use mozjs::jsval::{BooleanValue, DoubleValue, Int32Value, JSVal, NullValue, ObjectValue, UndefinedValue};
+use mozjs::jsval::{
+    BooleanValue, DoubleValue, Int32Value, JSVal, NullValue, ObjectValue, UndefinedValue,
+};
 use mozjs::rooted;
 use mozjs::rust::wrappers2::{
     Call, Construct, CurrentGlobalOrNull, GetArrayLength, IsArray, JS_ClearPendingException,
     JS_DefineProperty, JS_DeletePropertyById, JS_GetElement, JS_GetPendingException,
     JS_GetProperty, JS_GetPropertyById, JS_HasInstance, JS_HasProperty, JS_HasPropertyById,
-    JS_IsExceptionPending, JS_NewPlainObject, JS_SetElement, JS_SetPendingException, JS_SetProperty,
-    JS_SetPropertyById, JS_ValueToId, NewArrayObject1, NewFunctionWithReserved, StrictlyEqual,
+    JS_IsExceptionPending, JS_NewPlainObject, JS_SetElement, JS_SetPendingException,
+    JS_SetProperty, JS_SetPropertyById, JS_ValueToId, NewArrayObject1, NewFunctionWithReserved,
+    StrictlyEqual,
 };
 use mozjs::rust::HandleObject;
 use std::cell::RefCell;
@@ -373,7 +376,8 @@ impl NapiEnvImpl {
     }
 
     fn set_error(&mut self, code: napi_status, msg: &str) -> napi_status {
-        self.last_error_msg = CString::new(msg).unwrap_or_else(|_| CString::new("N-API error").unwrap());
+        self.last_error_msg =
+            CString::new(msg).unwrap_or_else(|_| CString::new("N-API error").unwrap());
         self.last_error.error_message = self.last_error_msg.as_ptr();
         self.last_error.error_code = code;
         code
@@ -451,7 +455,12 @@ unsafe fn unwrap_val(v: napi_value) -> Option<JSVal> {
     }
 }
 
-unsafe fn make_js_error(env: &mut NapiEnvImpl, ctor_name: &[u8], msg: *const c_char, code: *const c_char) -> JSVal {
+unsafe fn make_js_error(
+    env: &mut NapiEnvImpl,
+    ctor_name: &[u8],
+    msg: *const c_char,
+    code: *const c_char,
+) -> JSVal {
     let raw_cx = env.cx;
     let mut cx = env.js_cx();
     let msg_str = if msg.is_null() {
@@ -480,7 +489,13 @@ unsafe fn make_js_error(env: &mut NapiEnvImpl, ctor_name: &[u8], msg: *const c_c
             length_: 1,
             elements_: args_arr.as_ptr() as *mut JSVal,
         };
-        let _ = Construct(&mut cx, ctor_val.handle(), new_target.handle(), &args, err_obj.handle_mut());
+        let _ = Construct(
+            &mut cx,
+            ctor_val.handle(),
+            new_target.handle(),
+            &args,
+            err_obj.handle_mut(),
+        );
     }
     if err_obj.get().is_null() {
         err_obj.set(JS_NewPlainObject(&mut cx));
@@ -601,23 +616,29 @@ pub unsafe fn dlopen_node_addon(
 
     let registered_mod = LAST_REGISTERED_MODULE.with(|slot| slot.borrow_mut().take());
 
-    let register_fn: unsafe extern "C" fn(napi_env, napi_value) -> napi_value =
-        if let Some(mod_ptr) = registered_mod {
-            if mod_ptr.is_null() {
-                return Err(format!("Addon '{}' registered a null napi_module", filename));
+    let register_fn: unsafe extern "C" fn(napi_env, napi_value) -> napi_value = if let Some(
+        mod_ptr,
+    ) =
+        registered_mod
+    {
+        if mod_ptr.is_null() {
+            return Err(format!(
+                "Addon '{}' registered a null napi_module",
+                filename
+            ));
+        }
+        match (*mod_ptr).nm_register_func {
+            Some(f) => f,
+            None => {
+                return Err(format!("Addon '{}' has no nm_register_func", filename));
             }
-            match (*mod_ptr).nm_register_func {
-                Some(f) => f,
-                None => {
-                    return Err(format!("Addon '{}' has no nm_register_func", filename));
-                }
-            }
-        } else {
-            let sym: libloading::Symbol<unsafe extern "C" fn(napi_env, napi_value) -> napi_value> =
+        }
+    } else {
+        let sym: libloading::Symbol<unsafe extern "C" fn(napi_env, napi_value) -> napi_value> =
                 lib.get(b"napi_register_module_v1\0")
                     .map_err(|e| format!("Addon '{}' did not call napi_module_register and has no napi_register_module_v1: {}", filename, e))?;
-            *sym
-        };
+        *sym
+    };
 
     LOADED_LIBRARIES.with(|libs| libs.borrow_mut().push(lib));
 
@@ -1031,7 +1052,10 @@ pub unsafe extern "C" fn napi_create_error(
     let msg_cstr = CString::new(msg_str).unwrap_or_default();
     let code_cstr = if let Some(cv) = unwrap_val(code) {
         if cv.is_string() {
-            Some(CString::new(jsstr_to_string(&cx, NonNull::new_unchecked(cv.to_string()))).unwrap_or_default())
+            Some(
+                CString::new(jsstr_to_string(&cx, NonNull::new_unchecked(cv.to_string())))
+                    .unwrap_or_default(),
+            )
         } else {
             None
         }
@@ -1042,7 +1066,10 @@ pub unsafe extern "C" fn napi_create_error(
         env_ref,
         b"Error\0",
         msg_cstr.as_ptr(),
-        code_cstr.as_ref().map(|c| c.as_ptr()).unwrap_or(ptr::null()),
+        code_cstr
+            .as_ref()
+            .map(|c| c.as_ptr())
+            .unwrap_or(ptr::null()),
     );
     *result = env_ref.alloc_value(err_val);
     env_ref.clear_error()
@@ -1071,7 +1098,10 @@ pub unsafe extern "C" fn napi_create_type_error(
     let msg_cstr = CString::new(msg_str).unwrap_or_default();
     let code_cstr = if let Some(cv) = unwrap_val(code) {
         if cv.is_string() {
-            Some(CString::new(jsstr_to_string(&cx, NonNull::new_unchecked(cv.to_string()))).unwrap_or_default())
+            Some(
+                CString::new(jsstr_to_string(&cx, NonNull::new_unchecked(cv.to_string())))
+                    .unwrap_or_default(),
+            )
         } else {
             None
         }
@@ -1082,7 +1112,10 @@ pub unsafe extern "C" fn napi_create_type_error(
         env_ref,
         b"TypeError\0",
         msg_cstr.as_ptr(),
-        code_cstr.as_ref().map(|c| c.as_ptr()).unwrap_or(ptr::null()),
+        code_cstr
+            .as_ref()
+            .map(|c| c.as_ptr())
+            .unwrap_or(ptr::null()),
     );
     *result = env_ref.alloc_value(err_val);
     env_ref.clear_error()
@@ -1487,7 +1520,11 @@ pub unsafe extern "C" fn napi_throw(env: napi_env, error: napi_value) -> napi_st
     let raw_cx = (*env).cx;
     let mut cx = (*env).js_cx();
     rooted!(in(raw_cx) let err_root = val);
-    JS_SetPendingException(&mut cx, err_root.handle(), jsapi::ExceptionStackBehavior::Capture);
+    JS_SetPendingException(
+        &mut cx,
+        err_root.handle(),
+        jsapi::ExceptionStackBehavior::Capture,
+    );
     (*env).clear_error()
 }
 
@@ -1507,7 +1544,11 @@ pub unsafe extern "C" fn napi_throw_error(
     let raw_cx = env_ref.cx;
     let mut cx = env_ref.js_cx();
     rooted!(in(raw_cx) let err_root = err_val);
-    JS_SetPendingException(&mut cx, err_root.handle(), jsapi::ExceptionStackBehavior::Capture);
+    JS_SetPendingException(
+        &mut cx,
+        err_root.handle(),
+        jsapi::ExceptionStackBehavior::Capture,
+    );
     env_ref.clear_error()
 }
 
@@ -1527,7 +1568,11 @@ pub unsafe extern "C" fn napi_throw_type_error(
     let raw_cx = env_ref.cx;
     let mut cx = env_ref.js_cx();
     rooted!(in(raw_cx) let err_root = err_val);
-    JS_SetPendingException(&mut cx, err_root.handle(), jsapi::ExceptionStackBehavior::Capture);
+    JS_SetPendingException(
+        &mut cx,
+        err_root.handle(),
+        jsapi::ExceptionStackBehavior::Capture,
+    );
     env_ref.clear_error()
 }
 
@@ -1690,7 +1735,12 @@ pub unsafe extern "C" fn napi_define_properties(
         let mut cx = env_ref.js_cx();
         rooted!(in(raw_cx) let obj_root = obj_val);
         rooted!(in(raw_cx) let val_root = prop_val);
-        let _ = JS_SetProperty(&mut cx, obj_root.handle(), name_cstr.as_ptr(), val_root.handle());
+        let _ = JS_SetProperty(
+            &mut cx,
+            obj_root.handle(),
+            name_cstr.as_ptr(),
+            val_root.handle(),
+        );
     }
     env_ref.clear_error()
 }
@@ -2097,7 +2147,13 @@ pub unsafe extern "C" fn napi_get_property_names(
         elements_: args_arr.as_ptr() as *mut JSVal,
     };
     rooted!(in(raw_cx) let mut rval = UndefinedValue());
-    if !Call(&mut cx, object_ctor.handle(), keys_fn.handle(), &args, rval.handle_mut()) {
+    if !Call(
+        &mut cx,
+        object_ctor.handle(),
+        keys_fn.handle(),
+        &args,
+        rval.handle_mut(),
+    ) {
         if JS_IsExceptionPending(&cx) {
             return napi_pending_exception;
         }
@@ -2314,7 +2370,10 @@ pub unsafe extern "C" fn napi_is_buffer(
     env_ref.clear_error()
 }
 
-unsafe fn create_buffer_object(env_ref: &mut NapiEnvImpl, length: usize) -> Result<*mut jsapi::JSObject, napi_status> {
+unsafe fn create_buffer_object(
+    env_ref: &mut NapiEnvImpl,
+    length: usize,
+) -> Result<*mut jsapi::JSObject, napi_status> {
     let raw_cx = env_ref.cx;
     let mut cx = env_ref.js_cx();
     // Create an ArrayBuffer so the backing store is out-of-line (stable pointer) when length > 0,
@@ -2350,8 +2409,13 @@ unsafe fn create_buffer_object(env_ref: &mut NapiEnvImpl, length: usize) -> Resu
                 elements_: args_arr.as_ptr() as *mut JSVal,
             };
             rooted!(in(raw_cx) let mut rval = UndefinedValue());
-            if Call(&mut cx, buf_ctor.handle(), from_fn.handle(), &args, rval.handle_mut())
-                && rval.get().is_object()
+            if Call(
+                &mut cx,
+                buf_ctor.handle(),
+                from_fn.handle(),
+                &args,
+                rval.handle_mut(),
+            ) && rval.get().is_object()
             {
                 return Ok(rval.get().to_object());
             }
@@ -2437,7 +2501,9 @@ pub unsafe extern "C" fn napi_get_buffer_info(
     }
     let env_ref = &mut *env;
     let obj = match unwrap_val(value) {
-        Some(v) if v.is_object() && jsapi::JS_IsArrayBufferViewObject(v.to_object()) => v.to_object(),
+        Some(v) if v.is_object() && jsapi::JS_IsArrayBufferViewObject(v.to_object()) => {
+            v.to_object()
+        }
         _ => return env_ref.set_error(napi_object_expected, "Expected Buffer/TypedArray"),
     };
     if !length.is_null() {
@@ -2568,17 +2634,60 @@ pub unsafe extern "C" fn napi_create_typedarray(
     rooted!(in(raw_cx) let ab_root = ab);
     let len_i64 = length as i64;
     let ta = match type_ {
-        napi_int8_array => jsapi::JS_NewInt8ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
-        napi_uint8_array => jsapi::JS_NewUint8ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
-        napi_uint8_clamped_array => jsapi::JS_NewUint8ClampedArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
-        napi_int16_array => jsapi::JS_NewInt16ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
-        napi_uint16_array => jsapi::JS_NewUint16ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
-        napi_int32_array => jsapi::JS_NewInt32ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
-        napi_uint32_array => jsapi::JS_NewUint32ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
-        napi_float32_array => jsapi::JS_NewFloat32ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
-        napi_float64_array => jsapi::JS_NewFloat64ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
-        napi_bigint64_array => jsapi::JS_NewBigInt64ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
-        napi_biguint64_array => jsapi::JS_NewBigUint64ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64),
+        napi_int8_array => {
+            jsapi::JS_NewInt8ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64)
+        }
+        napi_uint8_array => {
+            jsapi::JS_NewUint8ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64)
+        }
+        napi_uint8_clamped_array => jsapi::JS_NewUint8ClampedArrayWithBuffer(
+            raw_cx,
+            ab_root.handle().into(),
+            byte_offset,
+            len_i64,
+        ),
+        napi_int16_array => {
+            jsapi::JS_NewInt16ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64)
+        }
+        napi_uint16_array => jsapi::JS_NewUint16ArrayWithBuffer(
+            raw_cx,
+            ab_root.handle().into(),
+            byte_offset,
+            len_i64,
+        ),
+        napi_int32_array => {
+            jsapi::JS_NewInt32ArrayWithBuffer(raw_cx, ab_root.handle().into(), byte_offset, len_i64)
+        }
+        napi_uint32_array => jsapi::JS_NewUint32ArrayWithBuffer(
+            raw_cx,
+            ab_root.handle().into(),
+            byte_offset,
+            len_i64,
+        ),
+        napi_float32_array => jsapi::JS_NewFloat32ArrayWithBuffer(
+            raw_cx,
+            ab_root.handle().into(),
+            byte_offset,
+            len_i64,
+        ),
+        napi_float64_array => jsapi::JS_NewFloat64ArrayWithBuffer(
+            raw_cx,
+            ab_root.handle().into(),
+            byte_offset,
+            len_i64,
+        ),
+        napi_bigint64_array => jsapi::JS_NewBigInt64ArrayWithBuffer(
+            raw_cx,
+            ab_root.handle().into(),
+            byte_offset,
+            len_i64,
+        ),
+        napi_biguint64_array => jsapi::JS_NewBigUint64ArrayWithBuffer(
+            raw_cx,
+            ab_root.handle().into(),
+            byte_offset,
+            len_i64,
+        ),
         _ => return env_ref.set_error(napi_invalid_arg, "Invalid typedarray type"),
     };
     if ta.is_null() {
@@ -2640,7 +2749,8 @@ pub unsafe extern "C" fn napi_get_typedarray_info(
         let raw_cx = env_ref.cx;
         rooted!(in(raw_cx) let ta_root = ta);
         let mut is_shared = false;
-        let ab = jsapi::JS_GetArrayBufferViewBuffer(raw_cx, ta_root.handle().into(), &mut is_shared);
+        let ab =
+            jsapi::JS_GetArrayBufferViewBuffer(raw_cx, ta_root.handle().into(), &mut is_shared);
         if ab.is_null() {
             return env_ref.set_error(napi_generic_failure, "Failed to get ArrayBuffer");
         }
@@ -2694,7 +2804,11 @@ pub unsafe extern "C" fn napi_resolve_deferred(
     let raw_cx = env_ref.cx;
     rooted!(in(raw_cx) let promise_root = d.promise.get());
     rooted!(in(raw_cx) let res_root = res_val);
-    if !jsapi::ResolvePromise(raw_cx, promise_root.handle().into(), res_root.handle().into()) {
+    if !jsapi::ResolvePromise(
+        raw_cx,
+        promise_root.handle().into(),
+        res_root.handle().into(),
+    ) {
         return env_ref.set_error(napi_generic_failure, "Failed to resolve promise");
     }
     env_ref.clear_error()
@@ -2717,7 +2831,11 @@ pub unsafe extern "C" fn napi_reject_deferred(
     let raw_cx = env_ref.cx;
     rooted!(in(raw_cx) let promise_root = d.promise.get());
     rooted!(in(raw_cx) let rej_root = rej_val);
-    if !jsapi::RejectPromise(raw_cx, promise_root.handle().into(), rej_root.handle().into()) {
+    if !jsapi::RejectPromise(
+        raw_cx,
+        promise_root.handle().into(),
+        rej_root.handle().into(),
+    ) {
         return env_ref.set_error(napi_generic_failure, "Failed to reject promise");
     }
     env_ref.clear_error()
@@ -2814,7 +2932,10 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
         return napi_invalid_arg;
     }
     if func.is_null() && call_js_cb.is_none() {
-        return (*env).set_error(napi_invalid_arg, "Either func or call_js_cb must be provided");
+        return (*env).set_error(
+            napi_invalid_arg,
+            "Either func or call_js_cb must be provided",
+        );
     }
 
     let mut func_ref: napi_ref = ptr::null_mut();
@@ -2957,7 +3078,11 @@ pub unsafe extern "C" fn napi_define_class(
     properties: *const napi_property_descriptor,
     result: *mut napi_value,
 ) -> napi_status {
-    if env.is_null() || constructor.is_none() || result.is_null() || (property_count > 0 && properties.is_null()) {
+    if env.is_null()
+        || constructor.is_none()
+        || result.is_null()
+        || (property_count > 0 && properties.is_null())
+    {
         return napi_invalid_arg;
     }
     let env_ref = &mut *env;
@@ -3038,7 +3163,8 @@ pub unsafe extern "C" fn napi_define_class(
             } else {
                 proto_napi
             };
-            let st = napi_define_properties(env, target, 1, desc as *const napi_property_descriptor);
+            let st =
+                napi_define_properties(env, target, 1, desc as *const napi_property_descriptor);
             if st != napi_ok {
                 return st;
             }

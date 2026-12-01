@@ -52,7 +52,10 @@ fn value_ref_to_json(val: ValueRef<'_>) -> serde_json::Value {
     }
 }
 
-fn row_to_json(row: &rusqlite::Row<'_>, col_names: &[String]) -> rusqlite::Result<serde_json::Value> {
+fn row_to_json(
+    row: &rusqlite::Row<'_>,
+    col_names: &[String],
+) -> rusqlite::Result<serde_json::Value> {
     let mut map = serde_json::Map::with_capacity(col_names.len());
     for (idx, name) in col_names.iter().enumerate() {
         let val = row.get_ref(idx)?;
@@ -125,7 +128,10 @@ pub fn db_get(db_id: u64, sql: &str, params_json: &str) -> Result<String, String
     let mut rows = stmt
         .query(params_from_iter(params.iter()))
         .map_err(|e| format!("SQLite query error: {}", e))?;
-    match rows.next().map_err(|e| format!("SQLite row error: {}", e))? {
+    match rows
+        .next()
+        .map_err(|e| format!("SQLite row error: {}", e))?
+    {
         Some(row) => {
             let val = row_to_json(row, &col_names)
                 .map_err(|e| format!("SQLite row conversion error: {}", e))?;
@@ -150,7 +156,10 @@ pub fn db_all(db_id: u64, sql: &str, params_json: &str) -> Result<String, String
         .query(params_from_iter(params.iter()))
         .map_err(|e| format!("SQLite query error: {}", e))?;
     let mut out = Vec::new();
-    while let Some(row) = rows.next().map_err(|e| format!("SQLite row error: {}", e))? {
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| format!("SQLite row error: {}", e))?
+    {
         let val = row_to_json(row, &col_names)
             .map_err(|e| format!("SQLite row conversion error: {}", e))?;
         out.push(val);

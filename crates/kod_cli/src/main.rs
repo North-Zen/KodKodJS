@@ -121,11 +121,9 @@ fn run_repl(mut runtime: Runtime) -> anyhow::Result<()> {
 fn get_worker_count(workers_opt: &Option<String>) -> usize {
     match workers_opt {
         None => 1,
-        Some(val) if val.is_empty() || val == "auto" => {
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1)
-        }
+        Some(val) if val.is_empty() || val == "auto" => std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
         Some(val) => val.parse::<usize>().unwrap_or(1).max(1),
     }
 }
@@ -604,9 +602,15 @@ fn main() -> anyhow::Result<()> {
             println!("Total HTTP Requests:       {}", metrics.total_requests);
             println!("Active Concurrent Sockets: {}", metrics.active_requests);
             println!("Rejected (Load Shedding):  {}", metrics.rejected_requests);
-            println!("Event Loop Lag (EMA):      {:.2} ms", metrics.event_loop_lag_ms);
+            println!(
+                "Event Loop Lag (EMA):      {:.2} ms",
+                metrics.event_loop_lag_ms
+            );
             println!("Event Loop Total Ticks:    {}", metrics.event_loop_ticks);
-            println!("Container Heap Limit:      {} MB", metrics.heap_limit_bytes / (1024 * 1024));
+            println!(
+                "Container Heap Limit:      {} MB",
+                metrics.heap_limit_bytes / (1024 * 1024)
+            );
             println!("==================================================");
         }
     } else {

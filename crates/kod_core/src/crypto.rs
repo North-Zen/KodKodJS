@@ -3,10 +3,10 @@
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
 use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
-use sha2::digest::Digest;
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use sha1::Sha1;
+use sha2::digest::Digest;
 use sha2::{Sha256, Sha384, Sha512};
 
 type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
@@ -124,7 +124,9 @@ pub fn cipher_op(
     tag_hex: &str,
     is_encrypt: bool,
 ) -> String {
-    let res = cipher_op_inner(algo, key_hex, iv_hex, data_hex, aad_hex, tag_hex, is_encrypt);
+    let res = cipher_op_inner(
+        algo, key_hex, iv_hex, data_hex, aad_hex, tag_hex, is_encrypt,
+    );
     let payload = match res {
         Ok((data, tag)) => CipherResult {
             ok: true,
@@ -139,7 +141,8 @@ pub fn cipher_op(
             error: Some(err),
         },
     };
-    serde_json::to_string(&payload).unwrap_or_else(|_| r#"{"ok":false,"error":"Serialization error"}"#.to_string())
+    serde_json::to_string(&payload)
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"Serialization error"}"#.to_string())
 }
 
 fn cipher_op_inner(
@@ -163,23 +166,36 @@ fn cipher_op_inner(
     match algo.to_lowercase().as_str() {
         "aes-256-gcm" => {
             if key.len() != 32 {
-                return Err(format!("Invalid key length for aes-256-gcm: expected 32, got {}", key.len()));
+                return Err(format!(
+                    "Invalid key length for aes-256-gcm: expected 32, got {}",
+                    key.len()
+                ));
             }
             if iv.len() != 12 {
-                return Err(format!("Invalid IV length for aes-256-gcm: expected 12, got {}", iv.len()));
+                return Err(format!(
+                    "Invalid IV length for aes-256-gcm: expected 12, got {}",
+                    iv.len()
+                ));
             }
             let cipher = Aes256Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
             let nonce = Nonce::from_slice(&iv);
             if is_encrypt {
                 let ciphertext_with_tag = cipher
-                    .encrypt(nonce, Payload { msg: &data, aad: &aad })
+                    .encrypt(
+                        nonce,
+                        Payload {
+                            msg: &data,
+                            aad: &aad,
+                        },
+                    )
                     .map_err(|_| "AES-256-GCM encryption failed".to_string())?;
                 let split = ciphertext_with_tag.len() - 16;
                 let ct = ciphertext_with_tag[..split].to_vec();
                 let tag = ciphertext_with_tag[split..].to_vec();
                 Ok((ct, Some(tag)))
             } else {
-                let tag = hex::decode(tag_hex).map_err(|e| format!("Invalid auth tag hex: {}", e))?;
+                let tag =
+                    hex::decode(tag_hex).map_err(|e| format!("Invalid auth tag hex: {}", e))?;
                 if tag.len() != 16 {
                     return Err("Invalid auth tag length: expected 16 bytes".to_string());
                 }
@@ -187,30 +203,49 @@ fn cipher_op_inner(
                 combined.extend_from_slice(&data);
                 combined.extend_from_slice(&tag);
                 let pt = cipher
-                    .decrypt(nonce, Payload { msg: &combined, aad: &aad })
+                    .decrypt(
+                        nonce,
+                        Payload {
+                            msg: &combined,
+                            aad: &aad,
+                        },
+                    )
                     .map_err(|_| "Unsupported state or unable to authenticate data".to_string())?;
                 Ok((pt, None))
             }
         }
         "aes-128-gcm" => {
             if key.len() != 16 {
-                return Err(format!("Invalid key length for aes-128-gcm: expected 16, got {}", key.len()));
+                return Err(format!(
+                    "Invalid key length for aes-128-gcm: expected 16, got {}",
+                    key.len()
+                ));
             }
             if iv.len() != 12 {
-                return Err(format!("Invalid IV length for aes-128-gcm: expected 12, got {}", iv.len()));
+                return Err(format!(
+                    "Invalid IV length for aes-128-gcm: expected 12, got {}",
+                    iv.len()
+                ));
             }
             let cipher = Aes128Gcm::new_from_slice(&key).map_err(|e| e.to_string())?;
             let nonce = Nonce::from_slice(&iv);
             if is_encrypt {
                 let ciphertext_with_tag = cipher
-                    .encrypt(nonce, Payload { msg: &data, aad: &aad })
+                    .encrypt(
+                        nonce,
+                        Payload {
+                            msg: &data,
+                            aad: &aad,
+                        },
+                    )
                     .map_err(|_| "AES-128-GCM encryption failed".to_string())?;
                 let split = ciphertext_with_tag.len() - 16;
                 let ct = ciphertext_with_tag[..split].to_vec();
                 let tag = ciphertext_with_tag[split..].to_vec();
                 Ok((ct, Some(tag)))
             } else {
-                let tag = hex::decode(tag_hex).map_err(|e| format!("Invalid auth tag hex: {}", e))?;
+                let tag =
+                    hex::decode(tag_hex).map_err(|e| format!("Invalid auth tag hex: {}", e))?;
                 if tag.len() != 16 {
                     return Err("Invalid auth tag length: expected 16 bytes".to_string());
                 }
@@ -218,17 +253,29 @@ fn cipher_op_inner(
                 combined.extend_from_slice(&data);
                 combined.extend_from_slice(&tag);
                 let pt = cipher
-                    .decrypt(nonce, Payload { msg: &combined, aad: &aad })
+                    .decrypt(
+                        nonce,
+                        Payload {
+                            msg: &combined,
+                            aad: &aad,
+                        },
+                    )
                     .map_err(|_| "Unsupported state or unable to authenticate data".to_string())?;
                 Ok((pt, None))
             }
         }
         "aes-256-cbc" => {
             if key.len() != 32 {
-                return Err(format!("Invalid key length for aes-256-cbc: expected 32, got {}", key.len()));
+                return Err(format!(
+                    "Invalid key length for aes-256-cbc: expected 32, got {}",
+                    key.len()
+                ));
             }
             if iv.len() != 16 {
-                return Err(format!("Invalid IV length for aes-256-cbc: expected 16, got {}", iv.len()));
+                return Err(format!(
+                    "Invalid IV length for aes-256-cbc: expected 16, got {}",
+                    iv.len()
+                ));
             }
             if is_encrypt {
                 let enc = Aes256CbcEnc::new_from_slices(&key, &iv).map_err(|e| e.to_string())?;
@@ -249,10 +296,16 @@ fn cipher_op_inner(
         }
         "aes-128-cbc" => {
             if key.len() != 16 {
-                return Err(format!("Invalid key length for aes-128-cbc: expected 16, got {}", key.len()));
+                return Err(format!(
+                    "Invalid key length for aes-128-cbc: expected 16, got {}",
+                    key.len()
+                ));
             }
             if iv.len() != 16 {
-                return Err(format!("Invalid IV length for aes-128-cbc: expected 16, got {}", iv.len()));
+                return Err(format!(
+                    "Invalid IV length for aes-128-cbc: expected 16, got {}",
+                    iv.len()
+                ));
             }
             if is_encrypt {
                 let enc = Aes128CbcEnc::new_from_slices(&key, &iv).map_err(|e| e.to_string())?;

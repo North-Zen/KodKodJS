@@ -37,11 +37,7 @@ pub fn transpile_ts_with_map(
 
     let parsed = Parser::new(&allocator, source, source_type).parse();
     if !parsed.diagnostics.is_empty() {
-        let msgs: Vec<String> = parsed
-            .diagnostics
-            .iter()
-            .map(|d| d.to_string())
-            .collect();
+        let msgs: Vec<String> = parsed.diagnostics.iter().map(|d| d.to_string()).collect();
         return Err(format!(
             "TypeScript parse error in '{}': {}",
             filename,
@@ -68,11 +64,7 @@ pub fn transpile_ts_with_map(
     let tr_ret = Transformer::new(&allocator, path, &transform_options)
         .build_with_scoping(scoping, &mut program);
     if !tr_ret.diagnostics.is_empty() {
-        let msgs: Vec<String> = tr_ret
-            .diagnostics
-            .iter()
-            .map(|d| d.to_string())
-            .collect();
+        let msgs: Vec<String> = tr_ret.diagnostics.iter().map(|d| d.to_string()).collect();
         return Err(format!(
             "TypeScript transform error in '{}': {}",
             filename,
@@ -316,21 +308,23 @@ mod tests {
     fn detects_esm_syntax() {
         assert!(has_esm_syntax("import x from 'y';"));
         assert!(has_esm_syntax("export const a = 1;"));
-        assert!(!has_esm_syntax("const a = require('y'); module.exports = a;"));
+        assert!(!has_esm_syntax(
+            "const a = require('y'); module.exports = a;"
+        ));
     }
 
     #[test]
     fn generates_source_map_and_resolves_original_ts_lines() {
         let src = [
-            "interface User {",       // line 1
-            "  id: number;",          // line 2
-            "  name: string;",        // line 3
-            "}",                      // line 4
-            "type Role = 'admin';",   // line 5
+            "interface User {",        // line 1
+            "  id: number;",           // line 2
+            "  name: string;",         // line 3
+            "}",                       // line 4
+            "type Role = 'admin';",    // line 5
             "function boom(): void {", // line 6
             "  throw new Error('x');", // line 7
-            "}",                      // line 8
-            "boom();",                // line 9
+            "}",                       // line 8
+            "boom();",                 // line 9
         ]
         .join("\n");
 
@@ -346,12 +340,17 @@ mod tests {
             .lines()
             .enumerate()
             .find_map(|(idx, line)| {
-                line.find("throw").map(|col| (idx as u32 + 1, col as u32 + 1))
+                line.find("throw")
+                    .map(|col| (idx as u32 + 1, col as u32 + 1))
             })
             .expect("generated JS should contain throw");
 
         // In stripped JS, `throw` is near line 2 (much earlier than line 7).
-        assert!(gen_line.0 < 7, "expected stripped JS line < 7, got {}", gen_line.0);
+        assert!(
+            gen_line.0 < 7,
+            "expected stripped JS line < 7, got {}",
+            gen_line.0
+        );
 
         let (orig_line, _orig_col) =
             resolve_ts_location(filename, gen_line.0, gen_line.1).expect("should resolve location");

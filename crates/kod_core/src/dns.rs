@@ -17,7 +17,9 @@ pub fn lookup_sync(hostname: &str, family: u8) -> Result<Vec<DnsLookupEntry>, St
     };
 
     let addrs: Result<Vec<SocketAddr>, std::io::Error> = rt.block_on(async {
-        tokio::net::lookup_host(&host_port).await.map(|iter| iter.collect())
+        tokio::net::lookup_host(&host_port)
+            .await
+            .map(|iter| iter.collect())
     });
 
     let addrs = match addrs {
@@ -44,7 +46,10 @@ pub fn lookup_sync(hostname: &str, family: u8) -> Result<Vec<DnsLookupEntry>, St
     }
 
     if entries.is_empty() {
-        return Err(format!("ENODATA: dns lookup returned no results for family {}", family));
+        return Err(format!(
+            "ENODATA: dns lookup returned no results for family {}",
+            family
+        ));
     }
 
     Ok(entries)

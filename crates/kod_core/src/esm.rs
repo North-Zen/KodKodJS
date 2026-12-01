@@ -178,7 +178,11 @@ pub fn file_url_to_path(url: &str) -> Option<PathBuf> {
     {
         if decoded.starts_with('/')
             && decoded.as_bytes().get(2) == Some(&b':')
-            && decoded.as_bytes().get(1).map(|b| b.is_ascii_alphabetic()).unwrap_or(false)
+            && decoded
+                .as_bytes()
+                .get(1)
+                .map(|b| b.is_ascii_alphabetic())
+                .unwrap_or(false)
         {
             decoded = decoded[1..].to_string();
         }
@@ -215,8 +219,15 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 enum ResolvedModule {
-    Builtin { canonical_url: String, require_id: String },
-    File { canonical_url: String, path: PathBuf, kind: FileModuleKind },
+    Builtin {
+        canonical_url: String,
+        require_id: String,
+    },
+    File {
+        canonical_url: String,
+        path: PathBuf,
+        kind: FileModuleKind,
+    },
 }
 
 #[derive(Copy, Clone, PartialEq, Eq)]
@@ -308,11 +319,7 @@ fn pick_conditional_export(val: &serde_json::Value) -> Option<String> {
     }
 }
 
-fn resolve_package_json_entry(
-    pkg_dir: &Path,
-    pkg_path: &Path,
-    subpath: &str,
-) -> Option<PathBuf> {
+fn resolve_package_json_entry(pkg_dir: &Path, pkg_path: &Path, subpath: &str) -> Option<PathBuf> {
     let content = std::fs::read_to_string(pkg_path).ok()?;
     let json: serde_json::Value = serde_json::from_str(&content).ok()?;
 
@@ -464,17 +471,30 @@ fn resolve_module(
             .ok_or_else(|| format!("Invalid file URL '{}'", specifier))?;
         probe_file_with_extensions(&p)
             .ok_or_else(|| format!("Cannot find module '{}'", specifier))?
-    } else if specifier.starts_with("./") || specifier.starts_with("../") || specifier.starts_with('/') {
+    } else if specifier.starts_with("./")
+        || specifier.starts_with("../")
+        || specifier.starts_with('/')
+    {
         let candidate = if specifier.starts_with('/') {
             PathBuf::from(specifier)
         } else {
             base_dir.join(specifier)
         };
-        probe_file_with_extensions(&candidate)
-            .ok_or_else(|| format!("Cannot find module '{}' imported from '{}'", specifier, base_dir.display()))?
+        probe_file_with_extensions(&candidate).ok_or_else(|| {
+            format!(
+                "Cannot find module '{}' imported from '{}'",
+                specifier,
+                base_dir.display()
+            )
+        })?
     } else {
-        resolve_bare_node_modules(&base_dir, specifier)
-            .ok_or_else(|| format!("Cannot find package '{}' imported from '{}'", specifier, base_dir.display()))?
+        resolve_bare_node_modules(&base_dir, specifier).ok_or_else(|| {
+            format!(
+                "Cannot find package '{}' imported from '{}'",
+                specifier,
+                base_dir.display()
+            )
+        })?
     };
 
     let canonical_path = std::fs::canonicalize(&resolved_path).unwrap_or(resolved_path);
@@ -505,8 +525,12 @@ unsafe fn store_in_cache(
     rooted!(in(raw_cx) let global = global_ptr);
     rooted!(in(raw_cx) let mut cache_val = UndefinedValue());
     let cache_prop = CString::new("__kod_esm_cache").unwrap();
-    if JS_GetProperty(raw_cx, global.handle().into(), cache_prop.as_ptr(), cache_val.handle_mut().into())
-        && cache_val.get().is_object()
+    if JS_GetProperty(
+        raw_cx,
+        global.handle().into(),
+        cache_prop.as_ptr(),
+        cache_val.handle_mut().into(),
+    ) && cache_val.get().is_object()
     {
         rooted!(in(raw_cx) let cache_obj = cache_val.get().to_object());
         rooted!(in(raw_cx) let mod_val = ObjectValue(module_obj));
@@ -530,7 +554,10 @@ unsafe fn set_module_private_url(cx: &mut JSContext, module_obj: *mut jsapi::JSO
     jsapi::SetModulePrivate(module_obj, &val as *const jsapi::Value);
 }
 
-unsafe fn synthesize_cjs_wrapper_source(cx: &mut JSContext, require_id: &str) -> Result<String, ()> {
+unsafe fn synthesize_cjs_wrapper_source(
+    cx: &mut JSContext,
+    require_id: &str,
+) -> Result<String, ()> {
     let raw_cx = cx.raw_cx();
     let global_ptr = CurrentGlobalOrNull(raw_cx);
     if global_ptr.is_null() {
@@ -553,7 +580,10 @@ unsafe fn synthesize_cjs_wrapper_source(cx: &mut JSContext, require_id: &str) ->
         }
     }
 
-    let mut out = format!("const __m = globalThis.require({:?});\nexport default __m;\n", require_id);
+    let mut out = format!(
+        "const __m = globalThis.require({:?});\nexport default __m;\n",
+        require_id
+    );
     for k in keys {
         out.push_str(&format!("export const {} = __m.{};\n", k, k));
     }
@@ -661,22 +691,31 @@ pub unsafe extern "C" fn module_load_hook(
     }
 
     let compiled: Option<*mut jsapi::JSObject> = match resolved {
-        ResolvedModule::Builtin { canonical_url, require_id } => {
-            match synthesize_cjs_wrapper_source(&mut cx, &require_id) {
-                Ok(src) => compile_and_cache_module(&mut cx, &canonical_url, &src, false),
-                Err(()) => {
-                    let _ = FinishLoadingImportedModuleFailedWithPendingException(&mut cx, payload_handle);
-                    return true;
-                }
+        ResolvedModule::Builtin {
+            canonical_url,
+            require_id,
+        } => match synthesize_cjs_wrapper_source(&mut cx, &require_id) {
+            Ok(src) => compile_and_cache_module(&mut cx, &canonical_url, &src, false),
+            Err(()) => {
+                let _ =
+                    FinishLoadingImportedModuleFailedWithPendingException(&mut cx, payload_handle);
+                return true;
             }
-        }
-        ResolvedModule::File { canonical_url, path, kind } => match kind {
+        },
+        ResolvedModule::File {
+            canonical_url,
+            path,
+            kind,
+        } => match kind {
             FileModuleKind::Cjs => {
                 let path_str = path.to_string_lossy().into_owned();
                 match synthesize_cjs_wrapper_source(&mut cx, &path_str) {
                     Ok(src) => compile_and_cache_module(&mut cx, &canonical_url, &src, false),
                     Err(()) => {
-                        let _ = FinishLoadingImportedModuleFailedWithPendingException(&mut cx, payload_handle);
+                        let _ = FinishLoadingImportedModuleFailedWithPendingException(
+                            &mut cx,
+                            payload_handle,
+                        );
                         return true;
                     }
                 }
@@ -684,8 +723,14 @@ pub unsafe extern "C" fn module_load_hook(
             FileModuleKind::Json => match std::fs::read_to_string(&path) {
                 Ok(src) => compile_and_cache_module(&mut cx, &canonical_url, &src, true),
                 Err(e) => {
-                    report_js_error(raw_cx, &format!("Failed to read JSON module '{}': {}", path.display(), e));
-                    let _ = FinishLoadingImportedModuleFailedWithPendingException(&mut cx, payload_handle);
+                    report_js_error(
+                        raw_cx,
+                        &format!("Failed to read JSON module '{}': {}", path.display(), e),
+                    );
+                    let _ = FinishLoadingImportedModuleFailedWithPendingException(
+                        &mut cx,
+                        payload_handle,
+                    );
                     return true;
                 }
             },
@@ -715,8 +760,14 @@ pub unsafe extern "C" fn module_load_hook(
                     compile_and_cache_module(&mut cx, &canonical_url, &final_src, false)
                 }
                 Err(e) => {
-                    report_js_error(raw_cx, &format!("Failed to read module '{}': {}", path.display(), e));
-                    let _ = FinishLoadingImportedModuleFailedWithPendingException(&mut cx, payload_handle);
+                    report_js_error(
+                        raw_cx,
+                        &format!("Failed to read module '{}': {}", path.display(), e),
+                    );
+                    let _ = FinishLoadingImportedModuleFailedWithPendingException(
+                        &mut cx,
+                        payload_handle,
+                    );
                     return true;
                 }
             },
@@ -825,9 +876,10 @@ pub unsafe fn start_esm_entry(
     let actual_path = Path::new(strip_esm_prefix(filename));
     let canonical_url = path_to_file_url(actual_path);
 
-    let module_obj = compile_and_cache_module(cx, &canonical_url, source, false).ok_or_else(|| {
-        CoreError::ExecutionFailed(format!("Failed to compile ES module '{}'", filename))
-    })?;
+    let module_obj =
+        compile_and_cache_module(cx, &canonical_url, source, false).ok_or_else(|| {
+            CoreError::ExecutionFailed(format!("Failed to compile ES module '{}'", filename))
+        })?;
 
     let raw_cx = cx.raw_cx();
     rooted!(in(raw_cx) let module_root = module_obj);

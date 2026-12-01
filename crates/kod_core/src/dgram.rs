@@ -35,9 +35,17 @@ static DGRAM_SOCKETS: LazyLock<Mutex<HashMap<u64, DgramSocketEntry>>> =
 
 fn resolve_addr(host: &str, port: u16, is_v6: bool) -> Result<SocketAddr, String> {
     let normalized_host = if host.is_empty() {
-        if is_v6 { "::" } else { "0.0.0.0" }
+        if is_v6 {
+            "::"
+        } else {
+            "0.0.0.0"
+        }
     } else if host == "localhost" {
-        if is_v6 { "::1" } else { "127.0.0.1" }
+        if is_v6 {
+            "::1"
+        } else {
+            "127.0.0.1"
+        }
     } else {
         host
     };
@@ -69,10 +77,13 @@ fn addr_to_rinfo(addr: SocketAddr, size: usize) -> DgramRinfo {
 pub fn dgram_create(type_str: &str) -> u64 {
     let id = NEXT_DGRAM_ID.fetch_add(1, Ordering::SeqCst);
     let is_v6 = type_str.eq_ignore_ascii_case("udp6");
-    DGRAM_SOCKETS
-        .lock()
-        .unwrap()
-        .insert(id, DgramSocketEntry { is_v6, socket: None });
+    DGRAM_SOCKETS.lock().unwrap().insert(
+        id,
+        DgramSocketEntry {
+            is_v6,
+            socket: None,
+        },
+    );
     id
 }
 
@@ -109,7 +120,10 @@ pub fn dgram_bind(id: u64, port: u16, host: &str) -> String {
 pub fn dgram_send(id: u64, data_hex: &str, port: u16, host: &str) -> String {
     let bytes = match hex::decode(data_hex) {
         Ok(b) => b,
-        Err(e) => return serde_json::json!({ "ok": false, "error": format!("Invalid hex: {}", e) }).to_string(),
+        Err(e) => {
+            return serde_json::json!({ "ok": false, "error": format!("Invalid hex: {}", e) })
+                .to_string()
+        }
     };
     let mut map = DGRAM_SOCKETS.lock().unwrap();
     let Some(entry) = map.get_mut(&id) else {
@@ -120,7 +134,9 @@ pub fn dgram_send(id: u64, data_hex: &str, port: u16, host: &str) -> String {
         let auto_addr = if entry.is_v6 { "[::]:0" } else { "0.0.0.0:0" };
         let sock = match UdpSocket::bind(auto_addr) {
             Ok(s) => s,
-            Err(e) => return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string(),
+            Err(e) => {
+                return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string()
+            }
         };
         if let Err(e) = sock.set_nonblocking(true) {
             return serde_json::json!({ "ok": false, "error": e.to_string() }).to_string();

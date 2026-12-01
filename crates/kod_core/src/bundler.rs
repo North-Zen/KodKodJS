@@ -115,10 +115,7 @@ impl<'a> Visit<'a> for RequireAndAwaitVisitor<'a> {
         self.fn_depth -= 1;
     }
 
-    fn visit_arrow_function_expression(
-        &mut self,
-        it: &oxc_ast::ast::ArrowFunctionExpression<'a>,
-    ) {
+    fn visit_arrow_function_expression(&mut self, it: &oxc_ast::ast::ArrowFunctionExpression<'a>) {
         self.fn_depth += 1;
         walk::walk_arrow_function_expression(self, it);
         self.fn_depth -= 1;
@@ -288,9 +285,7 @@ fn module_export_name_str(name: &ModuleExportName<'_>) -> String {
     match name {
         ModuleExportName::IdentifierName(id) => id.name.to_string(),
         ModuleExportName::IdentifierReference(id) => id.name.to_string(),
-        ModuleExportName::StringLiteral(lit) => {
-            lit.value.as_str().unwrap_or_default().to_string()
-        }
+        ModuleExportName::StringLiteral(lit) => lit.value.as_str().unwrap_or_default().to_string(),
     }
 }
 
@@ -745,11 +740,8 @@ mod tests {
     use super::*;
 
     fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "kod_bundler_test_{}_{}",
-            name,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("kod_bundler_test_{}_{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -780,7 +772,10 @@ mod tests {
         assert!(bundled.contains("__kod_modules"));
         assert!(bundled.contains("__kod_require(0)"));
         assert!(bundled.contains("require(\"node:path\")"));
-        assert!(bundled.contains("\"greeting\": \"hello\"") || bundled.contains("\"greeting\":\"hello\""));
+        assert!(
+            bundled.contains("\"greeting\": \"hello\"")
+                || bundled.contains("\"greeting\":\"hello\"")
+        );
         assert!(!bundled.contains(": number"));
 
         let minified = bundle_to_string(&dir.join("entry.ts"), true).unwrap();

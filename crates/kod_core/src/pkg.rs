@@ -176,12 +176,8 @@ fn select_best_version(
         }
     }
 
-    let (ver, entry) = best.ok_or_else(|| {
-        format!(
-            "No matching version found for '{}@{}'",
-            pkg_name, range_str
-        )
-    })?;
+    let (ver, entry) =
+        best.ok_or_else(|| format!("No matching version found for '{}@{}'", pkg_name, range_str))?;
 
     extract_resolved_version(ver, entry, pkg_name)
 }
@@ -378,8 +374,7 @@ fn save_lockfile(project_dir: &Path, lock: &KodLock) -> Result<(), String> {
     let path = project_dir.join("kod.lock");
     let json = serde_json::to_string_pretty(lock)
         .map_err(|e| format!("Failed to serialize kod.lock: {}", e))?;
-    fs::write(&path, format!("{}\n", json))
-        .map_err(|e| format!("Failed to write kod.lock: {}", e))
+    fs::write(&path, format!("{}\n", json)).map_err(|e| format!("Failed to write kod.lock: {}", e))
 }
 
 /// Install all `dependencies` and `devDependencies` from `package.json` in `project_dir`.
@@ -391,10 +386,10 @@ pub fn install_from_package_json(project_dir: &Path) -> Result<Vec<(String, Stri
             project_dir.display()
         ));
     }
-    let content = fs::read_to_string(&pkg_path)
-        .map_err(|e| format!("Failed to read package.json: {}", e))?;
-    let pkg: serde_json::Value = serde_json::from_str(&content)
-        .map_err(|e| format!("Invalid package.json: {}", e))?;
+    let content =
+        fs::read_to_string(&pkg_path).map_err(|e| format!("Failed to read package.json: {}", e))?;
+    let pkg: serde_json::Value =
+        serde_json::from_str(&content).map_err(|e| format!("Invalid package.json: {}", e))?;
 
     let mut roots = Vec::new();
     for section in ["dependencies", "devDependencies"] {

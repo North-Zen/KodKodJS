@@ -156,19 +156,22 @@ async fn handle_h2_server_stream(
     let (tx, rx) = oneshot::channel::<H2ResponsePayload>();
     PENDING_H2_RESPONSES.lock().unwrap().insert(stream_id, tx);
 
-    H2_SERVER_REQUESTS.lock().unwrap().push(H2ServerRequestItem {
-        stream_id,
-        server_id,
-        method,
-        url,
-        scheme: if is_secure {
-            "https".to_string()
-        } else {
-            "http".to_string()
-        },
-        headers,
-        body_base64: B64.encode(&body_bytes),
-    });
+    H2_SERVER_REQUESTS
+        .lock()
+        .unwrap()
+        .push(H2ServerRequestItem {
+            stream_id,
+            server_id,
+            method,
+            url,
+            scheme: if is_secure {
+                "https".to_string()
+            } else {
+                "http".to_string()
+            },
+            headers,
+            body_base64: B64.encode(&body_bytes),
+        });
 
     if let Ok(payload) = rx.await {
         let status = http::StatusCode::from_u16(payload.status).unwrap_or(http::StatusCode::OK);
@@ -252,10 +255,7 @@ pub fn start_server(
     };
 
     let std_listener = bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
-    let actual_port = std_listener
-        .local_addr()
-        .map(|a| a.port())
-        .unwrap_or(port);
+    let actual_port = std_listener.local_addr().map(|a| a.port()).unwrap_or(port);
 
     let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::SeqCst);
     ACTIVE_H2_SERVERS.fetch_add(1, Ordering::SeqCst);
@@ -457,8 +457,8 @@ async fn run_client_session<IO>(
                         format!("/{}", path)
                     };
                     let uri_str = format!("{}://{}{}", scheme, auth, norm_path);
-                    let parsed_method = http::Method::from_bytes(method.as_bytes())
-                        .unwrap_or(http::Method::GET);
+                    let parsed_method =
+                        http::Method::from_bytes(method.as_bytes()).unwrap_or(http::Method::GET);
 
                     let mut builder = http::Request::builder()
                         .method(parsed_method)

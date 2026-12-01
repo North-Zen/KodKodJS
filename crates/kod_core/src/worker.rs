@@ -121,8 +121,9 @@ pub fn spawn_worker(script_or_code: &str, options_json: &str) -> Result<u64, Str
                     let (source, filename) = if is_eval {
                         (Ok(script_owned), "[worker eval]".to_string())
                     } else {
-                        let res = std::fs::read_to_string(&script_owned)
-                            .map_err(|e| format!("Failed to read worker script '{}': {}", script_owned, e));
+                        let res = std::fs::read_to_string(&script_owned).map_err(|e| {
+                            format!("Failed to read worker script '{}': {}", script_owned, e)
+                        });
                         (res, script_owned)
                     };
 

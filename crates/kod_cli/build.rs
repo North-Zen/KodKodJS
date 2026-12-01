@@ -10,7 +10,10 @@ fn main() {
         let src = std::fs::read_to_string(napi_path)
             .expect("failed to read ../kod_core/src/napi.rs for N-API exports");
         for line in src.lines() {
-            if let Some(rest) = line.trim_start().strip_prefix("pub unsafe extern \"C\" fn ") {
+            if let Some(rest) = line
+                .trim_start()
+                .strip_prefix("pub unsafe extern \"C\" fn ")
+            {
                 if let Some(sym) = rest.split('(').next().map(str::trim) {
                     if sym.starts_with("napi_") {
                         println!("cargo:rustc-link-arg=/EXPORT:{}", sym);

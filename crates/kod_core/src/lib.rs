@@ -7,8 +7,8 @@ use mozjs::context::JSContext;
 use mozjs::conversions::{jsstr_to_string, ToJSValConvertible};
 use mozjs::glue::{CreateJobQueue, DeleteJobQueue, JobQueueTraps, RustJobQueue};
 use mozjs::jsapi::{
-    self, CurrentGlobalOrNull, GetExecutionGlobalFromJSMicroTask, JS_CallArgsFromVp,
-    JS_ClearPendingException, JS_GetProperty, JS_NewGlobalObject, JS_SetProperty, JSTracer,
+    self, CurrentGlobalOrNull, GetExecutionGlobalFromJSMicroTask, JSTracer, JS_CallArgsFromVp,
+    JS_ClearPendingException, JS_GetProperty, JS_NewGlobalObject, JS_SetProperty,
     MaybeGetHostDefinedDataFromJSMicroTask, MutableHandleObject, OnNewGlobalHookOption,
     ToMaybeWrappedJSMicroTask,
 };
@@ -39,23 +39,23 @@ use rand::RngCore;
 use sha2::{Digest, Sha256, Sha384, Sha512};
 use uuid::Uuid;
 
+pub mod bundler;
+pub mod child_process;
 pub mod crypto;
-pub mod ws;
+pub mod dgram;
+pub mod dns;
+pub mod esm;
 pub mod http;
 pub mod http2;
-pub mod net;
-pub mod dgram;
 pub mod napi;
+pub mod net;
+pub mod pkg;
+pub mod sqlite;
 pub mod tls;
-pub mod zlib;
-pub mod dns;
-pub mod child_process;
-pub mod esm;
 pub mod ts;
 pub mod worker;
-pub mod sqlite;
-pub mod bundler;
-pub mod pkg;
+pub mod ws;
+pub mod zlib;
 
 const PATH_JS: &str = include_str!("../../../js/path.js");
 const EVENTS_JS: &str = include_str!("../../../js/events.js");
@@ -168,11 +168,7 @@ unsafe extern "C" fn jq_get_host_defined_global(
     true
 }
 
-unsafe extern "C" fn jq_trace_non_gc_thing_microtask(
-    _trc: *mut JSTracer,
-    _value_ptr: *mut JSVal,
-) {
-}
+unsafe extern "C" fn jq_trace_non_gc_thing_microtask(_trc: *mut JSTracer, _value_ptr: *mut JSVal) {}
 
 unsafe extern "C" fn jq_run_jobs(raw_cx: *mut jsapi::JSContext) {
     let Some(cx_ptr) = NonNull::new(raw_cx) else {
@@ -270,8 +266,9 @@ fn get_shared_engine() -> Result<Arc<SyncJsEngine>, CoreError> {
             return Ok(arc);
         }
     }
-    let engine = JSEngine::init()
-        .map_err(|_| CoreError::EngineInit("Failed to initialize SpiderMonkey JSEngine".to_string()))?;
+    let engine = JSEngine::init().map_err(|_| {
+        CoreError::EngineInit("Failed to initialize SpiderMonkey JSEngine".to_string())
+    })?;
     let arc = Arc::new(SyncJsEngine(engine));
     *guard = Some(Arc::downgrade(&arc));
     Ok(arc)
@@ -339,19 +336,17 @@ unsafe extern "C" fn native_read_file_sync(
                                 set_string_rval(cx, vp, &content);
                                 return true;
                             }
-                            Err(_) => {
-                                match std::fs::read(&path) {
-                                    Ok(bytes) => {
-                                        let hex = crate::zlib::bytes_to_hex(&bytes);
-                                        set_string_rval(cx, vp, &hex);
-                                        return true;
-                                    }
-                                    Err(_) => {
-                                        *vp = NullValue();
-                                        return true;
-                                    }
+                            Err(_) => match std::fs::read(&path) {
+                                Ok(bytes) => {
+                                    let hex = crate::zlib::bytes_to_hex(&bytes);
+                                    set_string_rval(cx, vp, &hex);
+                                    return true;
                                 }
-                            }
+                                Err(_) => {
+                                    *vp = NullValue();
+                                    return true;
+                                }
+                            },
                         }
                     }
                 }
@@ -381,10 +376,12 @@ unsafe extern "C" fn native_write_file_sync(
         if path_arg.is_string() {
             if let Some(cx_non_null) = NonNull::new(cx) {
                 let cx_wrapped = JSContext::from_ptr(cx_non_null);
-                let path = jsstr_to_string(&cx_wrapped, NonNull::new(path_arg.to_string()).unwrap());
+                let path =
+                    jsstr_to_string(&cx_wrapped, NonNull::new(path_arg.to_string()).unwrap());
 
                 if is_hex && data_arg.is_string() {
-                    let hex = jsstr_to_string(&cx_wrapped, NonNull::new(data_arg.to_string()).unwrap());
+                    let hex =
+                        jsstr_to_string(&cx_wrapped, NonNull::new(data_arg.to_string()).unwrap());
                     if let Some(bytes) = crate::zlib::hex_to_bytes(&hex) {
                         match std::fs::write(&path, &bytes) {
                             Ok(_) => {
@@ -434,12 +431,16 @@ unsafe extern "C" fn native_stat_sync(
         if path_arg.is_string() {
             if let Some(cx_non_null) = NonNull::new(cx) {
                 let cx_wrapped = JSContext::from_ptr(cx_non_null);
-                let path = jsstr_to_string(&cx_wrapped, NonNull::new(path_arg.to_string()).unwrap());
+                let path =
+                    jsstr_to_string(&cx_wrapped, NonNull::new(path_arg.to_string()).unwrap());
                 if let Ok(meta) = std::fs::metadata(&path) {
                     let is_file = meta.is_file();
                     let is_dir = meta.is_dir();
                     let size = meta.len();
-                    let json = format!(r#"{{"isFile":{},"isDirectory":{},"size":{}}}"#, is_file, is_dir, size);
+                    let json = format!(
+                        r#"{{"isFile":{},"isDirectory":{},"size":{}}}"#,
+                        is_file, is_dir, size
+                    );
                     set_string_rval(cx, vp, &json);
                     return true;
                 }
@@ -490,7 +491,9 @@ unsafe extern "C" fn native_mkdir_sync(
             false
         };
         if arg.is_string() {
-            if let (Some(non_null), Some(cx_non_null)) = (NonNull::new(arg.to_string()), NonNull::new(cx)) {
+            if let (Some(non_null), Some(cx_non_null)) =
+                (NonNull::new(arg.to_string()), NonNull::new(cx))
+            {
                 let cx_wrapped = JSContext::from_ptr(cx_non_null);
                 let path = jsstr_to_string(&cx_wrapped, non_null);
                 let res = if recursive {
@@ -528,7 +531,9 @@ unsafe extern "C" fn native_rm_sync(
             false
         };
         if arg.is_string() {
-            if let (Some(non_null), Some(cx_non_null)) = (NonNull::new(arg.to_string()), NonNull::new(cx)) {
+            if let (Some(non_null), Some(cx_non_null)) =
+                (NonNull::new(arg.to_string()), NonNull::new(cx))
+            {
                 let cx_wrapped = JSContext::from_ptr(cx_non_null);
                 let path = jsstr_to_string(&cx_wrapped, non_null);
                 let p = Path::new(&path);
@@ -836,7 +841,10 @@ unsafe extern "C" fn native_http_listen(
     let host = if args.argc_ >= 2 && (*args.argv_.add(1)).is_string() {
         if let Some(cx_non_null) = NonNull::new(cx) {
             let cx_wrapped = JSContext::from_ptr(cx_non_null);
-            jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(1)).to_string()).unwrap())
+            jsstr_to_string(
+                &cx_wrapped,
+                NonNull::new((*args.argv_.add(1)).to_string()).unwrap(),
+            )
         } else {
             "0.0.0.0".to_string()
         }
@@ -933,17 +941,26 @@ unsafe extern "C" fn native_h2_listen(
     if let Some(cx_non_null) = NonNull::new(cx) {
         let cx_wrapped = JSContext::from_ptr(cx_non_null);
         let host = if args.argc_ >= 2 && (*args.argv_.add(1)).is_string() {
-            jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(1)).to_string()).unwrap())
+            jsstr_to_string(
+                &cx_wrapped,
+                NonNull::new((*args.argv_.add(1)).to_string()).unwrap(),
+            )
         } else {
             "127.0.0.1".to_string()
         };
         let cert_pem = if args.argc_ >= 3 && (*args.argv_.add(2)).is_string() {
-            jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(2)).to_string()).unwrap())
+            jsstr_to_string(
+                &cx_wrapped,
+                NonNull::new((*args.argv_.add(2)).to_string()).unwrap(),
+            )
         } else {
             String::new()
         };
         let key_pem = if args.argc_ >= 4 && (*args.argv_.add(3)).is_string() {
-            jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(3)).to_string()).unwrap())
+            jsstr_to_string(
+                &cx_wrapped,
+                NonNull::new((*args.argv_.add(3)).to_string()).unwrap(),
+            )
         } else {
             String::new()
         };
@@ -1049,7 +1066,10 @@ unsafe extern "C" fn native_h2_connect(
         if let Some(cx_non_null) = NonNull::new(cx) {
             let cx_wrapped = JSContext::from_ptr(cx_non_null);
             let url = if (*args.argv_.add(0)).is_string() {
-                jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(0)).to_string()).unwrap())
+                jsstr_to_string(
+                    &cx_wrapped,
+                    NonNull::new((*args.argv_.add(0)).to_string()).unwrap(),
+                )
             } else {
                 String::new()
             };
@@ -1088,22 +1108,34 @@ unsafe extern "C" fn native_h2_request(
         if let Some(cx_non_null) = NonNull::new(cx) {
             let cx_wrapped = JSContext::from_ptr(cx_non_null);
             let method = if (*args.argv_.add(1)).is_string() {
-                jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(1)).to_string()).unwrap())
+                jsstr_to_string(
+                    &cx_wrapped,
+                    NonNull::new((*args.argv_.add(1)).to_string()).unwrap(),
+                )
             } else {
                 "GET".to_string()
             };
             let path = if (*args.argv_.add(2)).is_string() {
-                jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(2)).to_string()).unwrap())
+                jsstr_to_string(
+                    &cx_wrapped,
+                    NonNull::new((*args.argv_.add(2)).to_string()).unwrap(),
+                )
             } else {
                 "/".to_string()
             };
             let headers_json = if (*args.argv_.add(3)).is_string() {
-                jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(3)).to_string()).unwrap())
+                jsstr_to_string(
+                    &cx_wrapped,
+                    NonNull::new((*args.argv_.add(3)).to_string()).unwrap(),
+                )
             } else {
                 "{}".to_string()
             };
             let body_b64 = if (*args.argv_.add(4)).is_string() {
-                jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(4)).to_string()).unwrap())
+                jsstr_to_string(
+                    &cx_wrapped,
+                    NonNull::new((*args.argv_.add(4)).to_string()).unwrap(),
+                )
             } else {
                 String::new()
             };
@@ -1395,7 +1427,9 @@ unsafe extern "C" fn native_crypto_cipher(
             let aad_hex = arg_as_string(&cx_wrapped, *args.argv_.add(4));
             let tag_hex = arg_as_string(&cx_wrapped, *args.argv_.add(5));
             let is_encrypt = (*args.argv_.add(6)).is_boolean() && (*args.argv_.add(6)).to_boolean();
-            let json = crypto::cipher_op(&algo, &key_hex, &iv_hex, &data_hex, &aad_hex, &tag_hex, is_encrypt);
+            let json = crypto::cipher_op(
+                &algo, &key_hex, &iv_hex, &data_hex, &aad_hex, &tag_hex, is_encrypt,
+            );
             set_string_rval(cx, vp, &json);
             return true;
         }
@@ -1470,7 +1504,11 @@ unsafe extern "C" fn native_ws_close(
             };
             let code = if args.argc_ >= 2 && (*args.argv_.add(1)).is_int32() {
                 let c = (*args.argv_.add(1)).to_int32();
-                if c >= 1000 { Some(c as u16) } else { None }
+                if c >= 1000 {
+                    Some(c as u16)
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -1510,11 +1548,12 @@ unsafe extern "C" fn native_ws_server_start(
 
     let json = match ws::ws_server_start(port, &host) {
         Ok((server_id, bound_port)) => {
-            format!(r#"{{"ok":true,"server_id":{},"port":{}}}"#, server_id, bound_port)
+            format!(
+                r#"{{"ok":true,"server_id":{},"port":{}}}"#,
+                server_id, bound_port
+            )
         }
-        Err(err) => {
-            serde_json::json!({ "ok": false, "error": err }).to_string()
-        }
+        Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
     };
     set_string_rval(cx, vp, &json);
     true
@@ -1647,19 +1686,28 @@ unsafe extern "C" fn native_https_listen(
     let cx_wrapped = JSContext::from_ptr(cx_non_null);
 
     let host = if args.argc_ >= 2 && (*args.argv_.add(1)).is_string() {
-        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(1)).to_string()).unwrap())
+        jsstr_to_string(
+            &cx_wrapped,
+            NonNull::new((*args.argv_.add(1)).to_string()).unwrap(),
+        )
     } else {
         "0.0.0.0".to_string()
     };
 
     let cert_pem = if args.argc_ >= 3 && (*args.argv_.add(2)).is_string() {
-        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(2)).to_string()).unwrap())
+        jsstr_to_string(
+            &cx_wrapped,
+            NonNull::new((*args.argv_.add(2)).to_string()).unwrap(),
+        )
     } else {
         String::new()
     };
 
     let key_pem = if args.argc_ >= 4 && (*args.argv_.add(3)).is_string() {
-        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(3)).to_string()).unwrap())
+        jsstr_to_string(
+            &cx_wrapped,
+            NonNull::new((*args.argv_.add(3)).to_string()).unwrap(),
+        )
     } else {
         String::new()
     };
@@ -1982,7 +2030,8 @@ unsafe extern "C" fn native_dlopen(
         }
         Err(err) => {
             if !jsapi::JS_IsExceptionPending(cx) {
-                let c_err = CString::new(err).unwrap_or_else(|_| CString::new("dlopen failed").unwrap());
+                let c_err =
+                    CString::new(err).unwrap_or_else(|_| CString::new("dlopen failed").unwrap());
                 jsapi::JS_ReportErrorASCII(cx, c"%s".as_ptr(), c_err.as_ptr());
             }
             false
@@ -2043,7 +2092,8 @@ unsafe extern "C" fn native_dgram_bind(
         if host_val.is_string() {
             if let Some(cx_non_null) = NonNull::new(cx) {
                 let cx_wrapped = JSContext::from_ptr(cx_non_null);
-                let host = jsstr_to_string(&cx_wrapped, NonNull::new(host_val.to_string()).unwrap());
+                let host =
+                    jsstr_to_string(&cx_wrapped, NonNull::new(host_val.to_string()).unwrap());
                 let res = dgram::dgram_bind(id, port, &host);
                 set_string_rval(cx, vp, &res);
                 return true;
@@ -2068,8 +2118,10 @@ unsafe extern "C" fn native_dgram_send(
         if hex_val.is_string() && host_val.is_string() {
             if let Some(cx_non_null) = NonNull::new(cx) {
                 let cx_wrapped = JSContext::from_ptr(cx_non_null);
-                let data_hex = jsstr_to_string(&cx_wrapped, NonNull::new(hex_val.to_string()).unwrap());
-                let host = jsstr_to_string(&cx_wrapped, NonNull::new(host_val.to_string()).unwrap());
+                let data_hex =
+                    jsstr_to_string(&cx_wrapped, NonNull::new(hex_val.to_string()).unwrap());
+                let host =
+                    jsstr_to_string(&cx_wrapped, NonNull::new(host_val.to_string()).unwrap());
                 let res = dgram::dgram_send(id, &data_hex, port, &host);
                 set_string_rval(cx, vp, &res);
                 return true;
@@ -2135,7 +2187,10 @@ unsafe extern "C" fn native_tls_connect(
     let cx_wrapped = JSContext::from_ptr(cx_non_null);
 
     let host = if args.argc_ >= 1 && (*args.argv_.add(0)).is_string() {
-        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(0)).to_string()).unwrap())
+        jsstr_to_string(
+            &cx_wrapped,
+            NonNull::new((*args.argv_.add(0)).to_string()).unwrap(),
+        )
     } else {
         "127.0.0.1".to_string()
     };
@@ -2149,7 +2204,10 @@ unsafe extern "C" fn native_tls_connect(
     };
 
     let options_json = if args.argc_ >= 3 && (*args.argv_.add(2)).is_string() {
-        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(2)).to_string()).unwrap())
+        jsstr_to_string(
+            &cx_wrapped,
+            NonNull::new((*args.argv_.add(2)).to_string()).unwrap(),
+        )
     } else {
         "{}".to_string()
     };
@@ -2233,19 +2291,28 @@ unsafe extern "C" fn native_tls_server_listen(
     let cx_wrapped = JSContext::from_ptr(cx_non_null);
 
     let host = if args.argc_ >= 2 && (*args.argv_.add(1)).is_string() {
-        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(1)).to_string()).unwrap())
+        jsstr_to_string(
+            &cx_wrapped,
+            NonNull::new((*args.argv_.add(1)).to_string()).unwrap(),
+        )
     } else {
         "0.0.0.0".to_string()
     };
 
     let cert_pem = if args.argc_ >= 3 && (*args.argv_.add(2)).is_string() {
-        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(2)).to_string()).unwrap())
+        jsstr_to_string(
+            &cx_wrapped,
+            NonNull::new((*args.argv_.add(2)).to_string()).unwrap(),
+        )
     } else {
         String::new()
     };
 
     let key_pem = if args.argc_ >= 4 && (*args.argv_.add(3)).is_string() {
-        jsstr_to_string(&cx_wrapped, NonNull::new((*args.argv_.add(3)).to_string()).unwrap())
+        jsstr_to_string(
+            &cx_wrapped,
+            NonNull::new((*args.argv_.add(3)).to_string()).unwrap(),
+        )
     } else {
         String::new()
     };
@@ -2750,11 +2817,7 @@ impl Runtime {
         })
     }
 
-    pub fn execute_script(
-        &mut self,
-        source: &str,
-        filename: &str,
-    ) -> Result<JsResult, CoreError> {
+    pub fn execute_script(&mut self, source: &str, filename: &str) -> Result<JsResult, CoreError> {
         let cx = self.moz_runtime.cx();
         let raw_cx = unsafe { cx.raw_cx() };
 
@@ -2776,7 +2839,15 @@ impl Runtime {
                 let mut realm = AutoRealm::new_from_handle(cx, global.handle());
                 let realm_cx = &mut realm;
 
-                let native_funcs: &[(&str, unsafe extern "C" fn(*mut jsapi::JSContext, std::os::raw::c_uint, *mut JSVal) -> bool, u32)] = &[
+                let native_funcs: &[(
+                    &str,
+                    unsafe extern "C" fn(
+                        *mut jsapi::JSContext,
+                        std::os::raw::c_uint,
+                        *mut JSVal,
+                    ) -> bool,
+                    u32,
+                )] = &[
                     ("print", native_print, 1),
                     ("__kod_now", native_now, 0),
                     #[cfg(feature = "bench")]
@@ -2807,7 +2878,11 @@ impl Runtime {
                     ("__kod_http_respond", native_http_respond, 4),
                     ("__kod_http_close", native_http_close, 1),
                     ("__kod_http_client_request", native_http_client_request, 6),
-                    ("__kod_http_poll_client_responses", native_http_poll_client_responses, 0),
+                    (
+                        "__kod_http_poll_client_responses",
+                        native_http_poll_client_responses,
+                        0,
+                    ),
                     ("__kod_https_listen", native_https_listen, 4),
                     ("__kod_h2_listen", native_h2_listen, 4),
                     ("__kod_h2_poll_requests", native_h2_poll_requests, 0),
@@ -2816,12 +2891,20 @@ impl Runtime {
                     ("__kod_h2_connect", native_h2_connect, 2),
                     ("__kod_h2_request", native_h2_request, 5),
                     ("__kod_h2_close", native_h2_close, 1),
-                    ("__kod_h2_poll_client_events", native_h2_poll_client_events, 0),
+                    (
+                        "__kod_h2_poll_client_events",
+                        native_h2_poll_client_events,
+                        0,
+                    ),
                     ("__kod_crypto_hash", native_crypto_hash, 2),
                     ("__kod_crypto_hash_hex", native_crypto_hash_hex, 2),
                     ("__kod_crypto_hmac", native_crypto_hmac, 3),
                     ("__kod_crypto_pbkdf2", native_crypto_pbkdf2, 5),
-                    ("__kod_crypto_timing_safe_equal", native_crypto_timing_safe_equal, 2),
+                    (
+                        "__kod_crypto_timing_safe_equal",
+                        native_crypto_timing_safe_equal,
+                        2,
+                    ),
                     ("__kod_crypto_cipher", native_crypto_cipher, 7),
                     ("__kod_crypto_random_bytes", native_crypto_random_bytes, 1),
                     ("__kod_crypto_random_uuid", native_crypto_random_uuid, 0),
@@ -2870,8 +2953,16 @@ impl Runtime {
                     ("__kod_report_test_result", native_report_test_result, 3),
                     ("__kod_worker_get_context", native_worker_get_context, 0),
                     ("__kod_worker_spawn", native_worker_spawn, 2),
-                    ("__kod_worker_post_to_worker", native_worker_post_to_worker, 2),
-                    ("__kod_worker_post_to_parent", native_worker_post_to_parent, 1),
+                    (
+                        "__kod_worker_post_to_worker",
+                        native_worker_post_to_worker,
+                        2,
+                    ),
+                    (
+                        "__kod_worker_post_to_parent",
+                        native_worker_post_to_parent,
+                        1,
+                    ),
                     ("__kod_worker_poll_events", native_worker_poll_events, 0),
                     ("__kod_worker_poll_inbox", native_worker_poll_inbox, 0),
                     ("__kod_worker_terminate", native_worker_terminate, 1),
@@ -2885,7 +2976,8 @@ impl Runtime {
                 ];
 
                 for &(name, func, nargs) in native_funcs.iter() {
-                    let cname = CString::new(name).map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                    let cname = CString::new(name)
+                        .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
                     JS_DefineFunction(
                         realm_cx,
                         global.handle(),
@@ -3420,10 +3512,54 @@ impl Runtime {
                   return JSON.stringify(keys);
                 }};
                 "#,
-                PATH_JS, EVENTS_JS, FS_JS, BUFFER_JS, UTIL_JS, OS_JS, HTTP_JS, HTTPS_JS, CRYPTO_JS, ZLIB_JS, NET_JS, DGRAM_JS, TLS_JS, STREAM_JS, DNS_JS, URL_JS, STRING_DECODER_JS, QUERYSTRING_JS, TTY_JS, ASSERT_JS, DIAGNOSTICS_CHANNEL_JS, CHILD_PROCESS_JS, ASYNC_HOOKS_JS, TEST_RUNNER_JS, STREAMS_WEB_JS, WEB_JS, WEBSOCKET_JS, WORKER_THREADS_JS, SQLITE_JS, PERF_HOOKS_JS, READLINE_JS, VM_JS, CLUSTER_JS, HTTP2_JS, LOADER_JS
+                PATH_JS,
+                EVENTS_JS,
+                FS_JS,
+                BUFFER_JS,
+                UTIL_JS,
+                OS_JS,
+                HTTP_JS,
+                HTTPS_JS,
+                CRYPTO_JS,
+                ZLIB_JS,
+                NET_JS,
+                DGRAM_JS,
+                TLS_JS,
+                STREAM_JS,
+                DNS_JS,
+                URL_JS,
+                STRING_DECODER_JS,
+                QUERYSTRING_JS,
+                TTY_JS,
+                ASSERT_JS,
+                DIAGNOSTICS_CHANNEL_JS,
+                CHILD_PROCESS_JS,
+                ASYNC_HOOKS_JS,
+                TEST_RUNNER_JS,
+                STREAMS_WEB_JS,
+                WEB_JS,
+                WEBSOCKET_JS,
+                WORKER_THREADS_JS,
+                SQLITE_JS,
+                PERF_HOOKS_JS,
+                READLINE_JS,
+                VM_JS,
+                CLUSTER_JS,
+                HTTP2_JS,
+                LOADER_JS
             );
-            let prelude_opts = CompileOptionsWrapper::new(cx, CString::new("<prelude>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?, 1);
-            let _ = evaluate_script(cx, global.handle(), &prelude, rval.handle_mut(), prelude_opts);
+            let prelude_opts = CompileOptionsWrapper::new(
+                cx,
+                CString::new("<prelude>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?,
+                1,
+            );
+            let _ = evaluate_script(
+                cx,
+                global.handle(),
+                &prelude,
+                rval.handle_mut(),
+                prelude_opts,
+            );
 
             let _esm_cache_guard = esm::EsmCacheGuard::new();
             let rt = jsapi::JS_GetRuntime(raw_cx);
@@ -3431,16 +3567,17 @@ impl Runtime {
             jsapi::SetModuleMetadataHook(rt, Some(esm::module_metadata_hook));
 
             let clean_filename = esm::strip_esm_prefix(filename);
-            let effective_source: std::borrow::Cow<'_, str> = if ts::is_typescript_file(clean_filename) {
-                let (transpiled, map_opt) = ts::transpile_ts_with_map(source, clean_filename)
-                    .map_err(CoreError::ExecutionFailed)?;
-                if let Some(map_json) = map_opt {
-                    ts::register_source_map(clean_filename, &map_json);
-                }
-                std::borrow::Cow::Owned(transpiled)
-            } else {
-                std::borrow::Cow::Borrowed(source)
-            };
+            let effective_source: std::borrow::Cow<'_, str> =
+                if ts::is_typescript_file(clean_filename) {
+                    let (transpiled, map_opt) = ts::transpile_ts_with_map(source, clean_filename)
+                        .map_err(CoreError::ExecutionFailed)?;
+                    if let Some(map_json) = map_opt {
+                        ts::register_source_map(clean_filename, &map_json);
+                    }
+                    std::borrow::Cow::Owned(transpiled)
+                } else {
+                    std::borrow::Cow::Borrowed(source)
+                };
 
             let is_esm = esm::is_esm_entry_with_source(filename, &effective_source);
             let mut esm_eval_promise: Option<*mut jsapi::JSObject> = None;
@@ -3486,10 +3623,17 @@ impl Runtime {
             loop {
                 RunJobs(cx);
                 rooted!(in(raw_cx) let mut step_rval = UndefinedValue());
-                let loop_name = CString::new("<loop>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                let loop_name = CString::new("<loop>")
+                    .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
                 let loop_opts = CompileOptionsWrapper::new(cx, loop_name, 1);
                 let tick_start = Instant::now();
-                let _ = evaluate_script(cx, global.handle(), "__kod_step_event_loop();", step_rval.handle_mut(), loop_opts);
+                let _ = evaluate_script(
+                    cx,
+                    global.handle(),
+                    "__kod_step_event_loop();",
+                    step_rval.handle_mut(),
+                    loop_opts,
+                );
                 RunJobs(cx);
                 let tick_lag = tick_start.elapsed();
                 http::SUPERVISOR.record_tick(tick_lag);
@@ -3505,10 +3649,18 @@ impl Runtime {
 
                 if delay_ms < 0.0 {
                     rooted!(in(raw_cx) let mut has_work_rval = UndefinedValue());
-                    let work_name = CString::new("<work_check>").map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
+                    let work_name = CString::new("<work_check>")
+                        .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
                     let work_opts = CompileOptionsWrapper::new(cx, work_name, 1);
-                    let _ = evaluate_script(cx, global.handle(), "__kod_has_pending_work();", has_work_rval.handle_mut(), work_opts);
-                    let has_more = has_work_rval.get().is_boolean() && has_work_rval.get().to_boolean();
+                    let _ = evaluate_script(
+                        cx,
+                        global.handle(),
+                        "__kod_has_pending_work();",
+                        has_work_rval.handle_mut(),
+                        work_opts,
+                    );
+                    let has_more =
+                        has_work_rval.get().is_boolean() && has_work_rval.get().to_boolean();
                     if !has_more {
                         break;
                     }

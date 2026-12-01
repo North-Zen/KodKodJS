@@ -20,10 +20,7 @@ pub enum NetEvent {
     #[serde(rename = "connect")]
     Connect { socket_id: u64 },
     #[serde(rename = "data")]
-    Data {
-        socket_id: u64,
-        data_hex: String,
-    },
+    Data { socket_id: u64, data_hex: String },
     #[serde(rename = "close")]
     Close { socket_id: u64 },
     #[serde(rename = "error")]
@@ -69,7 +66,8 @@ pub fn start_net_server(port: u16, host: &str) -> Result<u64, String> {
     let socket_addr: std::net::SocketAddr = addr_str
         .parse()
         .map_err(|e| format!("Invalid address {}: {}", addr_str, e))?;
-    let std_listener = crate::http::bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
+    let std_listener =
+        crate::http::bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
 
     let server_id = NEXT_NET_SERVER_ID.fetch_add(1, Ordering::SeqCst);
     ACTIVE_NET_SERVERS.fetch_add(1, Ordering::SeqCst);
