@@ -4312,4 +4312,33 @@ mod tests {
             err
         );
     }
+
+    #[test]
+    fn crypto_throws_when_native_bindings_missing() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let res = rt
+            .execute_script(
+                r#"
+                const crypto = require('node:crypto');
+                globalThis.__kod_crypto_hash_hex = undefined;
+                globalThis.__kod_crypto_hash = undefined;
+                globalThis.__kod_crypto_random_bytes = undefined;
+                globalThis.__kod_crypto_random_uuid = undefined;
+                let threwHash = false;
+                try { crypto.createHash('sha256').update('abc').digest('hex'); } catch (_) { threwHash = true; }
+                let threwBytes = false;
+                try { crypto.randomBytes(16); } catch (_) { threwBytes = true; }
+                let threwUuid = false;
+                try { crypto.randomUUID(); } catch (_) { threwUuid = true; }
+                module.exports = (threwHash && threwBytes && threwUuid);
+                "#,
+                "test_crypto_missing_binding.js",
+            )
+            .expect("test script runs");
+        assert!(
+            matches!(res, JsResult::Boolean(true)),
+            "expected all crypto methods to throw on missing native bindings, got {:?}",
+            res
+        );
+    }
 }

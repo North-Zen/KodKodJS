@@ -44,7 +44,7 @@ class Hash {
     } else if (typeof __kod_crypto_hash === 'function') {
       hex = __kod_crypto_hash(this.algorithm, Buffer.concat(this._chunks).toString('utf8'));
     } else {
-      hex = '';
+      throw new Error('Native crypto hash binding is not available');
     }
     const buf = Buffer.from(hex, 'hex');
     if (!encoding) return buf;
@@ -88,7 +88,10 @@ function createHmac(algorithm, key) {
 
 function randomBytes(size, callback) {
   const len = Number(size) || 0;
-  const hex = typeof __kod_crypto_random_bytes === 'function' ? __kod_crypto_random_bytes(len) : '';
+  if (typeof __kod_crypto_random_bytes !== 'function') {
+    throw new Error('Native crypto randomBytes binding is not available');
+  }
+  const hex = __kod_crypto_random_bytes(len);
   const buf = Buffer.from(hex, 'hex');
   if (typeof callback === 'function') {
     setTimeout(() => callback(null, buf), 0);
@@ -98,9 +101,10 @@ function randomBytes(size, callback) {
 }
 
 function randomUUID() {
-  return typeof __kod_crypto_random_uuid === 'function'
-    ? __kod_crypto_random_uuid()
-    : '00000000-0000-0000-0000-000000000000';
+  if (typeof __kod_crypto_random_uuid !== 'function') {
+    throw new Error('Native crypto randomUUID binding is not available');
+  }
+  return __kod_crypto_random_uuid();
 }
 
 function pbkdf2Sync(password, salt, iterations, keylen, digest = 'sha256') {
@@ -320,9 +324,10 @@ const subtle = {
   async digest(algorithm, data) {
     const hashName = normalizeHashName(algorithm);
     const dataHex = toHex(data);
-    const hex = typeof __kod_crypto_hash_hex === 'function'
-      ? __kod_crypto_hash_hex(hashName, dataHex)
-      : '';
+    if (typeof __kod_crypto_hash_hex !== 'function') {
+      throw new Error('Native crypto hash binding is not available');
+    }
+    const hex = __kod_crypto_hash_hex(hashName, dataHex);
     return toArrayBuffer(Buffer.from(hex, 'hex'));
   },
 

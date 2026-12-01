@@ -114,7 +114,7 @@ Setiap task: test reproduksi dulu, lalu fix.
 - [x] **3.7 `--tune`:** implementasikan efeknya atau hapus flag (A5).
 - [x] **3.8 `JS_DefineFunction` gagal** (`lib.rs:2875-2882`) → error inisialisasi.
 - [x] **3.9 `events.js:79-87`:** exception di listener harus dilempar ulang (Node), bukan `console.error`.
-- [ ] **3.10 `crypto.js:39-48`:** binding native hilang → throw, bukan buffer kosong.
+- [x] **3.10 `crypto.js:39-48`:** binding native hilang → throw, bukan buffer kosong.
 
 **AC fase:** suite test CLI (`assert_cmd`) memverifikasi exit code untuk: throw sinkron, throw di timer, unhandled rejection, file tidak ada, flag invalid — semuanya sama dengan Node.
 
