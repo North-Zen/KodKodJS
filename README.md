@@ -55,7 +55,8 @@ KodKodJS/
 │   │       └── worker.rs   # Worker threads (`worker_threads`)
 │   └── kod_tuner/          # Concurrency auto-tuner (adaptive pools, cgroup governor, load shedder)
 ├── js/                     # Core JavaScript built-ins (`node:path`, `node:events`, `node:url`, etc.)
-├── examples/               # Smoke tests, integration suites, N-API & framework tests
+├── examples/               # Standalone runtime demo scripts
+├── tests/                  # Differential Node parity tests, integration suites & N-API fixtures
 ├── benchmarks/             # Concurrency and latency benchmark suites
 └── assets/                 # Branding assets
 ```

@@ -61,10 +61,12 @@ where
     let nd = needs_drain.clone();
 
     crate::http::get_runtime().spawn(async move {
+        let mut did_shutdown = false;
         while let Some(cmd) = rx.recv().await {
             match cmd {
                 SocketWriteCmd::Close => {
                     let _ = write_half.shutdown().await;
+                    did_shutdown = true;
                     break;
                 }
                 SocketWriteCmd::Data(data) => {
@@ -86,6 +88,9 @@ where
                     }
                 }
             }
+        }
+        if !did_shutdown {
+            let _ = write_half.shutdown().await;
         }
     });
 

@@ -122,7 +122,7 @@ Setiap task: test reproduksi dulu, lalu fix.
 
 - [x] **4.1 Harness differential:** direktori `tests/compat/<modul>/*.js`; runner (Rust integration test) menjalankan tiap file dengan `node` dan `kod`, membandingkan stdout/stderr/exit code. Node dipasang di CI (versi dipin).
 - [x] **4.2 Perbaiki `js/assert.js`:** `deepStrictEqual` sebenarnya (Map/Set/NaN/undefined/prototype/urutan kunci), `deepEqual` loose terpisah, `throws` dengan `expected`, tambah `rejects`, `match`, `fail`. Uji terhadap Node.
-- [ ] **4.3 Pindahkan test nyata keluar dari `examples/`:** demo tetap di `examples/`, test ke `tests/`. Skrip Python: ubah jadi integration test Rust atau jalankan di CI; hapus `sleep` tetap (pakai readiness check), hapus path hard-coded.
+- [x] **4.3 Pindahkan test nyata keluar dari `examples/`:** demo tetap di `examples/`, test ke `tests/`. Skrip Python: ubah jadi integration test Rust atau jalankan di CI; hapus `sleep` tetap (pakai readiness check), hapus path hard-coded.
 - [ ] **4.4 Test N-API dengan header resmi** `node_api.h` (bukan prototipe tulisan tangan di `addon.c:9-66`), mencakup class, wrap, escape scope, typedarray, threadsafe function abort; jalan di CI Linux.
 
 ### Fase 5 — Keamanan Memori N-API

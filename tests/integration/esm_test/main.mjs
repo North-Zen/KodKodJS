@@ -23,14 +23,14 @@ console.log('3. CJS interop (.cjs -> .mjs): PASS');
 
 // 4. import.meta.url
 assert.ok(typeof import.meta.url === 'string' && import.meta.url.startsWith('file://'));
-assert.ok(import.meta.url.endsWith('/examples/esm_test/main.mjs'));
+assert.ok(import.meta.url.endsWith('/tests/integration/esm_test/main.mjs'));
 console.log('4. import.meta.url:', import.meta.url);
 
 // 5. Dynamic import()
 const dyn = await import('./dynamic.mjs');
 assert.strictEqual(dyn.dynamicMessage, 'loaded dynamically!');
 assert.strictEqual(dyn.default('KodKodJS'), 'Hello, KodKodJS!');
-assert.ok(dyn.metaUrl.endsWith('/examples/esm_test/dynamic.mjs'));
+assert.ok(dyn.metaUrl.endsWith('/tests/integration/esm_test/dynamic.mjs'));
 console.log('5. Dynamic import(): PASS');
 
 // 6. Top-level await + setTimeout
