@@ -69,18 +69,12 @@ const outTa = addon.makeInt32TypedArray();
 assert.ok(outTa instanceof Int32Array);
 assert.deepStrictEqual(Array.from(outTa), [10, 20, 30]);
 
-// Test class + napi_wrap + napi_unwrap + napi_remove_wrap
+// Test class + `new` + napi_wrap + napi_unwrap + napi_remove_wrap
 assert.strictEqual(typeof addon.Counter, 'function');
 assert.strictEqual(typeof addon.Counter.prototype.getValue, 'function');
 assert.strictEqual(typeof addon.Counter.prototype.increment, 'function');
-// TODO(5.4): remove branch once napi_define_class supports `new` via JS_NewObjectForConstructor.
-const counter = process.versions.node
-  ? new addon.Counter(10)
-  : (() => {
-      const c = Object.create(addon.Counter.prototype);
-      addon.Counter.call(c, 10);
-      return c;
-    })();
+const counter = new addon.Counter(10);
+assert.ok(counter instanceof addon.Counter);
 assert.strictEqual(counter.getValue(), 10);
 assert.strictEqual(counter.increment(5), 15);
 assert.strictEqual(addon.removeCounterWrap(counter), 15);

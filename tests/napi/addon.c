@@ -403,7 +403,7 @@ static napi_value ThreadsafeAbortTest(napi_env env, napi_callback_info info) {
 
     napi_threadsafe_function tsfn = NULL;
     if (napi_create_threadsafe_function(
-            env, args[0], NULL, name, 0, 1, NULL, NULL, NULL, TsfnCallJs, &tsfn) != napi_ok) {
+            env, args[0], NULL, name, 0, 2, NULL, NULL, NULL, TsfnCallJs, &tsfn) != napi_ok) {
         napi_throw_error(env, "ERR_TSFN", "Failed to create threadsafe function");
         return NULL;
     }
@@ -416,6 +416,7 @@ static napi_value ThreadsafeAbortTest(napi_env env, napi_callback_info info) {
 
     int32_t dummy = 7;
     napi_status call_status = napi_call_threadsafe_function(tsfn, &dummy, napi_tsfn_nonblocking);
+    napi_release_threadsafe_function(tsfn, napi_tsfn_release);
     napi_value res;
     napi_create_int32(env, (int32_t)call_status, &res);
     return res;

@@ -767,6 +767,15 @@ unsafe fn make_js_error(
 // JS -> N-API Callback Trampoline
 // ============================================================================
 
+static NAPI_INSTANCE_CLASS: jsapi::JSClass = jsapi::JSClass {
+    name: c"Object".as_ptr(),
+    flags: 0,
+    cOps: ptr::null(),
+    spec: ptr::null(),
+    ext: ptr::null(),
+    oOps: ptr::null(),
+};
+
 unsafe extern "C" fn napi_js_trampoline(
     raw_cx: *mut jsapi::JSContext,
     argc: c_uint,
@@ -803,13 +812,23 @@ unsafe extern "C" fn napi_js_trampoline(
         let v = args.get(i as u32).get();
         argv.push(env.alloc_value(v));
     }
-    let this_val = args.thisv().get();
-    let this_arg = env.alloc_value(this_val);
-    let new_target_val = if args.is_constructing() {
+    let is_constructing = args.is_constructing();
+    let new_target_val = if is_constructing {
         args.new_target().get()
     } else {
         UndefinedValue()
     };
+    let this_val = if is_constructing {
+        let instance = jsapi::JS_NewObjectForConstructor(raw_cx, &NAPI_INSTANCE_CLASS, &args);
+        if instance.is_null() {
+            let _ = env.pop_scope(scope);
+            return false;
+        }
+        ObjectValue(instance)
+    } else {
+        args.thisv().get()
+    };
+    let this_arg = env.alloc_value(this_val);
     let new_target = env.alloc_value(new_target_val);
 
     let mut cb_info = NapiCallbackInfoImpl {
@@ -829,7 +848,11 @@ unsafe extern "C" fn napi_js_trampoline(
     }
 
     let ret_val = unwrap_val(ret).unwrap_or_else(UndefinedValue);
-    *vp = ret_val;
+    *vp = if is_constructing && !ret_val.is_object() {
+        unwrap_val(this_arg).unwrap_or(this_val)
+    } else {
+        ret_val
+    };
     let _ = env.pop_scope(scope);
     true
 }
