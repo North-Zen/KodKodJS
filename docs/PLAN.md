@@ -81,7 +81,7 @@ Tetapi:
 
 ### Fase 1 — CI Gate
 
-- [ ] **1.1 Workflow `ci.yml`** pada push & PR: `fmt --check`, `clippy -D warnings`, `cargo test --workspace` (Linux dulu; cache `~/.cargo` + `target` + artefak build mozjs).
+- [x] **1.1 Workflow `ci.yml`** pada push & PR: `fmt --check`, `clippy -D warnings`, `cargo test --workspace` (Linux dulu; cache `~/.cargo` + `target` + artefak build mozjs).
   **AC:** workflow hijau; branch protection `main` mewajibkan CI lolos (diatur manual oleh owner).
 - [ ] **1.2 Bersihkan semua warning clippy yang ada** (commit terpisah per crate/kategori, bukan satu mega-commit).
 
