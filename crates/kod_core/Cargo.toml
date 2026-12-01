@@ -5,14 +5,12 @@ edition.workspace = true
 authors.workspace = true
 license.workspace = true
 description.workspace = true
-homepage.workspace = true
 repository.workspace = true
 
 [dependencies]
 kod_tuner = { workspace = true }
 mozjs = { workspace = true }
 tokio = { workspace = true }
-anyhow = { workspace = true }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 serde = { workspace = true }

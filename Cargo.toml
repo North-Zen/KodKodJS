@@ -12,7 +12,6 @@ edition = "2021"
 authors = ["North-Zen"]
 license = "MIT OR Apache-2.0"
 description = "A JavaScript runtime built in Rust using SpiderMonkey (Firefox)"
-homepage = "https://github.com/North-Zen/KodKodJS"
 repository = "https://github.com/North-Zen/KodKodJS"
 
 [workspace.dependencies]
