@@ -126,6 +126,35 @@ fn cli_workers_propagates_child_non_zero_exit() {
     );
 }
 
+#[test]
+fn cli_tune_flag_validates_and_controls_tuner() {
+    let invalid = Command::new(kod_bin())
+        .arg("--tune")
+        .arg("bogus")
+        .arg("--eval")
+        .arg("1")
+        .output()
+        .expect("run kod");
+    assert!(!invalid.status.success(), "--tune bogus must fail");
+
+    let script = write_temp_script(
+        "tune_off",
+        "const m = process.tuner.getMetrics(); if (m.event_loop_ticks !== 0) throw new Error('expected 0 ticks when tune=off, got ' + m.event_loop_ticks);",
+    );
+    let out = Command::new(kod_bin())
+        .arg("--tune")
+        .arg("off")
+        .arg(&script)
+        .output()
+        .expect("run kod");
+    let _ = std::fs::remove_file(&script);
+    assert!(
+        out.status.success(),
+        "--tune off should disable event loop tuner ticks, stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn cli_rejects_non_utf8_script_path_explicitly() {

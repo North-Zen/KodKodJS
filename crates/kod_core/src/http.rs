@@ -106,6 +106,15 @@ static SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, tokio::sync::broadcast::Sen
 static CLIENT_RESPONSES: LazyLock<Mutex<Vec<HttpClientResponseItem>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 static ACTIVE_CLIENT_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static TUNER_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn set_tuner_enabled(enabled: bool) {
+    TUNER_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_tuner_enabled() -> bool {
+    TUNER_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
+}
 
 pub static SUPERVISOR: LazyLock<ConcurrencySupervisor> = LazyLock::new(|| {
     let gov = HeapGovernor::detect();
@@ -379,19 +388,21 @@ async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     SUPERVISOR.record_request_start();
     let _guard = RequestGuard;
 
-    // Check load shedder against current moving average lag
-    let metrics = SUPERVISOR.metrics();
-    if LOAD_SHEDDER.should_shed(Duration::from_secs_f64(metrics.event_loop_lag_ms / 1000.0)) {
-        SUPERVISOR.record_request_shed();
-        let body = "Service Overloaded (KodKodJS Load Shedding)\n";
-        let wire = format!(
-            "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
-            body.len(),
-            body
-        );
-        let _ = socket.write_all(wire.as_bytes()).await;
-        let _ = socket.flush().await;
-        return;
+    // Check load shedder against current moving average lag when auto-tuner is enabled
+    if is_tuner_enabled() {
+        let metrics = SUPERVISOR.metrics();
+        if LOAD_SHEDDER.should_shed(Duration::from_secs_f64(metrics.event_loop_lag_ms / 1000.0)) {
+            SUPERVISOR.record_request_shed();
+            let body = "Service Overloaded (KodKodJS Load Shedding)\n";
+            let wire = format!(
+                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = socket.write_all(wire.as_bytes()).await;
+            let _ = socket.flush().await;
+            return;
+        }
     }
 
     let mut buf = vec![0u8; 8192];

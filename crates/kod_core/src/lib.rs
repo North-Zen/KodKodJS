@@ -122,6 +122,7 @@ pub enum JsResult {
 pub struct RuntimeConfig {
     pub max_heap_bytes: Option<usize>,
     pub enable_jit: bool,
+    pub enable_tuner: bool,
 }
 
 impl Default for RuntimeConfig {
@@ -129,6 +130,7 @@ impl Default for RuntimeConfig {
         Self {
             max_heap_bytes: None,
             enable_jit: true,
+            enable_tuner: true,
         }
     }
 }
@@ -3134,6 +3136,7 @@ impl Runtime {
         };
         let job_queue = unsafe { CreateJobQueue(&traps) };
         unsafe { SetJobQueue(moz_runtime.cx_no_gc(), job_queue as *mut jsapi::JobQueue) };
+        http::set_tuner_enabled(config.enable_tuner);
 
         Ok(Self {
             moz_runtime: ManuallyDrop::new(moz_runtime),
@@ -4036,7 +4039,9 @@ impl Runtime {
                 RunJobs(cx);
                 check_microtask_and_rejections(cx, global.handle())?;
                 let tick_lag = tick_start.elapsed();
-                http::SUPERVISOR.record_tick(tick_lag);
+                if self.config.enable_tuner {
+                    http::SUPERVISOR.record_tick(tick_lag);
+                }
 
                 let val = step_rval.get();
                 let delay_ms = if val.is_double() {

@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use kod_core::{Runtime, RuntimeConfig};
 use std::collections::HashMap;
 use std::fs;
@@ -73,8 +73,8 @@ struct Cli {
     stats: bool,
 
     /// Self-tuning concurrency mode: on | off
-    #[arg(long, default_value = "on")]
-    tune: String,
+    #[arg(long, value_enum, default_value_t = TuneMode::On)]
+    tune: TuneMode,
 
     /// Number of worker processes (e.g. --workers 4 or --workers auto)
     #[arg(
@@ -89,6 +89,12 @@ struct Cli {
     /// Watch for file changes and restart automatically
     #[arg(long, default_value_t = false)]
     watch: bool,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+enum TuneMode {
+    On,
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -632,7 +638,10 @@ fn main() -> anyhow::Result<()> {
 
     tracing::debug!("Starting KodKodJS runtime (pid: {})", std::process::id());
 
-    let config = RuntimeConfig::default();
+    let config = RuntimeConfig {
+        enable_tuner: args.tune == TuneMode::On,
+        ..RuntimeConfig::default()
+    };
     let mut runtime = Runtime::new(config)?;
 
     if let Some(eval_code) = &args.eval {
