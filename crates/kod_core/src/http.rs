@@ -253,6 +253,40 @@ impl Drop for RequestGuard {
     }
 }
 
+fn is_valid_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes().all(|b| {
+            matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+                    | b'0'..=b'9'
+                    | b'A'..=b'Z'
+                    | b'a'..=b'z'
+            )
+        })
+}
+
+fn is_valid_http_header_value(s: &str) -> bool {
+    s.bytes().all(|b| b == b'\t' || (b >= 0x20 && b != 0x7f))
+}
+
+fn is_valid_http_request_target(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b > 0x20 && b != 0x7f)
+}
+
 async fn send_http_error<S: AsyncWriteExt + Unpin>(socket: &mut S, status: u16, reason: &str) {
     let wire = format!(
         "HTTP/1.1 {} {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
@@ -411,6 +445,10 @@ async fn handle_connection_with_limit<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         let mut has_connection = false;
 
         for (k, v) in &resp.headers {
+            if !is_valid_http_token(k) || !is_valid_http_header_value(v) {
+                send_http_error(socket, 500, "Internal Server Error").await;
+                return;
+            }
             if k.eq_ignore_ascii_case("content-length") {
                 has_content_length = true;
             }
@@ -452,6 +490,12 @@ pub fn send_response(
     headers: HashMap<String, String>,
     body: String,
 ) -> bool {
+    if headers
+        .iter()
+        .any(|(k, v)| !is_valid_http_token(k) || !is_valid_http_header_value(v))
+    {
+        return false;
+    }
     if let Some(tx) = PENDING_RESPONSES.lock().unwrap().remove(&req_id) {
         let _ = tx.send(HttpResponseItem {
             status,
@@ -639,6 +683,33 @@ async fn perform_http_exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     custom_headers: &HashMap<String, String>,
     body: &Option<String>,
 ) -> Result<HttpClientBytesResponse, String> {
+    if !is_valid_http_token(method) {
+        return Err(format!(
+            "ERR_INVALID_CHAR: Invalid HTTP method '{}'",
+            method
+        ));
+    }
+    if !is_valid_http_request_target(path) {
+        return Err("ERR_INVALID_CHAR: Invalid characters in request path".to_string());
+    }
+    if !is_valid_http_request_target(host) {
+        return Err("ERR_INVALID_CHAR: Invalid characters in Host header".to_string());
+    }
+    for (k, v) in custom_headers {
+        if !is_valid_http_token(k) {
+            return Err(format!(
+                "ERR_INVALID_CHAR: Header name must be a valid HTTP token '{}'",
+                k
+            ));
+        }
+        if !is_valid_http_header_value(v) {
+            return Err(format!(
+                "ERR_INVALID_CHAR: Invalid character in header content for '{}'",
+                k
+            ));
+        }
+    }
+
     let mut req_wire = format!(
         concat!(
             "{} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: KodKodJS/",
@@ -979,5 +1050,94 @@ mod tests {
         });
         assert!(res.is_err());
         assert_eq!(ACTIVE_CLIENT_REQUESTS.load(Ordering::SeqCst), before);
+    }
+
+    #[tokio::test]
+    async fn client_rejects_crlf_and_nul_in_method_path_and_headers() {
+        let (mut client, _server) = tokio::io::duplex(4096);
+        let mut bad_hdrs = HashMap::new();
+        bad_hdrs.insert("X-Test".to_string(), "ok\r\nInjected: yes".to_string());
+        assert!(
+            perform_http_exchange(&mut client, "GET", "localhost", "/", &bad_hdrs, &None)
+                .await
+                .is_err(),
+            "CRLF in header value must be rejected"
+        );
+
+        let mut bad_name = HashMap::new();
+        bad_name.insert("X-Bad\r\nName".to_string(), "ok".to_string());
+        assert!(
+            perform_http_exchange(&mut client, "GET", "localhost", "/", &bad_name, &None)
+                .await
+                .is_err(),
+            "CRLF in header name must be rejected"
+        );
+
+        assert!(
+            perform_http_exchange(
+                &mut client,
+                "GET / HTTP/1.1\r\nX: y\r\n\r\n",
+                "localhost",
+                "/",
+                &HashMap::new(),
+                &None
+            )
+            .await
+            .is_err(),
+            "CRLF/space in method must be rejected"
+        );
+
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(200),
+                perform_http_exchange(
+                    &mut client,
+                    "GET",
+                    "localhost",
+                    "/ok\r\nEvil: 1",
+                    &HashMap::new(),
+                    &None
+                )
+            )
+            .await
+            .expect("should reject before reading")
+            .is_err(),
+            "CRLF in path must be rejected"
+        );
+
+        let mut nul_hdr = HashMap::new();
+        nul_hdr.insert("X-Nul".to_string(), "a\0b".to_string());
+        assert!(
+            perform_http_exchange(&mut client, "GET", "localhost", "/", &nul_hdr, &None)
+                .await
+                .is_err(),
+            "NUL in header value must be rejected"
+        );
+    }
+
+    #[test]
+    fn js_server_response_rejects_header_injection_with_err_invalid_char() {
+        let mut rt = crate::Runtime::new(crate::RuntimeConfig::default()).expect("Runtime::new");
+        let script = r#"
+            const http = require('node:http');
+            const res = new http.ServerResponse(1);
+            let caughtVal = null;
+            let caughtName = null;
+            try {
+                res.setHeader('X-Test', 'ok\r\nInjected: 1');
+            } catch (e) {
+                caughtVal = e.code;
+            }
+            try {
+                res.setHeader('X-Bad\r\nName', 'ok');
+            } catch (e) {
+                caughtName = e.code;
+            }
+            module.exports = (caughtVal === 'ERR_INVALID_CHAR' && caughtName === 'ERR_INVALID_CHAR');
+        "#;
+        let out = rt
+            .execute_script(script, "test_header_injection.js")
+            .expect("script should execute");
+        assert!(matches!(out, crate::JsResult::Boolean(true)));
     }
 }

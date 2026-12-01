@@ -2,6 +2,48 @@
 const EventEmitter = require('events');
 const { Readable } = require('stream');
 
+const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+const INVALID_HEADER_VALUE_RE = /[\x00-\x08\x0a-\x1f\x7f]/;
+const INVALID_TARGET_CHAR_RE = /[\x00-\x20\x7f]/;
+
+function makeInvalidCharError(message) {
+  const err = new TypeError(message);
+  err.code = 'ERR_INVALID_CHAR';
+  return err;
+}
+
+function validateHeaderName(name) {
+  const s = String(name);
+  if (!HTTP_TOKEN_RE.test(s)) {
+    throw makeInvalidCharError(`Header name must be a valid HTTP token ["${s}"]`);
+  }
+  return s;
+}
+
+function validateHeaderValue(name, value) {
+  const s = String(value);
+  if (INVALID_HEADER_VALUE_RE.test(s)) {
+    throw makeInvalidCharError(`Invalid character in header content ["${name}"]`);
+  }
+  return s;
+}
+
+function validateMethod(method) {
+  const s = String(method);
+  if (!HTTP_TOKEN_RE.test(s)) {
+    throw makeInvalidCharError(`Method must be a valid HTTP token ["${s}"]`);
+  }
+  return s;
+}
+
+function validateRequestTarget(target) {
+  const s = String(target);
+  if (!s || INVALID_TARGET_CHAR_RE.test(s)) {
+    throw makeInvalidCharError('Request path contains unescaped characters');
+  }
+  return s;
+}
+
 function createSocket() {
   const socket = new EventEmitter();
   socket.readable = true;
@@ -51,7 +93,9 @@ class ServerResponse extends EventEmitter {
   }
 
   setHeader(name, value) {
-    this._headers[name.toLowerCase()] = String(value);
+    const validName = validateHeaderName(name);
+    const validValue = validateHeaderValue(validName, value);
+    this._headers[validName.toLowerCase()] = validValue;
     return this;
   }
 
@@ -352,6 +396,19 @@ globalThis.fetch = function(input, options = {}) {
     });
 
     const rejectUnauthorized = options.rejectUnauthorized !== false;
+    try {
+      validateMethod(method);
+      validateRequestTarget(url);
+      for (const [k, v] of Object.entries(rawHeaders)) {
+        validateHeaderName(k);
+        validateHeaderValue(k, v);
+      }
+    } catch (err) {
+      settled = true;
+      globalThis.__pending_client_requests.delete(id);
+      reject(err);
+      return;
+    }
     if (typeof __kod_http_client_request === 'function') {
       __kod_http_client_request(id, method, url, JSON.stringify(rawHeaders), body, rejectUnauthorized);
     } else {
@@ -367,8 +424,13 @@ class ClientRequest extends EventEmitter {
     super();
     this.url = typeof url === 'string' ? url : (options.url || `http://${options.host || 'localhost'}:${options.port || 80}${options.path || '/'}`);
     this.options = typeof url === 'object' ? url : (options || {});
-    this.method = (this.options.method || 'GET').toUpperCase();
+    this.method = validateMethod((this.options.method || 'GET').toUpperCase());
+    validateRequestTarget(this.url);
     this.headers = this.options.headers || {};
+    for (const [k, v] of Object.entries(this.headers)) {
+      validateHeaderName(k);
+      validateHeaderValue(k, v);
+    }
     this.body = '';
 
     if (typeof callback === 'function') {
