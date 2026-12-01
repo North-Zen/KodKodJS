@@ -92,7 +92,7 @@ Setiap task: test reproduksi dulu, lalu fix.
 - [x] **2.1 [CRITICAL] DoS `Content-Length`** — `http.rs:316-331`: batasi body (mis. default 16 MiB, configurable), tolak dengan 413; tolak `Content-Length` ganda/invalid dengan 400.
 - [x] **2.2 [CRITICAL] N-API type confusion** — `napi.rs:2911-2917, 2945-2957, 955-961, 518-532`: ID native disimpan sebagai properti JS biasa (writable, configurable, terbaca lewat prototype chain). Pindahkan ke **reserved slot** / `JS_SetPrivate`-equivalent / WeakMap internal yang tidak bisa diakses JS.
   **AC:** test: `Object.create(wrapped)` dan menyalin `__kod_napi_wrap_id` tidak menghasilkan pointer native milik objek lain.
-- [ ] **2.3 Overflow chunked decoding** — `http.rs:654-675`: `checked_add`, batas ukuran chunk, error bukan panic; pastikan `ACTIVE_CLIENT_REQUESTS` selalu dikurangi (guard/`Drop`).
+- [x] **2.3 Overflow chunked decoding** — `http.rs:654-675`: `checked_add`, batas ukuran chunk, error bukan panic; pastikan `ACTIVE_CLIENT_REQUESTS` selalu dikurangi (guard/`Drop`).
 - [ ] **2.4 Header injection** — `http.rs:381, 592, 598` + `js/http.js`: tolak CR/LF/NUL di nama & nilai header, method, path (`ERR_INVALID_CHAR` seperti Node).
 - [ ] **2.5 Redirect aman** — `http.rs:486-508`: jangan ikuti downgrade https→http secara default; hapus `Authorization`/`Cookie` saat pindah origin; 303 (dan 301/302 untuk POST) → GET tanpa body; batas jumlah redirect.
 - [ ] **2.6 Integritas paket** — `pkg.rs:188-213, 341-345, 355-363`: verifikasi `dist.integrity` (sha512) / `shasum`; simpan hash di lockfile; tolak tarball `http://`; validasi nama paket (tolak `..`, `/` selain scope) sebelum `node_modules.join` dan sebelum `remove_dir_all`.

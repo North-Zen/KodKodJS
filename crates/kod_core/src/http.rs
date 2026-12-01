@@ -479,6 +479,14 @@ pub fn has_active_servers() -> bool {
 // HTTP Client Implementation (fetch / request)
 // ==========================================
 
+struct ClientRequestGuard;
+
+impl Drop for ClientRequestGuard {
+    fn drop(&mut self) {
+        ACTIVE_CLIENT_REQUESTS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub fn send_client_request(
     id: u64,
     method: String,
@@ -489,6 +497,7 @@ pub fn send_client_request(
 ) {
     ACTIVE_CLIENT_REQUESTS.fetch_add(1, Ordering::SeqCst);
     get_runtime().spawn(async move {
+        let _guard = ClientRequestGuard;
         let res =
             execute_client_request(&method, &url_str, headers, body, reject_unauthorized).await;
         let mut item = match res {
@@ -504,7 +513,6 @@ pub fn send_client_request(
         };
         item.id = id;
         CLIENT_RESPONSES.lock().unwrap().push(item);
-        ACTIVE_CLIENT_REQUESTS.fetch_sub(1, Ordering::SeqCst);
     });
 }
 
@@ -711,7 +719,7 @@ async fn perform_http_exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         .map(|v| v.to_lowercase().contains("chunked"))
         .unwrap_or(false)
     {
-        decode_chunked_bytes(raw_body)
+        decode_chunked_bytes(raw_body)?
     } else {
         raw_body.to_vec()
     };
@@ -724,27 +732,75 @@ async fn perform_http_exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     })
 }
 
-fn decode_chunked_bytes(raw: &[u8]) -> Vec<u8> {
+const DEFAULT_MAX_CHUNKED_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
+
+fn decode_chunked_bytes(raw: &[u8]) -> Result<Vec<u8>, String> {
+    decode_chunked_bytes_with_limit(raw, DEFAULT_MAX_CHUNKED_BODY_BYTES)
+}
+
+fn decode_chunked_bytes_with_limit(raw: &[u8], max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    let mut pos = 0;
+    let mut pos = 0usize;
+    let mut saw_terminator = false;
+
     while pos < raw.len() {
-        let Some(rel_end) = raw[pos..].windows(2).position(|w| w == b"\r\n") else {
-            break;
-        };
-        let size_str = std::str::from_utf8(&raw[pos..pos + rel_end]).unwrap_or("");
+        let rel_end = raw[pos..]
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| "Malformed chunked encoding: missing chunk size CRLF".to_string())?;
+        let size_str = std::str::from_utf8(&raw[pos..pos + rel_end])
+            .map_err(|_| "Malformed chunked encoding: non-UTF-8 chunk size".to_string())?;
         let size_hex = size_str.split(';').next().unwrap_or("").trim();
-        let Ok(chunk_len) = usize::from_str_radix(size_hex, 16) else {
-            break;
-        };
-        pos += rel_end + 2;
+        if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!(
+                "Malformed chunked encoding: invalid chunk size '{}'",
+                size_hex
+            ));
+        }
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| "Malformed chunked encoding: chunk size overflow".to_string())?;
+
+        pos = pos
+            .checked_add(rel_end + 2)
+            .ok_or_else(|| "Malformed chunked encoding: position overflow".to_string())?;
+
         if chunk_len == 0 {
+            saw_terminator = true;
             break;
         }
-        let end = (pos + chunk_len).min(raw.len());
+
+        let new_total = out
+            .len()
+            .checked_add(chunk_len)
+            .ok_or_else(|| "Chunked response body size overflow".to_string())?;
+        if new_total > max_bytes {
+            return Err(format!(
+                "Chunked response body exceeds maximum size ({} bytes)",
+                max_bytes
+            ));
+        }
+
+        let end = pos
+            .checked_add(chunk_len)
+            .ok_or_else(|| "Malformed chunked encoding: chunk end overflow".to_string())?;
+        let next_pos = end
+            .checked_add(2)
+            .ok_or_else(|| "Malformed chunked encoding: chunk trailer overflow".to_string())?;
+        if next_pos > raw.len() {
+            return Err("Malformed chunked encoding: truncated chunk body".to_string());
+        }
+        if &raw[end..next_pos] != b"\r\n" {
+            return Err("Malformed chunked encoding: missing CRLF after chunk".to_string());
+        }
+
         out.extend_from_slice(&raw[pos..end]);
-        pos = end + 2; // skip trailing \r\n
+        pos = next_pos;
     }
-    out
+
+    if !saw_terminator {
+        return Err("Malformed chunked encoding: missing terminating 0-length chunk".to_string());
+    }
+    Ok(out)
 }
 
 pub fn poll_client_responses() -> String {
@@ -874,5 +930,54 @@ mod tests {
         server_task2.await.unwrap();
         let resp2 = String::from_utf8_lossy(&resp_buf2);
         assert!(resp2.starts_with("HTTP/1.1 200 OK"), "got: {:?}", resp2);
+    }
+
+    #[tokio::test]
+    async fn chunked_overflow_and_truncation_return_error_without_panic() {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let server_task = tokio::spawn(async move {
+            let mut req_buf = [0u8; 512];
+            let _ = server.read(&mut req_buf).await;
+            let _ = server
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nhello\r\n0\r\n\r\n",
+                )
+                .await;
+            let _ = server.shutdown().await;
+        });
+
+        let res =
+            perform_http_exchange(&mut client, "GET", "localhost", "/", &HashMap::new(), &None)
+                .await;
+        server_task.await.unwrap();
+        assert!(
+            res.is_err(),
+            "overflowing chunk size must return Err, got: {:?}",
+            res
+        );
+    }
+
+    #[test]
+    fn decode_chunked_bytes_validates_bounds_and_terminators() {
+        assert_eq!(
+            decode_chunked_bytes(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap(),
+            b"hello world"
+        );
+        assert!(decode_chunked_bytes(b"ffffffffffffffff\r\nhello\r\n0\r\n\r\n").is_err());
+        assert!(decode_chunked_bytes(b"5\r\nhello").is_err());
+        assert!(decode_chunked_bytes(b"5\r\nhello\r\n").is_err());
+        assert!(decode_chunked_bytes_with_limit(b"5\r\nhello\r\n0\r\n\r\n", 4).is_err());
+    }
+
+    #[test]
+    fn client_request_guard_decrements_on_drop() {
+        let before = ACTIVE_CLIENT_REQUESTS.load(Ordering::SeqCst);
+        ACTIVE_CLIENT_REQUESTS.fetch_add(1, Ordering::SeqCst);
+        let res = std::panic::catch_unwind(|| {
+            let _guard = ClientRequestGuard;
+            panic!("simulated panic");
+        });
+        assert!(res.is_err());
+        assert_eq!(ACTIVE_CLIENT_REQUESTS.load(Ordering::SeqCst), before);
     }
 }
