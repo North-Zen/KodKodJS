@@ -9,9 +9,13 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Component, Path, PathBuf};
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use flate2::read::GzDecoder;
 use semver::{Version, VersionReq};
 use serde::{Deserialize, Serialize};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha512};
 use tar::Archive;
 
 const NPM_REGISTRY: &str = "https://registry.npmjs.org";
@@ -27,6 +31,8 @@ pub struct KodLock {
 pub struct LockedPackage {
     pub version: String,
     pub resolved: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub integrity: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub dependencies: BTreeMap<String, String>,
 }
@@ -35,7 +41,40 @@ pub struct LockedPackage {
 struct ResolvedVersion {
     version: Version,
     tarball_url: String,
+    integrity: Option<String>,
+    shasum: Option<String>,
     dependencies: BTreeMap<String, String>,
+}
+
+fn is_valid_npm_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg != "."
+        && seg != ".."
+        && !seg.starts_with('.')
+        && !seg.starts_with('_')
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Validate an npm package name (unscoped or `@scope/name`), rejecting path traversal.
+pub fn validate_package_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.len() > 214 || name.contains('\\') || name.contains("..") {
+        return Err(format!("Invalid package name '{}'", name));
+    }
+    if let Some(rest) = name.strip_prefix('@') {
+        let Some((scope, pkg)) = rest.split_once('/') else {
+            return Err(format!("Invalid scoped package name '{}'", name));
+        };
+        if pkg.contains('/') || !is_valid_npm_segment(scope) || !is_valid_npm_segment(pkg) {
+            return Err(format!("Invalid scoped package name '{}'", name));
+        }
+        return Ok(());
+    }
+    if name.contains('/') || !is_valid_npm_segment(name) {
+        return Err(format!("Invalid package name '{}'", name));
+    }
+    Ok(())
 }
 
 /// Parse a package spec like `ms`, `ms@^2.1.0`, `@scope/pkg`, or `@scope/pkg@^1.0.0`.
@@ -124,6 +163,7 @@ fn fetch_bytes_blocking(url: &str) -> Result<Vec<u8>, String> {
 }
 
 fn fetch_registry_metadata(pkg_name: &str) -> Result<serde_json::Value, String> {
+    validate_package_name(pkg_name)?;
     let encoded_name = pkg_name.replace('/', "%2f");
     let url = format!("{}/{}", NPM_REGISTRY, encoded_name);
     let bytes = fetch_bytes_blocking(&url)?;
@@ -187,12 +227,38 @@ fn extract_resolved_version(
     entry: &serde_json::Value,
     pkg_name: &str,
 ) -> Result<ResolvedVersion, String> {
-    let tarball_url = entry
+    let dist = entry
         .get("dist")
-        .and_then(|d| d.get("tarball"))
+        .ok_or_else(|| format!("Missing dist metadata for '{}@{}'", pkg_name, version))?;
+    let tarball_url = dist
+        .get("tarball")
         .and_then(|t| t.as_str())
         .ok_or_else(|| format!("Missing dist.tarball for '{}@{}'", pkg_name, version))?
         .to_string();
+    if !tarball_url.starts_with("https://") {
+        return Err(format!(
+            "Refusing non-HTTPS tarball URL '{}' for '{}@{}'",
+            tarball_url, pkg_name, version
+        ));
+    }
+
+    let integrity = dist
+        .get("integrity")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let shasum = dist
+        .get("shasum")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    if integrity.is_none() && shasum.is_none() {
+        return Err(format!(
+            "Missing dist.integrity and dist.shasum for '{}@{}'",
+            pkg_name, version
+        ));
+    }
 
     let mut dependencies = BTreeMap::new();
     if let Some(deps) = entry.get("dependencies").and_then(|d| d.as_object()) {
@@ -206,8 +272,68 @@ fn extract_resolved_version(
     Ok(ResolvedVersion {
         version,
         tarball_url,
+        integrity,
+        shasum,
         dependencies,
     })
+}
+
+fn verify_tarball_integrity(
+    tgz_bytes: &[u8],
+    integrity: Option<&str>,
+    shasum: Option<&str>,
+) -> Result<String, String> {
+    let mut verified_str: Option<String> = None;
+
+    if let Some(sri) = integrity {
+        let mut checked_any = false;
+        for token in sri.split_whitespace() {
+            if let Some(expected_b64) = token.strip_prefix("sha512-") {
+                let actual = BASE64_STANDARD.encode(Sha512::digest(tgz_bytes));
+                if actual != expected_b64 {
+                    return Err(format!(
+                        "Tarball integrity mismatch (sha512): expected {}, got {}",
+                        expected_b64, actual
+                    ));
+                }
+                checked_any = true;
+                if verified_str.is_none() {
+                    verified_str = Some(token.to_string());
+                }
+            } else if let Some(expected_b64) = token.strip_prefix("sha256-") {
+                let actual = BASE64_STANDARD.encode(Sha256::digest(tgz_bytes));
+                if actual != expected_b64 {
+                    return Err(format!(
+                        "Tarball integrity mismatch (sha256): expected {}, got {}",
+                        expected_b64, actual
+                    ));
+                }
+                checked_any = true;
+                if verified_str.is_none() {
+                    verified_str = Some(token.to_string());
+                }
+            }
+        }
+        if !checked_any {
+            return Err(format!("Unsupported dist.integrity algorithm in '{}'", sri));
+        }
+    }
+
+    if let Some(expected_sha1) = shasum {
+        let expected_lower = expected_sha1.to_ascii_lowercase();
+        let actual_lower = hex::encode(Sha1::digest(tgz_bytes));
+        if actual_lower != expected_lower {
+            return Err(format!(
+                "Tarball shasum mismatch (sha1): expected {}, got {}",
+                expected_lower, actual_lower
+            ));
+        }
+        if verified_str.is_none() {
+            verified_str = Some(format!("sha1-{}", expected_lower));
+        }
+    }
+
+    verified_str.ok_or_else(|| "No integrity or shasum digest available to verify".to_string())
 }
 
 /// Extract an npm `.tgz` archive (stripping the leading `package/` component) into `dest_dir`.
@@ -268,6 +394,7 @@ fn installed_matching_version(
     pkg_name: &str,
     range: Option<&str>,
 ) -> Option<(Version, BTreeMap<String, String>)> {
+    validate_package_name(pkg_name).ok()?;
     let pkg_json_path = node_modules_dir.join(pkg_name).join("package.json");
     if !pkg_json_path.is_file() {
         return None;
@@ -313,6 +440,7 @@ fn install_graph(
     let mut installed_summary: Vec<(String, String)> = Vec::new();
 
     while let Some((name, range)) = queue.pop_front() {
+        validate_package_name(&name)?;
         if !visited.insert(name.clone()) {
             continue;
         }
@@ -321,6 +449,7 @@ fn install_graph(
             installed_matching_version(&node_modules, &name, range.as_deref())
         {
             for (dep_name, dep_range) in &deps {
+                validate_package_name(dep_name)?;
                 if !visited.contains(dep_name) {
                     queue.push_back((dep_name.clone(), Some(dep_range.clone())));
                 }
@@ -330,6 +459,7 @@ fn install_graph(
                 .or_insert_with(|| LockedPackage {
                     version: ver.to_string(),
                     resolved: String::new(),
+                    integrity: None,
                     dependencies: deps,
                 });
             installed_summary.push((name, ver.to_string()));
@@ -339,10 +469,16 @@ fn install_graph(
         let meta = fetch_registry_metadata(&name)?;
         let resolved = select_best_version(&meta, &name, range.as_deref())?;
         let tgz_bytes = fetch_bytes_blocking(&resolved.tarball_url)?;
+        let verified_integrity = verify_tarball_integrity(
+            &tgz_bytes,
+            resolved.integrity.as_deref(),
+            resolved.shasum.as_deref(),
+        )?;
         let dest = node_modules.join(&name);
         extract_tgz_to_dir(&tgz_bytes, &dest)?;
 
         for (dep_name, dep_range) in &resolved.dependencies {
+            validate_package_name(dep_name)?;
             if !visited.contains(dep_name) {
                 queue.push_back((dep_name.clone(), Some(dep_range.clone())));
             }
@@ -354,6 +490,7 @@ fn install_graph(
             LockedPackage {
                 version: ver_str.clone(),
                 resolved: resolved.tarball_url,
+                integrity: Some(verified_integrity),
                 dependencies: resolved.dependencies,
             },
         );
@@ -564,5 +701,75 @@ mod tests {
             "module.exports = 42;\n"
         );
         let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn rejects_path_traversal_package_names_and_http_tarballs() {
+        let tmp = std::env::temp_dir().join(format!("kod_pkg_sec_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Path traversal in package name must fail immediately with a validation error (not network/fs)
+        let err = install_graph(&tmp, vec![("../evil".to_string(), None)]).unwrap_err();
+        assert!(
+            err.to_lowercase().contains("invalid package name"),
+            "expected invalid package name error, got: {}",
+            err
+        );
+
+        let entry = serde_json::json!({
+            "dist": {
+                "tarball": "http://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+                "integrity": "sha512-abc"
+            }
+        });
+        let ver = Version::parse("2.1.3").unwrap();
+        let res = extract_resolved_version(ver, &entry, "ms");
+        assert!(res.is_err(), "http:// tarball URL must be rejected");
+
+        for bad in [
+            "../evil",
+            "a/b",
+            "@scope/a/b",
+            "@scope/../x",
+            ".hidden",
+            "_priv",
+            "a\\b",
+            "",
+        ] {
+            assert!(
+                validate_package_name(bad).is_err(),
+                "expected '{}' to be rejected",
+                bad
+            );
+        }
+        for good in ["ms", "@types/node", "lodash.get", "is-odd_1"] {
+            assert!(
+                validate_package_name(good).is_ok(),
+                "expected '{}' to be accepted",
+                good
+            );
+        }
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn verifies_sha512_integrity_and_sha1_shasum() {
+        let payload = b"fake-tarball-content";
+        let sha512_sri = format!("sha512-{}", BASE64_STANDARD.encode(Sha512::digest(payload)));
+        let sha1_hex = hex::encode(Sha1::digest(payload));
+
+        assert_eq!(
+            verify_tarball_integrity(payload, Some(&sha512_sri), Some(&sha1_hex)).unwrap(),
+            sha512_sri
+        );
+        assert_eq!(
+            verify_tarball_integrity(payload, None, Some(&sha1_hex)).unwrap(),
+            format!("sha1-{}", sha1_hex)
+        );
+        assert!(verify_tarball_integrity(b"tampered", Some(&sha512_sri), None).is_err());
+        assert!(verify_tarball_integrity(b"tampered", None, Some(&sha1_hex)).is_err());
+        assert!(verify_tarball_integrity(payload, None, None).is_err());
     }
 }
