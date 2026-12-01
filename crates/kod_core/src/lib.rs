@@ -3178,7 +3178,15 @@ impl Runtime {
                         try {{
                             cb();
                         }} catch (err) {{
-                            console.error(err);
+                            if (
+                                globalThis.process &&
+                                typeof globalThis.process.listenerCount === 'function' &&
+                                globalThis.process.listenerCount('uncaughtException') > 0
+                            ) {{
+                                globalThis.process.emit('uncaughtException', err, 'uncaughtException');
+                            }} else {{
+                                throw err;
+                            }}
                         }}
                     }}
 
@@ -3749,13 +3757,19 @@ impl Runtime {
                     .map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
                 let loop_opts = CompileOptionsWrapper::new(cx, loop_name, 1);
                 let tick_start = Instant::now();
-                let _ = evaluate_script(
+                let step_res = evaluate_script(
                     cx,
                     global.handle(),
                     "__kod_step_event_loop();",
                     step_rval.handle_mut(),
                     loop_opts,
                 );
+                if step_res.is_err() {
+                    let detail = take_and_format_pending_exception(cx, global.handle())
+                        .unwrap_or_else(|| "Unhandled exception in event loop".to_string());
+                    eprintln!("{}", detail);
+                    return Err(CoreError::ExecutionFailed(detail));
+                }
                 RunJobs(cx);
                 let tick_lag = tick_start.elapsed();
                 http::SUPERVISOR.record_tick(tick_lag);
@@ -3926,5 +3940,38 @@ mod tests {
             "error message should preserve JS exception, got: {}",
             msg
         );
+    }
+
+    #[test]
+    fn timer_throw_without_handler_fails_with_error() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let start = Instant::now();
+        let err = rt
+            .execute_script(
+                "setTimeout(() => { throw new Error('boom_timer_test'); }, 1); setTimeout(() => {}, 2000);",
+                "test_timer_throw.js",
+            )
+            .unwrap_err();
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(1000),
+            "event loop should halt on uncaught timer error"
+        );
+        assert!(
+            err.to_string().contains("boom_timer_test"),
+            "unexpected error: {}",
+            err
+        );
+    }
+
+    #[test]
+    fn timer_throw_handled_by_process_uncaught_exception() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let res = rt
+            .execute_script(
+                "let caught = ''; const onErr = (e) => { caught = e.message; }; process.on('uncaughtException', onErr); setTimeout(() => { throw new Error('handled_timer_boom'); }, 1); setTimeout(() => { process.removeListener('uncaughtException', onErr); if (caught !== 'handled_timer_boom') throw new Error('not caught'); }, 20); module.exports = true;",
+                "test_timer_uncaught_handler.js",
+            )
+            .expect("handled uncaughtException in timer should allow script to finish");
+        assert!(matches!(res, JsResult::Boolean(true)));
     }
 }
