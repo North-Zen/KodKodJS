@@ -47,8 +47,16 @@ pub const napi_pending_exception: napi_status = 10;
 pub const napi_cancelled: napi_status = 11;
 pub const napi_escape_called_twice: napi_status = 12;
 pub const napi_handle_scope_mismatch: napi_status = 13;
-pub const napi_closing: napi_status = 21;
-pub const napi_queue_full: napi_status = 22;
+pub const napi_callback_scope_mismatch: napi_status = 14;
+pub const napi_queue_full: napi_status = 15;
+pub const napi_closing: napi_status = 16;
+pub const napi_bigint_expected: napi_status = 17;
+pub const napi_date_expected: napi_status = 18;
+pub const napi_arraybuffer_expected: napi_status = 19;
+pub const napi_detachable_arraybuffer_expected: napi_status = 20;
+pub const napi_would_deadlock: napi_status = 21;
+pub const napi_no_external_buffers_allowed: napi_status = 22;
+pub const napi_cannot_run_js: napi_status = 23;
 
 pub type napi_valuetype = c_int;
 pub const napi_undefined: napi_valuetype = 0;
@@ -68,6 +76,9 @@ pub const napi_writable: napi_property_attributes = 1 << 0;
 pub const napi_enumerable: napi_property_attributes = 1 << 1;
 pub const napi_configurable: napi_property_attributes = 1 << 2;
 pub const napi_static: napi_property_attributes = 1 << 10;
+pub const napi_default_method: napi_property_attributes = napi_writable | napi_configurable;
+pub const napi_default_jsproperty: napi_property_attributes =
+    napi_writable | napi_enumerable | napi_configurable;
 
 pub type napi_typedarray_type = c_int;
 pub const napi_int8_array: napi_typedarray_type = 0;

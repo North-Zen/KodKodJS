@@ -85,12 +85,12 @@ assert.strictEqual(counter.getValue(), 10);
 assert.strictEqual(counter.increment(5), 15);
 assert.strictEqual(addon.removeCounterWrap(counter), 15);
 
-// Test threadsafe function abort returns non-ok status (node: napi_closing = 16)
+// Test threadsafe function abort returns napi_closing (16)
 let abortCalledBack = false;
 const abortStatus = addon.threadsafeAbortTest(() => {
   abortCalledBack = true;
 });
-assert.notStrictEqual(abortStatus, 0);
+assert.strictEqual(abortStatus, 16);
 assert.strictEqual(abortCalledBack, false);
 
 // Test async work + promise + active threadsafe function
