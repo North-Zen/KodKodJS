@@ -4,13 +4,14 @@
 const http = require('node:http');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
+const os = require('node:os');
 const path = require('node:path');
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = '127.0.0.1';
 
-// Prepare a mock salt file
-const saltPath = path.join(__dirname, 'mock_salt.txt');
+// Prepare a mock salt file in OS temp dir (do not write into repo)
+const saltPath = path.join(os.tmpdir(), 'kod_bench_mock_salt.txt');
 if (!fs.existsSync(saltPath)) {
   fs.writeFileSync(saltPath, 'KODKOD_SECRET_SALT_2026_SPIDERMONKEY');
 }
