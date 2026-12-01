@@ -4296,4 +4296,20 @@ mod tests {
             err
         );
     }
+
+    #[test]
+    fn event_emitter_rethrows_listener_exceptions() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let err = rt
+            .execute_script(
+                "const { EventEmitter } = require('node:events'); const ee = new EventEmitter(); ee.on('data', () => { throw new Error('listener_boom'); }); ee.emit('data');",
+                "test_events_rethrow.js",
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("listener_boom"),
+            "unexpected error: {}",
+            err
+        );
+    }
 }

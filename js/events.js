@@ -78,12 +78,7 @@ class EventEmitter {
     }
     const list = [...listeners];
     for (const listener of list) {
-      try {
-        listener.apply(this, args);
-      } catch (err) {
-        if (event === 'error') throw err;
-        console.error('Unhandled error in event listener:', err ? ((err.name || 'Error') + ': ' + (err.message || '') + '\n' + (err.stack || '')) : err);
-      }
+      listener.apply(this, args);
     }
     return true;
   }
