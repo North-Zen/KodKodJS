@@ -326,6 +326,8 @@ pub unsafe fn poll_async_work(_raw_cx: *mut jsapi::JSContext) -> usize {
 }
 
 struct NapiScope {
+    // Heap-boxed individually so raw `napi_value` pointers remain stable across Vec reallocations.
+    #[allow(clippy::vec_box)]
     values: Vec<Box<NapiValueBox>>,
     escapable: bool,
     escaped: bool,
@@ -483,7 +485,7 @@ unsafe fn make_js_error(env: &mut NapiEnvImpl, ctor_name: &[u8], msg: *const c_c
         let _ = JS_SetProperty(
             &mut cx,
             err_obj.handle(),
-            b"message\0".as_ptr() as *const c_char,
+            c"message".as_ptr(),
             msg_val.handle(),
         );
     }
@@ -494,7 +496,7 @@ unsafe fn make_js_error(env: &mut NapiEnvImpl, ctor_name: &[u8], msg: *const c_c
         let _ = JS_SetProperty(
             &mut cx,
             err_obj.handle(),
-            b"code\0".as_ptr() as *const c_char,
+            c"code".as_ptr(),
             code_val.handle(),
         );
     }
@@ -518,7 +520,7 @@ unsafe extern "C" fn napi_js_trampoline(
     let ok = JS_GetProperty(
         &mut cx,
         callee.handle(),
-        b"__kod_napi_id\0".as_ptr() as *const c_char,
+        c"__kod_napi_id".as_ptr(),
         cb_id_val.handle_mut(),
     );
     if !ok || !cb_id_val.get().is_number() {
@@ -955,7 +957,7 @@ pub unsafe extern "C" fn napi_create_function(
     let _ = JS_DefineProperty(
         &mut cx,
         fun_obj.handle(),
-        b"__kod_napi_id\0".as_ptr() as *const c_char,
+        c"__kod_napi_id".as_ptr(),
         id_val.handle(),
         0,
     );
@@ -1228,8 +1230,8 @@ pub unsafe extern "C" fn napi_get_cb_info(
         let max_args = *argc;
         let to_copy = max_args.min(info.argc);
         if !argv.is_null() {
-            for i in 0..to_copy {
-                *argv.add(i) = info.argv[i];
+            for (i, &arg) in info.argv.iter().take(to_copy).enumerate() {
+                *argv.add(i) = arg;
             }
             for i in to_copy..max_args {
                 *argv.add(i) = (*env).alloc_value(UndefinedValue());
@@ -1859,11 +1861,11 @@ pub unsafe extern "C" fn napi_strict_equals(
         None => return env_ref.set_error(napi_invalid_arg, "Null rhs"),
     };
     let raw_cx = env_ref.cx;
-    let mut cx = env_ref.js_cx();
+    let cx = env_ref.js_cx();
     rooted!(in(raw_cx) let lhs_root = lval);
     rooted!(in(raw_cx) let rhs_root = rval);
     let mut eq = false;
-    if !StrictlyEqual(&mut cx, lhs_root.handle(), rhs_root.handle(), &mut eq) {
+    if !StrictlyEqual(&cx, lhs_root.handle(), rhs_root.handle(), &mut eq) {
         return env_ref.set_error(napi_generic_failure, "Strict equals failed");
     }
     *result = eq;
@@ -1955,7 +1957,7 @@ pub unsafe extern "C" fn napi_get_property_names(
         || !JS_GetProperty(
             &mut cx,
             global.handle(),
-            b"Object\0".as_ptr() as *const c_char,
+            c"Object".as_ptr(),
             object_ctor.handle_mut(),
         )
         || !object_ctor.get().is_object()
@@ -1967,7 +1969,7 @@ pub unsafe extern "C" fn napi_get_property_names(
     if !JS_GetProperty(
         &mut cx,
         ctor_obj.handle(),
-        b"keys\0".as_ptr() as *const c_char,
+        c"keys".as_ptr(),
         keys_fn.handle_mut(),
     ) || !keys_fn.get().is_object()
     {
@@ -2176,7 +2178,7 @@ pub unsafe extern "C" fn napi_is_buffer(
     let has_flag = JS_GetProperty(
         &mut cx,
         obj_root.handle(),
-        b"_isBuffer\0".as_ptr() as *const c_char,
+        c"_isBuffer".as_ptr(),
         is_buf_prop.handle_mut(),
     ) && is_buf_prop.get().is_boolean()
         && is_buf_prop.get().to_boolean();
@@ -2202,7 +2204,7 @@ unsafe fn create_buffer_object(env_ref: &mut NapiEnvImpl, length: usize) -> Resu
         && JS_GetProperty(
             &mut cx,
             global.handle(),
-            b"Buffer\0".as_ptr() as *const c_char,
+            c"Buffer".as_ptr(),
             buf_ctor.handle_mut(),
         )
         && buf_ctor.get().is_object()
@@ -2212,7 +2214,7 @@ unsafe fn create_buffer_object(env_ref: &mut NapiEnvImpl, length: usize) -> Resu
         if JS_GetProperty(
             &mut cx,
             ctor_obj.handle(),
-            b"from\0".as_ptr() as *const c_char,
+            c"from".as_ptr(),
             from_fn.handle_mut(),
         ) && from_fn.get().is_object()
         {
@@ -2256,7 +2258,7 @@ pub unsafe extern "C" fn napi_create_buffer(
         let mut is_shared = false;
         let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
         let ptr = jsapi::JS_GetArrayBufferViewData(buf_obj, &mut is_shared, &nogc);
-        *data = ptr as *mut c_void;
+        *data = ptr;
     }
     *result = env_ref.alloc_value(ObjectValue(buf_obj));
     env_ref.clear_error()
@@ -2285,7 +2287,7 @@ pub unsafe extern "C" fn napi_create_buffer_copy(
         ptr::copy_nonoverlapping(data as *const u8, dst as *mut u8, length);
     }
     if !result_data.is_null() {
-        *result_data = dst as *mut c_void;
+        *result_data = dst;
     }
     *result = env_ref.alloc_value(ObjectValue(buf_obj));
     env_ref.clear_error()
@@ -2312,7 +2314,7 @@ pub unsafe extern "C" fn napi_get_buffer_info(
     if !data.is_null() {
         let mut is_shared = false;
         let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
-        *data = jsapi::JS_GetArrayBufferViewData(obj, &mut is_shared, &nogc) as *mut c_void;
+        *data = jsapi::JS_GetArrayBufferViewData(obj, &mut is_shared, &nogc);
     }
     env_ref.clear_error()
 }
@@ -2488,7 +2490,7 @@ pub unsafe extern "C" fn napi_get_typedarray_info(
     if !data.is_null() {
         let mut is_shared = false;
         let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
-        *data = jsapi::JS_GetArrayBufferViewData(ta, &mut is_shared, &nogc) as *mut c_void;
+        *data = jsapi::JS_GetArrayBufferViewData(ta, &mut is_shared, &nogc);
     }
     if !arraybuffer.is_null() {
         let raw_cx = env_ref.cx;
@@ -2829,7 +2831,7 @@ pub unsafe extern "C" fn napi_define_class(
     let _ = JS_DefineProperty(
         &mut cx,
         fun_obj.handle(),
-        b"__kod_napi_id\0".as_ptr() as *const c_char,
+        c"__kod_napi_id".as_ptr(),
         id_val.handle(),
         0,
     );
@@ -2838,7 +2840,7 @@ pub unsafe extern "C" fn napi_define_class(
     let _ = JS_GetProperty(
         &mut cx,
         fun_obj.handle(),
-        b"prototype\0".as_ptr() as *const c_char,
+        c"prototype".as_ptr(),
         proto_val.handle_mut(),
     );
     let proto_obj = if proto_val.get().is_object() {
@@ -2849,7 +2851,7 @@ pub unsafe extern "C" fn napi_define_class(
         let _ = JS_SetProperty(
             &mut cx,
             fun_obj.handle(),
-            b"prototype\0".as_ptr() as *const c_char,
+            c"prototype".as_ptr(),
             p_val.handle(),
         );
         p
@@ -2911,7 +2913,7 @@ pub unsafe extern "C" fn napi_wrap(
     let _ = JS_DefineProperty(
         &mut cx,
         obj_root.handle(),
-        b"__kod_napi_wrap_id\0".as_ptr() as *const c_char,
+        c"__kod_napi_wrap_id".as_ptr(),
         id_val.handle(),
         0,
     );
@@ -2945,7 +2947,7 @@ pub unsafe extern "C" fn napi_unwrap(
     if !JS_GetProperty(
         &mut cx,
         obj_root.handle(),
-        b"__kod_napi_wrap_id\0".as_ptr() as *const c_char,
+        c"__kod_napi_wrap_id".as_ptr(),
         id_val.handle_mut(),
     ) || !id_val.get().is_number()
     {
@@ -2982,7 +2984,7 @@ pub unsafe extern "C" fn napi_remove_wrap(
     if !JS_GetProperty(
         &mut cx,
         obj_root.handle(),
-        b"__kod_napi_wrap_id\0".as_ptr() as *const c_char,
+        c"__kod_napi_wrap_id".as_ptr(),
         id_val.handle_mut(),
     ) || !id_val.get().is_number()
     {
@@ -2994,7 +2996,7 @@ pub unsafe extern "C" fn napi_remove_wrap(
     let _ = JS_SetProperty(
         &mut cx,
         obj_root.handle(),
-        b"__kod_napi_wrap_id\0".as_ptr() as *const c_char,
+        c"__kod_napi_wrap_id".as_ptr(),
         undef.handle(),
     );
     match entry {
