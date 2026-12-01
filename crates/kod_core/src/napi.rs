@@ -446,6 +446,9 @@ struct NapiCallbackEntry {
 pub struct NapiEnvImpl {
     cx: *mut jsapi::JSContext,
     scopes: Vec<NapiScope>,
+    // Holds escaped handles when an escapable scope has no enclosing parent scope.
+    #[allow(clippy::vec_box)]
+    root_escaped: Vec<Box<NapiValueBox>>,
     last_error: napi_extended_error_info,
     last_error_msg: CString,
     callbacks: HashMap<u32, NapiCallbackEntry>,
@@ -486,6 +489,7 @@ impl NapiEnvImpl {
         Self {
             cx,
             scopes: Vec::new(),
+            root_escaped: Vec::new(),
             last_error: napi_extended_error_info {
                 error_message: ptr::null(),
                 engine_reserved: ptr::null_mut(),
@@ -1026,7 +1030,7 @@ pub unsafe extern "C" fn napi_escape_handle(
     if idx >= 2 {
         env_ref.scopes[idx - 2].values.push(boxed);
     } else {
-        env_ref.scopes[0].values.push(boxed);
+        env_ref.root_escaped.push(boxed);
     }
     *result = raw;
     env_ref.clear_error()
@@ -4323,5 +4327,75 @@ mod tests {
                 "expected non-writable, enumerable, non-configurable descriptor"
             );
         });
+    }
+
+    #[test]
+    fn escapable_scope_from_outermost_scope_is_not_dangling_and_survives_gc() {
+        let engine = crate::get_shared_engine().expect("engine init");
+        let mut moz_rt = MozRuntime::new(engine.0.handle());
+        let cx = moz_rt.cx();
+        let raw_cx = unsafe { cx.raw_cx() };
+        unsafe {
+            let realm_options = RealmOptions::default();
+            rooted!(in(raw_cx) let global = JS_NewGlobalObject(
+                raw_cx,
+                &SIMPLE_GLOBAL_CLASS,
+                ptr::null_mut(),
+                OnNewGlobalHookOption::FireOnNewGlobalHook,
+                &*realm_options,
+            ));
+            let _realm = AutoRealm::new_from_handle(cx, global.handle());
+            let env = get_or_create_env(raw_cx);
+
+            // Outermost scope (idx == 1): no enclosing parent scope exists.
+            let mut scope: napi_escapable_handle_scope = ptr::null_mut();
+            assert_eq!(napi_open_escapable_handle_scope(env, &mut scope), napi_ok);
+
+            let mut inner_str: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_create_string_utf8(
+                    env,
+                    c"outer_escape_ok".as_ptr(),
+                    NAPI_AUTO_LENGTH,
+                    &mut inner_str
+                ),
+                napi_ok
+            );
+            let mut escaped: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_escape_handle(env, scope, inner_str, &mut escaped),
+                napi_ok
+            );
+
+            // Escaping twice must fail with napi_escape_called_twice.
+            let mut escaped_twice: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_escape_handle(env, scope, inner_str, &mut escaped_twice),
+                napi_escape_called_twice
+            );
+
+            assert_eq!(napi_close_escapable_handle_scope(env, scope), napi_ok);
+            jsapi::JS_GC(raw_cx, jsapi::JS::GCReason::API);
+
+            let mut buf = [0u8; 64];
+            let mut written = 0usize;
+            assert_eq!(
+                napi_get_value_string_utf8(
+                    env,
+                    escaped,
+                    buf.as_mut_ptr() as *mut c_char,
+                    buf.len(),
+                    &mut written
+                ),
+                napi_ok
+            );
+            assert_eq!(&buf[..written], b"outer_escape_ok");
+
+            NAPI_ENVS.with(|envs| {
+                if let Some(removed) = envs.borrow_mut().remove(&(raw_cx as usize)) {
+                    drop(Box::from_raw(removed));
+                }
+            });
+        }
     }
 }
