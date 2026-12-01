@@ -131,7 +131,7 @@ Setiap task: test reproduksi dulu, lalu fix.
 - [x] **5.2 Finalizer & reference count** — `napi.rs:159-163, 202-208, 2899-2906, 2919`: finalizer benar-benar dipanggil saat GC; weak ref (refcount 0) benar-benar weak; `napi_wrap` menolak objek yang sudah di-wrap. Hapus `#[allow(dead_code)]` yang menutupi ini.
 - [x] **5.3 `napi_define_properties`/`define_class`** — `napi.rs:1573-1597, 2861-2873`: dukung getter/setter/attributes via `JS_DefineProperty`; periksa hasil.
 - [x] **5.4 Konstruktor class** *(unverified)* — `napi.rs:546-547, 2814-2820`: buat instance via `JS_NewObjectForConstructor` saat dipanggil dengan `new`.
-- [ ] **5.5 Pointer data ArrayBuffer/TypedArray** *(unverified)* — `napi.rs:2257-2490`: hapus `AutoRequireNoGC { _address: 0 }` palsu; pastikan data out-of-line/pinned sebelum pointer diserahkan ke C.
+- [x] **5.5 Pointer data ArrayBuffer/TypedArray** *(unverified)* — `napi.rs:2257-2490`: hapus `AutoRequireNoGC { _address: 0 }` palsu; pastikan data out-of-line/pinned sebelum pointer diserahkan ke C.
 - [x] **5.6 Escapable handle scope** — `napi.rs:723-727`: escape dari scope terluar tidak boleh dangling.
 - [ ] **5.7 Threadsafe function** — `napi.rs:2689-2741, 322`: antrean per-TSFN, mode blocking, abort membersihkan antrean & refcount, cegah underflow `thread_count`, cegah use-after-free setelah finalize.
 - [ ] **5.8 Async work** — `napi.rs:2622, 253`: thread pool terbatas (bukan `thread::spawn` per item); implementasi `napi_cancel_async_work`; delete sebelum selesai tidak boleh UAF.

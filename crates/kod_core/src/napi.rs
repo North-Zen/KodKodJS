@@ -2867,6 +2867,45 @@ unsafe fn create_buffer_object(
     Ok(ta)
 }
 
+unsafe fn get_out_of_line_view_data(
+    env_ref: &mut NapiEnvImpl,
+    view_obj: *mut jsapi::JSObject,
+) -> Result<(usize, *mut c_void), napi_status> {
+    if !jsapi::JS::EnsureNonInlineArrayBufferOrView(env_ref.cx, view_obj) {
+        return Err(env_ref.set_error(
+            napi_generic_failure,
+            "Failed to move ArrayBufferView backing storage out-of-line",
+        ));
+    }
+    let mut byte_len = 0usize;
+    let mut is_shared = false;
+    let mut data_ptr: *mut u8 = ptr::null_mut();
+    jsapi::js::GetArrayBufferViewLengthAndData(
+        view_obj,
+        &mut byte_len,
+        &mut is_shared,
+        &mut data_ptr,
+    );
+    Ok((byte_len, data_ptr as *mut c_void))
+}
+
+unsafe fn get_out_of_line_arraybuffer_data(
+    env_ref: &mut NapiEnvImpl,
+    ab_obj: *mut jsapi::JSObject,
+) -> Result<(usize, *mut c_void), napi_status> {
+    if !jsapi::JS::EnsureNonInlineArrayBufferOrView(env_ref.cx, ab_obj) {
+        return Err(env_ref.set_error(
+            napi_generic_failure,
+            "Failed to move ArrayBuffer backing storage out-of-line",
+        ));
+    }
+    let mut byte_len = 0usize;
+    let mut is_shared = false;
+    let mut data_ptr: *mut u8 = ptr::null_mut();
+    jsapi::JS::GetArrayBufferLengthAndData(ab_obj, &mut byte_len, &mut is_shared, &mut data_ptr);
+    Ok((byte_len, data_ptr as *mut c_void))
+}
+
 /// # Safety
 /// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
@@ -2885,10 +2924,10 @@ pub unsafe extern "C" fn napi_create_buffer(
         Err(st) => return st,
     };
     if !data.is_null() {
-        let mut is_shared = false;
-        let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
-        let ptr = jsapi::JS_GetArrayBufferViewData(buf_obj, &mut is_shared, &nogc);
-        *data = ptr;
+        match get_out_of_line_view_data(env_ref, buf_obj) {
+            Ok((_, ptr)) => *data = ptr,
+            Err(st) => return st,
+        }
     }
     *result = env_ref.alloc_value(ObjectValue(buf_obj));
     env_ref.clear_error()
@@ -2912,9 +2951,10 @@ pub unsafe extern "C" fn napi_create_buffer_copy(
         Ok(o) => o,
         Err(st) => return st,
     };
-    let mut is_shared = false;
-    let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
-    let dst = jsapi::JS_GetArrayBufferViewData(buf_obj, &mut is_shared, &nogc);
+    let (_, dst) = match get_out_of_line_view_data(env_ref, buf_obj) {
+        Ok(pair) => pair,
+        Err(st) => return st,
+    };
     if length > 0 && !dst.is_null() {
         ptr::copy_nonoverlapping(data as *const u8, dst as *mut u8, length);
     }
@@ -2944,13 +2984,18 @@ pub unsafe extern "C" fn napi_get_buffer_info(
         }
         _ => return env_ref.set_error(napi_object_expected, "Expected Buffer/TypedArray"),
     };
-    if !length.is_null() {
-        *length = jsapi::JS_GetArrayBufferViewByteLength(obj);
-    }
     if !data.is_null() {
-        let mut is_shared = false;
-        let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
-        *data = jsapi::JS_GetArrayBufferViewData(obj, &mut is_shared, &nogc);
+        match get_out_of_line_view_data(env_ref, obj) {
+            Ok((byte_len, ptr)) => {
+                *data = ptr;
+                if !length.is_null() {
+                    *length = byte_len;
+                }
+            }
+            Err(st) => return st,
+        }
+    } else if !length.is_null() {
+        *length = jsapi::JS_GetArrayBufferViewByteLength(obj);
     }
     env_ref.clear_error()
 }
@@ -2993,9 +3038,10 @@ pub unsafe extern "C" fn napi_create_arraybuffer(
         return env_ref.set_error(napi_generic_failure, "Failed to create ArrayBuffer");
     }
     if !data.is_null() {
-        let mut is_shared = false;
-        let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
-        *data = jsapi::GetArrayBufferData(ab, &mut is_shared, &nogc) as *mut c_void;
+        match get_out_of_line_arraybuffer_data(env_ref, ab) {
+            Ok((_, ptr)) => *data = ptr,
+            Err(st) => return st,
+        }
     }
     *result = env_ref.alloc_value(ObjectValue(ab));
     env_ref.clear_error()
@@ -3018,13 +3064,18 @@ pub unsafe extern "C" fn napi_get_arraybuffer_info(
         Some(v) if v.is_object() && jsapi::IsArrayBufferObject(v.to_object()) => v.to_object(),
         _ => return env_ref.set_error(napi_invalid_arg, "Expected ArrayBuffer"),
     };
-    if !byte_length.is_null() {
-        *byte_length = jsapi::GetArrayBufferByteLength(ab);
-    }
     if !data.is_null() {
-        let mut is_shared = false;
-        let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
-        *data = jsapi::GetArrayBufferData(ab, &mut is_shared, &nogc) as *mut c_void;
+        match get_out_of_line_arraybuffer_data(env_ref, ab) {
+            Ok((len, ptr)) => {
+                *data = ptr;
+                if !byte_length.is_null() {
+                    *byte_length = len;
+                }
+            }
+            Err(st) => return st,
+        }
+    } else if !byte_length.is_null() {
+        *byte_length = jsapi::GetArrayBufferByteLength(ab);
     }
     env_ref.clear_error()
 }
@@ -3179,9 +3230,10 @@ pub unsafe extern "C" fn napi_get_typedarray_info(
         *byte_offset = jsapi::JS_GetArrayBufferViewByteOffset(ta);
     }
     if !data.is_null() {
-        let mut is_shared = false;
-        let nogc = jsapi::JS::AutoRequireNoGC { _address: 0 };
-        *data = jsapi::JS_GetArrayBufferViewData(ta, &mut is_shared, &nogc);
+        match get_out_of_line_view_data(env_ref, ta) {
+            Ok((_, ptr)) => *data = ptr,
+            Err(st) => return st,
+        }
     }
     if !arraybuffer.is_null() {
         let raw_cx = env_ref.cx;
@@ -4397,5 +4449,66 @@ mod tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn small_inline_typedarray_pointer_remains_valid_across_gc() {
+        run_with_napi_env(|env, cx, global| unsafe {
+            let raw_cx = cx.raw_cx();
+            let mut global_napi: napi_value = ptr::null_mut();
+            assert_eq!(napi_get_global(env, &mut global_napi), napi_ok);
+
+            // Small Uint8Array (4 bytes) starts inline inside SpiderMonkey's nursery JSObject.
+            let script = "globalThis.__smallTa = new Uint8Array([11, 22, 33, 44]);";
+            rooted!(in(raw_cx) let mut rval = UndefinedValue());
+            let opts = CompileOptionsWrapper::new(cx, CString::new("inline_ta.js").unwrap(), 1);
+            assert!(evaluate_script(cx, global, script, rval.handle_mut(), opts).is_ok());
+
+            let mut ta_val: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_get_named_property(env, global_napi, c"__smallTa".as_ptr(), &mut ta_val),
+                napi_ok
+            );
+
+            let mut ptr_before: *mut c_void = ptr::null_mut();
+            let mut len_before = 0usize;
+            assert_eq!(
+                napi_get_typedarray_info(
+                    env,
+                    ta_val,
+                    ptr::null_mut(),
+                    &mut len_before,
+                    &mut ptr_before,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                napi_ok
+            );
+            assert_eq!(len_before, 4);
+            assert!(!ptr_before.is_null());
+
+            // Force minor/major GC so nursery JSObject promotes to tenured heap.
+            jsapi::JS_GC(raw_cx, jsapi::JS::GCReason::API);
+
+            let mut ptr_after: *mut c_void = ptr::null_mut();
+            assert_eq!(
+                napi_get_typedarray_info(
+                    env,
+                    ta_val,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut ptr_after,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                napi_ok
+            );
+            assert_eq!(
+                ptr_before, ptr_after,
+                "out-of-line data pointer must remain stable even when GC moves JSObject"
+            );
+            let bytes = std::slice::from_raw_parts(ptr_before as *const u8, 4);
+            assert_eq!(bytes, &[11, 22, 33, 44]);
+        });
     }
 }
