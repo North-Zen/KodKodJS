@@ -2023,56 +2023,137 @@ pub unsafe extern "C" fn napi_define_properties(
         Some(v) if v.is_object() => v.to_object(),
         _ => return (*env).set_error(napi_object_expected, "Expected object"),
     };
-    let env_ref = &mut *env;
     let slice = std::slice::from_raw_parts(properties, property_count);
 
     for desc in slice {
+        let raw_cx = (*env).cx;
+        let mut cx = (*env).js_cx();
+        rooted!(in(raw_cx) let mut name_val = UndefinedValue());
         let name_cstr = if !desc.utf8name.is_null() {
-            CStr::from_ptr(desc.utf8name).to_owned()
+            let cstr = CStr::from_ptr(desc.utf8name).to_owned();
+            let s = cstr.to_string_lossy();
+            s.as_ref().to_jsval(&mut cx, name_val.handle_mut());
+            Some(cstr)
         } else if let Some(nv) = unwrap_val(desc.name) {
-            if nv.is_string() {
-                let cx = env_ref.js_cx();
-                let s = jsstr_to_string(&cx, NonNull::new_unchecked(nv.to_string()));
-                CString::new(s).unwrap_or_default()
-            } else {
-                return env_ref.set_error(napi_name_expected, "Expected property name");
+            if !nv.is_string() && !nv.is_symbol() {
+                return (*env).set_error(napi_name_expected, "Expected property name");
             }
+            name_val.set(nv);
+            None
         } else {
-            return env_ref.set_error(napi_name_expected, "Expected property name");
+            return (*env).set_error(napi_name_expected, "Expected property name");
         };
 
-        let prop_val = if desc.method.is_some() {
-            let mut fn_val: napi_value = ptr::null_mut();
-            let status = napi_create_function(
-                env,
-                name_cstr.as_ptr(),
-                NAPI_AUTO_LENGTH,
-                desc.method,
-                desc.data,
-                &mut fn_val,
-            );
-            if status != napi_ok {
-                return status;
-            }
-            unwrap_val(fn_val).unwrap_or_else(UndefinedValue)
-        } else if !desc.value.is_null() {
-            unwrap_val(desc.value).unwrap_or_else(UndefinedValue)
-        } else {
-            UndefinedValue()
-        };
+        rooted!(in(raw_cx) let mut id_root = jsapi::jsid::default());
+        if !JS_ValueToId(&mut cx, name_val.handle(), id_root.handle_mut()) {
+            return (*env).set_error(napi_name_expected, "Failed to convert property key to id");
+        }
 
-        let raw_cx = env_ref.cx;
-        let mut cx = env_ref.js_cx();
+        let mut attrs: u32 = 0;
+        if (desc.attributes & napi_enumerable) != 0 {
+            attrs |= jsapi::JSPROP_ENUMERATE as u32;
+        }
+        if (desc.attributes & napi_configurable) == 0 {
+            attrs |= jsapi::JSPROP_PERMANENT as u32;
+        }
+        if desc.getter.is_none() && desc.setter.is_none() && (desc.attributes & napi_writable) == 0
+        {
+            attrs |= jsapi::JSPROP_READONLY as u32;
+        }
+
+        let fn_name_ptr = name_cstr
+            .as_ref()
+            .map(|c| c.as_ptr())
+            .unwrap_or(c"".as_ptr());
+
         rooted!(in(raw_cx) let obj_root = obj_val);
-        rooted!(in(raw_cx) let val_root = prop_val);
-        let _ = JS_SetProperty(
-            &mut cx,
-            obj_root.handle(),
-            name_cstr.as_ptr(),
-            val_root.handle(),
-        );
+        let ok = if desc.getter.is_some() || desc.setter.is_some() {
+            rooted!(in(raw_cx) let mut getter_obj = ptr::null_mut::<jsapi::JSObject>());
+            if let Some(getter_cb) = desc.getter {
+                let mut fn_val: napi_value = ptr::null_mut();
+                let st = napi_create_function(
+                    env,
+                    fn_name_ptr,
+                    NAPI_AUTO_LENGTH,
+                    Some(getter_cb),
+                    desc.data,
+                    &mut fn_val,
+                );
+                if st != napi_ok {
+                    return st;
+                }
+                if let Some(v) = unwrap_val(fn_val) {
+                    if v.is_object() {
+                        getter_obj.set(v.to_object());
+                    }
+                }
+            }
+            rooted!(in(raw_cx) let mut setter_obj = ptr::null_mut::<jsapi::JSObject>());
+            if let Some(setter_cb) = desc.setter {
+                let mut fn_val: napi_value = ptr::null_mut();
+                let st = napi_create_function(
+                    env,
+                    fn_name_ptr,
+                    NAPI_AUTO_LENGTH,
+                    Some(setter_cb),
+                    desc.data,
+                    &mut fn_val,
+                );
+                if st != napi_ok {
+                    return st;
+                }
+                if let Some(v) = unwrap_val(fn_val) {
+                    if v.is_object() {
+                        setter_obj.set(v.to_object());
+                    }
+                }
+            }
+            jsapi::JS_DefinePropertyById4(
+                raw_cx,
+                obj_root.handle().into(),
+                id_root.handle().into(),
+                getter_obj.handle().into(),
+                setter_obj.handle().into(),
+                attrs,
+            )
+        } else {
+            let prop_val = if desc.method.is_some() {
+                let mut fn_val: napi_value = ptr::null_mut();
+                let st = napi_create_function(
+                    env,
+                    fn_name_ptr,
+                    NAPI_AUTO_LENGTH,
+                    desc.method,
+                    desc.data,
+                    &mut fn_val,
+                );
+                if st != napi_ok {
+                    return st;
+                }
+                unwrap_val(fn_val).unwrap_or_else(UndefinedValue)
+            } else if !desc.value.is_null() {
+                unwrap_val(desc.value).unwrap_or_else(UndefinedValue)
+            } else {
+                UndefinedValue()
+            };
+            rooted!(in(raw_cx) let val_root = prop_val);
+            jsapi::JS_DefinePropertyById2(
+                raw_cx,
+                obj_root.handle().into(),
+                id_root.handle().into(),
+                val_root.handle().into(),
+                attrs,
+            )
+        };
+
+        if !ok {
+            if JS_IsExceptionPending(&cx) {
+                return (*env).set_error(napi_pending_exception, "Failed to define property");
+            }
+            return (*env).set_error(napi_generic_failure, "Failed to define property");
+        }
     }
-    env_ref.clear_error()
+    (*env).clear_error()
 }
 
 // ============================================================================
@@ -3456,23 +3537,30 @@ pub unsafe extern "C" fn napi_define_class(
     jsapi::js::SetFunctionNativeReserved(fun_obj.get(), 0, &id_val.get());
 
     rooted!(in(raw_cx) let mut proto_val = UndefinedValue());
-    let _ = JS_GetProperty(
+    if !JS_GetProperty(
         &mut cx,
         fun_obj.handle(),
         c"prototype".as_ptr(),
         proto_val.handle_mut(),
-    );
+    ) {
+        return env_ref.set_error(napi_generic_failure, "Failed to get constructor prototype");
+    }
     let proto_obj = if proto_val.get().is_object() {
         proto_val.get().to_object()
     } else {
         let p = JS_NewPlainObject(&mut cx);
+        if p.is_null() {
+            return env_ref.set_error(napi_generic_failure, "Failed to allocate class prototype");
+        }
         rooted!(in(raw_cx) let p_val = ObjectValue(p));
-        let _ = JS_SetProperty(
+        if !JS_SetProperty(
             &mut cx,
             fun_obj.handle(),
             c"prototype".as_ptr(),
             p_val.handle(),
-        );
+        ) {
+            return env_ref.set_error(napi_generic_failure, "Failed to set class prototype");
+        }
         p
     };
 
@@ -4095,6 +4183,122 @@ mod tests {
                 "reference unreffed to 0 must be collectible by GC"
             );
             assert_eq!(napi_delete_reference(env, dyn_ref), napi_ok);
+        });
+    }
+
+    #[test]
+    fn define_properties_supports_getters_setters_and_attributes() {
+        use std::sync::atomic::AtomicI32;
+        static STORED_VAL: AtomicI32 = AtomicI32::new(10);
+
+        unsafe extern "C" fn test_getter(env: napi_env, _info: napi_callback_info) -> napi_value {
+            let mut out: napi_value = ptr::null_mut();
+            let _ = napi_create_int32(env, STORED_VAL.load(Ordering::SeqCst), &mut out);
+            out
+        }
+        unsafe extern "C" fn test_setter(env: napi_env, info: napi_callback_info) -> napi_value {
+            let mut argc = 1usize;
+            let mut arg: napi_value = ptr::null_mut();
+            let _ = napi_get_cb_info(
+                env,
+                info,
+                &mut argc,
+                &mut arg,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            );
+            let mut v = 0i32;
+            if napi_get_value_int32(env, arg, &mut v) == napi_ok {
+                STORED_VAL.store(v, Ordering::SeqCst);
+            }
+            let mut undef: napi_value = ptr::null_mut();
+            let _ = napi_get_undefined(env, &mut undef);
+            undef
+        }
+
+        STORED_VAL.store(10, Ordering::SeqCst);
+        run_with_napi_env(|env, cx, global| unsafe {
+            let raw_cx = cx.raw_cx();
+            let mut obj: napi_value = ptr::null_mut();
+            assert_eq!(napi_create_object(env, &mut obj), napi_ok);
+
+            let mut ro_val: napi_value = ptr::null_mut();
+            assert_eq!(napi_create_int32(env, 123, &mut ro_val), napi_ok);
+
+            let descs = [
+                napi_property_descriptor {
+                    utf8name: c"prop".as_ptr(),
+                    name: ptr::null_mut(),
+                    method: None,
+                    getter: Some(test_getter),
+                    setter: Some(test_setter),
+                    value: ptr::null_mut(),
+                    attributes: napi_enumerable | napi_configurable,
+                    data: ptr::null_mut(),
+                },
+                napi_property_descriptor {
+                    utf8name: c"readOnly".as_ptr(),
+                    name: ptr::null_mut(),
+                    method: None,
+                    getter: None,
+                    setter: None,
+                    value: ro_val,
+                    attributes: napi_enumerable, // not writable
+                    data: ptr::null_mut(),
+                },
+            ];
+            assert_eq!(
+                napi_define_properties(env, obj, descs.len(), descs.as_ptr()),
+                napi_ok
+            );
+
+            let mut global_napi: napi_value = ptr::null_mut();
+            assert_eq!(napi_get_global(env, &mut global_napi), napi_ok);
+            assert_eq!(
+                napi_set_named_property(env, global_napi, c"target".as_ptr(), obj),
+                napi_ok
+            );
+
+            let script = r#"
+                globalThis.before = globalThis.target.prop;
+                globalThis.target.prop = 77;
+                globalThis.after = globalThis.target.prop;
+                globalThis.roBefore = globalThis.target.readOnly;
+                globalThis.target.readOnly = 999;
+                globalThis.roAfter = globalThis.target.readOnly;
+                const d = Object.getOwnPropertyDescriptor(globalThis.target, 'readOnly');
+                globalThis.roDesc = d ? (d.writable === false && d.enumerable === true && d.configurable === false) : false;
+            "#;
+            rooted!(in(raw_cx) let mut rval = UndefinedValue());
+            let opts = CompileOptionsWrapper::new(cx, CString::new("props_test.js").unwrap(), 1);
+            assert!(evaluate_script(cx, global, script, rval.handle_mut(), opts).is_ok());
+
+            let check_i32 = |name: &std::ffi::CStr| -> i32 {
+                let mut v: napi_value = ptr::null_mut();
+                assert_eq!(
+                    napi_get_named_property(env, global_napi, name.as_ptr(), &mut v),
+                    napi_ok
+                );
+                let mut out = 0i32;
+                assert_eq!(napi_get_value_int32(env, v, &mut out), napi_ok);
+                out
+            };
+            assert_eq!(check_i32(c"before"), 10);
+            assert_eq!(check_i32(c"after"), 77);
+            assert_eq!(check_i32(c"roBefore"), 123);
+            assert_eq!(check_i32(c"roAfter"), 123);
+
+            let mut desc_ok: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_get_named_property(env, global_napi, c"roDesc".as_ptr(), &mut desc_ok),
+                napi_ok
+            );
+            let mut b = false;
+            assert_eq!(napi_get_value_bool(env, desc_ok, &mut b), napi_ok);
+            assert!(
+                b,
+                "expected non-writable, enumerable, non-configurable descriptor"
+            );
         });
     }
 }
