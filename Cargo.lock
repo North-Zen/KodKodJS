@@ -1390,10 +1390,7 @@ dependencies = [
 name = "kod_tuner"
 version = "0.2.0"
 dependencies = [
- "anyhow",
  "serde",
- "tokio",
- "tracing",
 ]
 
 [[package]]

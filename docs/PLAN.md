@@ -73,7 +73,7 @@ Tetapi:
   **AC:** `git ls-files Cargo.lock` tidak kosong; cache key CI `hashFiles('**/Cargo.lock')` jadi bermakna.
 - [x] **0.3 Tambah `LICENSE-MIT` dan `LICENSE-APACHE`.**
 - [x] **0.4 Hapus crate mati `kod_compat`** (`NapiEnv` kosong, `ModuleResolver::resolve` selalu `None`, tidak dipakai siapa pun) dari workspace, dependensi `kod_cli`, dan README.
-- [ ] **0.5 Bersihkan dependensi tak terpakai:** `tokio`, `anyhow`, `tracing` di `kod_tuner/Cargo.toml`.
+- [x] **0.5 Bersihkan dependensi tak terpakai:** `tokio`, `anyhow`, `tracing` di `kod_tuner/Cargo.toml`.
 - [ ] **0.6 Versi konsisten:** `process.version`, `process.versions` dari `CARGO_PKG_VERSION` (A14).
 - [ ] **0.7 Pindahkan `__kod_bench_*`** ke balik cargo feature `bench` (A13).
 - [ ] **0.8 Benchmark:** tarik angka dari `benchmarks/README.md` sampai metodologi diperbaiki (Fase 7). Benchmark tidak boleh menulis file ke dalam repo (`mock_salt.txt`).
