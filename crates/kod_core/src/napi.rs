@@ -9,7 +9,8 @@ use mozjs::conversions::{jsstr_to_string, ToJSValConvertible};
 use mozjs::gc::RootedTraceableBox;
 use mozjs::jsapi::{self, Heap, JS_CallArgsFromVp, JS_GetFunctionObject, JS_ObjectIsFunction};
 use mozjs::jsval::{
-    BooleanValue, DoubleValue, Int32Value, JSVal, NullValue, ObjectValue, UndefinedValue,
+    BooleanValue, DoubleValue, Int32Value, JSVal, NullValue, ObjectValue, PrivateValue,
+    UndefinedValue,
 };
 use mozjs::rooted;
 use mozjs::rust::wrappers2::{
@@ -20,11 +21,12 @@ use mozjs::rust::wrappers2::{
     JS_ValueToId, NewArrayObject1, NewFunctionWithReserved, StrictlyEqual,
 };
 use mozjs::rust::HandleObject;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::path::Path;
 use std::ptr::{self, NonNull};
+use std::rc::{Rc, Weak as RcWeak};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -169,10 +171,46 @@ pub struct napi_module {
     pub reserved: [*mut c_void; 4],
 }
 
+struct WeakRefBox {
+    obj: UnsafeCell<Heap<*mut jsapi::JSObject>>,
+}
+
+struct WeakRefRegistry {
+    slots: Vec<RcWeak<WeakRefBox>>,
+    registered: bool,
+}
+
+impl WeakRefRegistry {
+    fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            registered: false,
+        }
+    }
+}
+
+unsafe extern "C" fn napi_weak_pointer_zones_cb(trc: *mut jsapi::JSTracer, data: *mut c_void) {
+    if data.is_null() || trc.is_null() {
+        return;
+    }
+    let registry = &mut *(data as *mut WeakRefRegistry);
+    registry.slots.retain(|weak| {
+        let Some(rc) = weak.upgrade() else {
+            return false;
+        };
+        let heap_ptr = rc.obj.get();
+        if !(*heap_ptr).get().is_null() {
+            let _ = jsapi::JS_UpdateWeakPointerAfterGC(trc, heap_ptr);
+        }
+        true
+    });
+}
+
 pub struct NapiRefImpl {
-    rooted: RootedTraceableBox<Heap<JSVal>>,
-    #[allow(dead_code)]
     refcount: u32,
+    strong: Option<RootedTraceableBox<Heap<JSVal>>>,
+    weak: Option<Rc<WeakRefBox>>,
+    primitive_fallback: Option<JSVal>,
 }
 
 pub struct NapiCallbackInfoImpl {
@@ -212,13 +250,63 @@ struct NapiTsfnCall {
     data: SendPtr<c_void>,
 }
 
-struct NapiWrapEntry {
+struct NapiWrapRecord {
+    wrap_id: u64,
     native_object: *mut c_void,
-    #[allow(dead_code)]
     finalize_cb: napi_finalize,
-    #[allow(dead_code)]
     finalize_hint: *mut c_void,
+    env_ptr: napi_env,
+    env_alive: Rc<Cell<bool>>,
+    finalized: Cell<bool>,
 }
+
+unsafe extern "C" fn napi_wrap_sentinel_finalize(
+    _gcx: *mut jsapi::JS::GCContext,
+    sentinel: *mut jsapi::JSObject,
+) {
+    if sentinel.is_null() {
+        return;
+    }
+    let mut slot_val = UndefinedValue();
+    mozjs::glue::JS_GetReservedSlot(sentinel, 0, &mut slot_val);
+    if slot_val.is_undefined() {
+        return;
+    }
+    let raw = slot_val.to_private() as *const NapiWrapRecord;
+    let undef = UndefinedValue();
+    jsapi::JS_SetReservedSlot(sentinel, 0, &undef);
+    if raw.is_null() {
+        return;
+    }
+    let record = Rc::from_raw(raw);
+    if !record.finalized.replace(true) && record.env_alive.get() {
+        if let Some(cb) = record.finalize_cb {
+            cb(record.env_ptr, record.native_object, record.finalize_hint);
+        }
+    }
+}
+
+static NAPI_WRAP_SENTINEL_OPS: jsapi::JSClassOps = jsapi::JSClassOps {
+    addProperty: None,
+    delProperty: None,
+    enumerate: None,
+    newEnumerate: None,
+    resolve: None,
+    mayResolve: None,
+    finalize: Some(napi_wrap_sentinel_finalize),
+    call: None,
+    construct: None,
+    trace: None,
+};
+
+static NAPI_WRAP_SENTINEL_CLASS: jsapi::JSClass = jsapi::JSClass {
+    name: c"NapiWrapSentinel".as_ptr(),
+    flags: (1 << jsapi::JSCLASS_RESERVED_SLOTS_SHIFT) | jsapi::JSCLASS_FOREGROUND_FINALIZE,
+    cOps: &NAPI_WRAP_SENTINEL_OPS,
+    spec: ptr::null(),
+    ext: ptr::null(),
+    oOps: ptr::null(),
+};
 
 #[derive(Copy, Clone)]
 struct SendPtr<T>(*mut T);
@@ -362,10 +450,35 @@ pub struct NapiEnvImpl {
     last_error_msg: CString,
     callbacks: HashMap<u32, NapiCallbackEntry>,
     next_cb_id: u32,
-    wraps: HashMap<u64, NapiWrapEntry>,
+    wraps: HashMap<u64, Rc<NapiWrapRecord>>,
     next_wrap_id: u64,
-    // Internal WeakMap (never exposed to JS) mapping wrapped JSObjects -> wrap_id
+    // Internal WeakMap (never exposed to JS) mapping wrapped JSObjects -> sentinel GC object
     wrap_map: Option<RootedTraceableBox<Heap<*mut jsapi::JSObject>>>,
+    weak_registry: Box<WeakRefRegistry>,
+    env_alive: Rc<Cell<bool>>,
+}
+
+impl Drop for NapiEnvImpl {
+    fn drop(&mut self) {
+        let self_ptr = self as *mut NapiEnvImpl;
+        let records: Vec<Rc<NapiWrapRecord>> = self.wraps.drain().map(|(_, v)| v).collect();
+        for rec in records {
+            if !rec.finalized.replace(true) {
+                if let Some(cb) = rec.finalize_cb {
+                    unsafe {
+                        cb(self_ptr, rec.native_object, rec.finalize_hint);
+                    }
+                }
+            }
+        }
+        self.env_alive.set(false);
+        if self.weak_registry.registered {
+            unsafe {
+                jsapi::JS_RemoveWeakPointerZonesCallback(self.cx, Some(napi_weak_pointer_zones_cb));
+            }
+            self.weak_registry.registered = false;
+        }
+    }
 }
 
 impl NapiEnvImpl {
@@ -385,7 +498,28 @@ impl NapiEnvImpl {
             wraps: HashMap::new(),
             next_wrap_id: 1,
             wrap_map: None,
+            weak_registry: Box::new(WeakRefRegistry::new()),
+            env_alive: Rc::new(Cell::new(true)),
         }
+    }
+
+    unsafe fn register_weak_object(&mut self, obj: *mut jsapi::JSObject) -> Rc<WeakRefBox> {
+        if !self.weak_registry.registered {
+            let reg_ptr = &mut *self.weak_registry as *mut WeakRefRegistry as *mut c_void;
+            if jsapi::JS_AddWeakPointerZonesCallback(
+                self.cx,
+                Some(napi_weak_pointer_zones_cb),
+                reg_ptr,
+            ) {
+                self.weak_registry.registered = true;
+            }
+        }
+        let slot = Rc::new(WeakRefBox {
+            obj: UnsafeCell::new(Heap::default()),
+        });
+        (*slot.obj.get()).set(obj);
+        self.weak_registry.slots.push(Rc::downgrade(&slot));
+        slot
     }
 
     unsafe fn ensure_wrap_map(&mut self) -> Result<*mut jsapi::JSObject, napi_status> {
@@ -425,17 +559,27 @@ impl NapiEnvImpl {
         ) {
             return Err(self.set_error(napi_generic_failure, "Failed to query wrap WeakMap"));
         }
-        if out_val.get().is_number() {
-            Ok(Some(out_val.get().to_number() as u64))
-        } else {
-            Ok(None)
+        if out_val.get().is_object() {
+            let sentinel = out_val.get().to_object();
+            let mut slot_val = UndefinedValue();
+            mozjs::glue::JS_GetReservedSlot(sentinel, 0, &mut slot_val);
+            if !slot_val.is_undefined() {
+                let raw = slot_val.to_private() as *const NapiWrapRecord;
+                if !raw.is_null() {
+                    let rec = &*raw;
+                    if !rec.finalized.get() {
+                        return Ok(Some(rec.wrap_id));
+                    }
+                }
+            }
         }
+        Ok(None)
     }
 
-    unsafe fn set_wrap_id(
+    unsafe fn set_wrap_record(
         &mut self,
         obj: *mut jsapi::JSObject,
-        wrap_id: Option<u64>,
+        record: Option<Rc<NapiWrapRecord>>,
     ) -> Result<(), napi_status> {
         let wm_ptr = self.ensure_wrap_map()?;
         let raw_cx = self.cx;
@@ -447,16 +591,28 @@ impl NapiEnvImpl {
             return Err(self.set_error(napi_generic_failure, "Failed to wrap object for WeakMap"));
         }
         rooted!(in(raw_cx) let key_val = ObjectValue(key_obj.get()));
-        rooted!(in(raw_cx) let val = match wrap_id {
-            Some(id) => DoubleValue(id as f64),
-            None => UndefinedValue(),
-        });
+        rooted!(in(raw_cx) let mut val = UndefinedValue());
+        if let Some(ref rec) = record {
+            let sentinel = jsapi::JS_NewObject(realm.raw_cx(), &NAPI_WRAP_SENTINEL_CLASS);
+            if sentinel.is_null() {
+                return Err(
+                    self.set_error(napi_generic_failure, "Failed to allocate wrap sentinel")
+                );
+            }
+            let raw_rec = Rc::into_raw(Rc::clone(rec)) as *const c_void;
+            let slot_val = PrivateValue(raw_rec);
+            jsapi::JS_SetReservedSlot(sentinel, 0, &slot_val);
+            val.set(ObjectValue(sentinel));
+        }
         if !jsapi::JS::SetWeakMapEntry(
             realm.raw_cx(),
             wm_root.handle().into(),
             key_val.handle().into(),
             val.handle().into(),
         ) {
+            if let Some(ref rec) = record {
+                rec.finalized.set(true);
+            }
             return Err(self.set_error(napi_generic_failure, "Failed to update wrap WeakMap"));
         }
         Ok(())
@@ -1717,16 +1873,31 @@ pub unsafe extern "C" fn napi_create_reference(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
+    let env_ref = &mut *env;
     let val = match unwrap_val(value) {
         Some(v) => v,
-        None => return (*env).set_error(napi_invalid_arg, "Null napi_value"),
+        None => return env_ref.set_error(napi_invalid_arg, "Null napi_value"),
+    };
+    let (strong, weak, primitive_fallback) = if initial_refcount > 0 {
+        (
+            Some(RootedTraceableBox::from_box(Heap::boxed(val))),
+            None,
+            None,
+        )
+    } else if val.is_object() {
+        let slot = env_ref.register_weak_object(val.to_object());
+        (None, Some(slot), None)
+    } else {
+        (None, None, Some(val))
     };
     let r = Box::new(NapiRefImpl {
-        rooted: RootedTraceableBox::from_box(Heap::boxed(val)),
         refcount: initial_refcount,
+        strong,
+        weak,
+        primitive_fallback,
     });
     *result = Box::into_raw(r);
-    (*env).clear_error()
+    env_ref.clear_error()
 }
 
 /// # Safety
@@ -1743,6 +1914,71 @@ pub unsafe extern "C" fn napi_delete_reference(env: napi_env, ref_ptr: napi_ref)
 /// # Safety
 /// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
+pub unsafe extern "C" fn napi_reference_ref(
+    env: napi_env,
+    ref_ptr: napi_ref,
+    result: *mut u32,
+) -> napi_status {
+    if env.is_null() || ref_ptr.is_null() {
+        return napi_invalid_arg;
+    }
+    let r = &mut *ref_ptr;
+    r.refcount = r.refcount.saturating_add(1);
+    if r.refcount == 1 && r.strong.is_none() {
+        if let Some(weak) = r.weak.take() {
+            let ptr = (*weak.obj.get()).get();
+            if !ptr.is_null() {
+                r.strong = Some(RootedTraceableBox::from_box(Heap::boxed(ObjectValue(ptr))));
+            }
+        } else if let Some(prim) = r.primitive_fallback.take() {
+            r.strong = Some(RootedTraceableBox::from_box(Heap::boxed(prim)));
+        }
+    }
+    if !result.is_null() {
+        *result = r.refcount;
+    }
+    (*env).clear_error()
+}
+
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
+#[no_mangle]
+pub unsafe extern "C" fn napi_reference_unref(
+    env: napi_env,
+    ref_ptr: napi_ref,
+    result: *mut u32,
+) -> napi_status {
+    if env.is_null() || ref_ptr.is_null() {
+        return napi_invalid_arg;
+    }
+    let env_ref = &mut *env;
+    let r = &mut *ref_ptr;
+    if r.refcount == 0 {
+        return env_ref.set_error(
+            napi_generic_failure,
+            "Cannot unref a reference whose refcount is already 0",
+        );
+    }
+    r.refcount -= 1;
+    if r.refcount == 0 {
+        if let Some(strong) = r.strong.take() {
+            let val = strong.get();
+            if val.is_object() {
+                r.weak = Some(env_ref.register_weak_object(val.to_object()));
+            } else {
+                r.primitive_fallback = Some(val);
+            }
+        }
+    }
+    if !result.is_null() {
+        *result = r.refcount;
+    }
+    env_ref.clear_error()
+}
+
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
+#[no_mangle]
 pub unsafe extern "C" fn napi_get_reference_value(
     env: napi_env,
     ref_ptr: napi_ref,
@@ -1751,8 +1987,23 @@ pub unsafe extern "C" fn napi_get_reference_value(
     if env.is_null() || ref_ptr.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let val = (*ref_ptr).rooted.get();
-    *result = (*env).alloc_value(val);
+    let r = &*ref_ptr;
+    let val_opt = if let Some(ref strong) = r.strong {
+        Some(strong.get())
+    } else if let Some(ref weak) = r.weak {
+        let ptr = (*weak.obj.get()).get();
+        if ptr.is_null() {
+            None
+        } else {
+            Some(ObjectValue(ptr))
+        }
+    } else {
+        r.primitive_fallback
+    };
+    *result = match val_opt {
+        Some(val) => (*env).alloc_value(val),
+        None => ptr::null_mut(),
+    };
     (*env).clear_error()
 }
 
@@ -3274,17 +3525,19 @@ pub unsafe extern "C" fn napi_wrap(
     }
     let wrap_id = env_ref.next_wrap_id;
     env_ref.next_wrap_id = env_ref.next_wrap_id.wrapping_add(1);
-    if let Err(st) = env_ref.set_wrap_id(obj, Some(wrap_id)) {
+    let record = Rc::new(NapiWrapRecord {
+        wrap_id,
+        native_object,
+        finalize_cb,
+        finalize_hint,
+        env_ptr: env,
+        env_alive: Rc::clone(&env_ref.env_alive),
+        finalized: Cell::new(false),
+    });
+    if let Err(st) = env_ref.set_wrap_record(obj, Some(Rc::clone(&record))) {
         return st;
     }
-    env_ref.wraps.insert(
-        wrap_id,
-        NapiWrapEntry {
-            native_object,
-            finalize_cb,
-            finalize_hint,
-        },
-    );
+    env_ref.wraps.insert(wrap_id, record);
     if !result.is_null() {
         let st = napi_create_reference(env, js_object, 0, result);
         if st != napi_ok {
@@ -3318,11 +3571,11 @@ pub unsafe extern "C" fn napi_unwrap(
         Err(st) => return st,
     };
     match env_ref.wraps.get(&wrap_id) {
-        Some(entry) => {
+        Some(entry) if !entry.finalized.get() => {
             *result = entry.native_object;
             env_ref.clear_error()
         }
-        None => env_ref.set_error(napi_invalid_arg, "Wrapped native pointer not found"),
+        _ => env_ref.set_error(napi_invalid_arg, "Wrapped native pointer not found"),
     }
 }
 
@@ -3350,11 +3603,12 @@ pub unsafe extern "C" fn napi_remove_wrap(
         Err(st) => return st,
     };
     let entry = env_ref.wraps.remove(&wrap_id);
-    if let Err(st) = env_ref.set_wrap_id(obj, None) {
+    if let Err(st) = env_ref.set_wrap_record(obj, None) {
         return st;
     }
     match entry {
         Some(e) => {
+            e.finalized.set(true);
             if !result.is_null() {
                 *result = e.native_object;
             }
@@ -3371,7 +3625,7 @@ unsafe impl Sync for SyncPtr {}
 /// Keeps all N-API symbols referenced so the linker preserves them in `.dynsym`
 /// when `-Wl,--export-dynamic` is enabled.
 #[used]
-static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 86] = [
+static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 88] = [
     SyncPtr(napi_module_register as *const ()),
     SyncPtr(napi_open_handle_scope as *const ()),
     SyncPtr(napi_close_handle_scope as *const ()),
@@ -3415,6 +3669,8 @@ static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 86] = [
     SyncPtr(napi_get_last_error_info as *const ()),
     SyncPtr(napi_create_reference as *const ()),
     SyncPtr(napi_delete_reference as *const ()),
+    SyncPtr(napi_reference_ref as *const ()),
+    SyncPtr(napi_reference_unref as *const ()),
     SyncPtr(napi_get_reference_value as *const ()),
     SyncPtr(napi_define_properties as *const ()),
     SyncPtr(napi_call_function as *const ()),
@@ -3722,6 +3978,123 @@ mod tests {
             assert_eq!(i1, 42);
             assert_eq!(i2, 99);
             assert_eq!(i3, 77);
+        });
+    }
+
+    #[test]
+    fn wrap_finalizer_runs_on_gc_and_rejects_double_wrap() {
+        use std::sync::atomic::AtomicUsize;
+        static FINALIZED_CALLS: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "C" fn test_finalize(_env: napi_env, data: *mut c_void, hint: *mut c_void) {
+            if data as usize == 0x1234 && hint as usize == 0x5678 {
+                FINALIZED_CALLS.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        FINALIZED_CALLS.store(0, Ordering::SeqCst);
+        run_with_napi_env(|env, cx, _global| unsafe {
+            let raw_cx = cx.raw_cx();
+            let mut inner_scope: napi_handle_scope = ptr::null_mut();
+            assert_eq!(napi_open_handle_scope(env, &mut inner_scope), napi_ok);
+
+            let mut obj1: napi_value = ptr::null_mut();
+            assert_eq!(napi_create_object(env, &mut obj1), napi_ok);
+            assert_eq!(
+                napi_wrap(
+                    env,
+                    obj1,
+                    0x1234usize as *mut c_void,
+                    Some(test_finalize),
+                    0x5678usize as *mut c_void,
+                    ptr::null_mut(),
+                ),
+                napi_ok
+            );
+            // Double-wrap must be rejected
+            assert_ne!(
+                napi_wrap(
+                    env,
+                    obj1,
+                    0x9999usize as *mut c_void,
+                    Some(test_finalize),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                napi_ok
+            );
+
+            assert_eq!(napi_close_handle_scope(env, inner_scope), napi_ok);
+            jsapi::JS_GC(raw_cx, jsapi::JS::GCReason::API);
+            assert_eq!(
+                FINALIZED_CALLS.load(Ordering::SeqCst),
+                1,
+                "wrap finalizer must run when wrapped object is collected by GC"
+            );
+        });
+    }
+
+    #[test]
+    fn weak_ref_allows_gc_and_strong_ref_preserves_object() {
+        run_with_napi_env(|env, cx, _global| unsafe {
+            let raw_cx = cx.raw_cx();
+
+            // 1. Weak ref (initial_refcount = 0) allows GC collection
+            let mut weak_ref: napi_ref = ptr::null_mut();
+            let mut scope1: napi_handle_scope = ptr::null_mut();
+            assert_eq!(napi_open_handle_scope(env, &mut scope1), napi_ok);
+            let mut obj1: napi_value = ptr::null_mut();
+            assert_eq!(napi_create_object(env, &mut obj1), napi_ok);
+            assert_eq!(napi_create_reference(env, obj1, 0, &mut weak_ref), napi_ok);
+            assert_eq!(napi_close_handle_scope(env, scope1), napi_ok);
+
+            jsapi::JS_GC(raw_cx, jsapi::JS::GCReason::API);
+            let mut resolved1: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_get_reference_value(env, weak_ref, &mut resolved1),
+                napi_ok
+            );
+            assert!(
+                resolved1.is_null(),
+                "weak ref should return null after object is collected"
+            );
+            assert_eq!(napi_delete_reference(env, weak_ref), napi_ok);
+
+            // 2. Strong ref (refcount > 0) keeps object alive until unref -> 0
+            let mut dyn_ref: napi_ref = ptr::null_mut();
+            let mut scope2: napi_handle_scope = ptr::null_mut();
+            assert_eq!(napi_open_handle_scope(env, &mut scope2), napi_ok);
+            let mut obj2: napi_value = ptr::null_mut();
+            assert_eq!(napi_create_object(env, &mut obj2), napi_ok);
+            assert_eq!(napi_create_reference(env, obj2, 0, &mut dyn_ref), napi_ok);
+            let mut count = 0;
+            assert_eq!(napi_reference_ref(env, dyn_ref, &mut count), napi_ok);
+            assert_eq!(count, 1);
+            assert_eq!(napi_close_handle_scope(env, scope2), napi_ok);
+
+            jsapi::JS_GC(raw_cx, jsapi::JS::GCReason::API);
+            let mut scope3: napi_handle_scope = ptr::null_mut();
+            assert_eq!(napi_open_handle_scope(env, &mut scope3), napi_ok);
+            let mut resolved2: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_get_reference_value(env, dyn_ref, &mut resolved2),
+                napi_ok
+            );
+            assert!(!resolved2.is_null(), "strong ref should survive GC");
+            assert_eq!(napi_close_handle_scope(env, scope3), napi_ok);
+
+            assert_eq!(napi_reference_unref(env, dyn_ref, &mut count), napi_ok);
+            assert_eq!(count, 0);
+            jsapi::JS_GC(raw_cx, jsapi::JS::GCReason::API);
+            let mut resolved3: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_get_reference_value(env, dyn_ref, &mut resolved3),
+                napi_ok
+            );
+            assert!(
+                resolved3.is_null(),
+                "reference unreffed to 0 must be collectible by GC"
+            );
+            assert_eq!(napi_delete_reference(env, dyn_ref), napi_ok);
         });
     }
 }
