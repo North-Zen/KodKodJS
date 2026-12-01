@@ -53,8 +53,7 @@ KodKodJS/
 │   │       ├── sqlite.rs   # Built-in SQLite (`bun:sqlite` / `node:sqlite`)
 │   │       ├── child_process.rs  # Subprocess spawning & IPC
 │   │       └── worker.rs   # Worker threads (`worker_threads`)
-│   ├── kod_tuner/          # Concurrency auto-tuner (adaptive pools, cgroup governor, load shedder)
-│   └── kod_compat/         # Node.js compatibility layer (`node:*` APIs)
+│   └── kod_tuner/          # Concurrency auto-tuner (adaptive pools, cgroup governor, load shedder)
 ├── js/                     # Core JavaScript built-ins (`node:path`, `node:events`, `node:url`, etc.)
 ├── examples/               # Smoke tests, integration suites, N-API & framework tests
 ├── benchmarks/             # Concurrency and latency benchmark suites

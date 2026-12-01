@@ -4,7 +4,6 @@ members = [
     "crates/kod_cli",
     "crates/kod_core",
     "crates/kod_tuner",
-    "crates/kod_compat",
 ]
 
 [workspace.package]
@@ -19,7 +18,6 @@ repository = "https://github.com/North-Zen/KodKodJS"
 [workspace.dependencies]
 kod_core = { path = "crates/kod_core" }
 kod_tuner = { path = "crates/kod_tuner" }
-kod_compat = { path = "crates/kod_compat" }
 
 mozjs = "0.28.0"
 tokio = { version = "1", features = ["full"] }

@@ -1329,21 +1329,11 @@ version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
- "kod_compat",
  "kod_core",
  "kod_tuner",
  "tokio",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "kod_compat"
-version = "0.2.0"
-dependencies = [
- "anyhow",
- "kod_core",
- "tracing",
 ]
 
 [[package]]
