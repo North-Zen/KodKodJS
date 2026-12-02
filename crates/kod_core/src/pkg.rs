@@ -152,7 +152,7 @@ fn fetch_bytes_blocking(url: &str) -> Result<Vec<u8>, String> {
     let resp = crate::http::get_runtime().block_on(crate::http::execute_client_request_bytes(
         "GET",
         url,
-        HashMap::new(),
+        Vec::new(),
         None,
         true,
     ))?;

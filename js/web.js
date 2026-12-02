@@ -335,6 +335,7 @@ class FormData {
 class Headers {
   constructor(init) {
     this._map = new Map();
+    this._setCookies = [];
     if (init instanceof Headers) {
       for (const [k, v] of init.entries()) {
         this.append(k, v);
@@ -347,7 +348,13 @@ class Headers {
       }
     } else if (init && typeof init === 'object') {
       for (const [k, v] of Object.entries(init)) {
-        if (v !== undefined) this.set(k, v);
+        if (Array.isArray(v)) {
+          for (const item of v) {
+            this.append(k, item);
+          }
+        } else if (v !== undefined) {
+          this.set(k, v);
+        }
       }
     }
   }
@@ -355,6 +362,9 @@ class Headers {
   append(name, value) {
     const key = String(name).toLowerCase();
     const val = String(value);
+    if (key === 'set-cookie') {
+      this._setCookies.push(val);
+    }
     if (this._map.has(key)) {
       this._map.set(key, `${this._map.get(key)}, ${val}`);
     } else {
@@ -363,7 +373,12 @@ class Headers {
   }
 
   set(name, value) {
-    this._map.set(String(name).toLowerCase(), String(value));
+    const key = String(name).toLowerCase();
+    const val = String(value);
+    if (key === 'set-cookie') {
+      this._setCookies = [val];
+    }
+    this._map.set(key, val);
   }
 
   get(name) {
@@ -376,12 +391,15 @@ class Headers {
   }
 
   delete(name) {
-    this._map.delete(String(name).toLowerCase());
+    const key = String(name).toLowerCase();
+    if (key === 'set-cookie') {
+      this._setCookies = [];
+    }
+    this._map.delete(key);
   }
 
   getSetCookie() {
-    const v = this.get('set-cookie');
-    return v ? [v] : [];
+    return this._setCookies.slice();
   }
 
   raw() {
@@ -394,7 +412,13 @@ class Headers {
 
   *entries() {
     for (const [k, v] of this._map.entries()) {
-      yield [k, v];
+      if (k === 'set-cookie') {
+        for (const c of this._setCookies) {
+          yield ['set-cookie', c];
+        }
+      } else {
+        yield [k, v];
+      }
     }
   }
 

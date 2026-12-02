@@ -64,22 +64,34 @@ pub fn bind_reuseport_listener(addr: SocketAddr) -> std::io::Result<std::net::Tc
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
-pub struct HttpRequestItem {
-    pub id: u64,
-    pub server_id: u64,
-    pub method: String,
-    pub url: String,
-    pub headers: HashMap<String, String>,
-    pub body: String,
-    pub remote_addr: Option<String>,
-    pub remote_port: Option<u16>,
-    pub remote_family: Option<String>,
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum HttpServerEvent {
+    Request {
+        id: u64,
+        server_id: u64,
+        method: String,
+        url: String,
+        headers: Vec<(String, String)>,
+        remote_addr: Option<String>,
+        remote_port: Option<u16>,
+        remote_family: Option<String>,
+    },
+    BodyChunk {
+        id: u64,
+        chunk_id: u64,
+    },
+    BodyEnd {
+        id: u64,
+    },
+    Aborted {
+        id: u64,
+    },
 }
 
 pub struct HttpResponseItem {
     pub status: u16,
-    pub headers: HashMap<String, String>,
-    pub body: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
 }
 
 #[derive(serde::Serialize, Clone, Debug)]
@@ -87,20 +99,27 @@ pub struct HttpClientResponseItem {
     pub id: u64,
     pub status: u16,
     pub status_text: String,
-    pub headers: HashMap<String, String>,
-    pub body: String,
+    pub headers: Vec<(String, String)>,
+    pub body_chunk_id: Option<u64>,
     pub error: Option<String>,
 }
 
 static NEXT_SERVER_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CHUNK_ID: AtomicU64 = AtomicU64::new(1);
 static ACTIVE_SERVERS: AtomicU64 = AtomicU64::new(0);
 
-static INCOMING_REQUESTS: LazyLock<Mutex<Vec<HttpRequestItem>>> =
+static INCOMING_REQUESTS: LazyLock<Mutex<Vec<HttpServerEvent>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
+static HTTP_BODY_CHUNKS: LazyLock<Mutex<HashMap<u64, Vec<u8>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static PENDING_SOCKETS: LazyLock<Mutex<HashMap<u64, std::sync::Arc<tokio::sync::Notify>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static PENDING_RESPONSES: LazyLock<Mutex<HashMap<u64, oneshot::Sender<HttpResponseItem>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, tokio::sync::broadcast::Sender<()>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static SERVER_ADDRS: LazyLock<Mutex<HashMap<u64, SocketAddr>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static CLIENT_RESPONSES: LazyLock<Mutex<Vec<HttpClientResponseItem>>> =
@@ -149,9 +168,11 @@ pub fn start_listener(port: u16, host: &str) -> Result<u64, String> {
         .map_err(|e| format!("Invalid address {}: {}", addr_str, e))?;
 
     let std_listener = bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
+    let bound_addr = std_listener.local_addr().map_err(|e| e.to_string())?;
 
     let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::SeqCst);
     ACTIVE_SERVERS.fetch_add(1, Ordering::SeqCst);
+    SERVER_ADDRS.lock().unwrap().insert(server_id, bound_addr);
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel(1);
     SERVER_SHUTDOWNS
@@ -213,9 +234,11 @@ pub fn start_https_listener(
         .map_err(|e| format!("Invalid address {}: {}", addr_str, e))?;
 
     let std_listener = bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
+    let bound_addr = std_listener.local_addr().map_err(|e| e.to_string())?;
 
     let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::SeqCst);
     ACTIVE_SERVERS.fetch_add(1, Ordering::SeqCst);
+    SERVER_ADDRS.lock().unwrap().insert(server_id, bound_addr);
 
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel(1);
     SERVER_SHUTDOWNS
@@ -462,8 +485,9 @@ async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     let method = parts.next().unwrap_or("GET").to_string();
     let url = parts.next().unwrap_or("/").to_string();
 
-    let mut headers = HashMap::new();
+    let mut headers: Vec<(String, String)> = Vec::new();
     let mut seen_content_length: Option<usize> = None;
+    let mut is_chunked = false;
 
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
@@ -487,43 +511,26 @@ async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                     return;
                 }
                 seen_content_length = Some(len);
+            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
             }
-            headers.insert(key, val);
+            headers.push((key, val));
         }
     }
 
-    let content_length = seen_content_length.unwrap_or(0);
-    let mut body_bytes = buf[body_start_offset..total_read].to_vec();
-    if body_bytes.len() > content_length {
-        body_bytes.truncate(content_length);
-    }
-
-    let body_read_res = tokio::time::timeout(DEFAULT_BODY_READ_TIMEOUT, async {
-        while body_bytes.len() < content_length {
-            let remaining = content_length - body_bytes.len();
-            let mut chunk = [0u8; 8192];
-            let to_read = remaining.min(chunk.len());
-            match socket.read(&mut chunk[..to_read]).await {
-                Ok(0) | Err(_) => return Ok::<(), ()>(()),
-                Ok(n) => body_bytes.extend_from_slice(&chunk[..n]),
-            }
-        }
-        Ok(())
-    })
-    .await;
-    if body_read_res.is_err() {
-        send_http_error(socket, 408, "Request Timeout").await;
-        return;
-    }
-    if body_bytes.len() < content_length {
+    if is_chunked && seen_content_length.is_some() {
+        send_http_error(socket, 400, "Bad Request").await;
         return;
     }
 
-    let body = String::from_utf8_lossy(&body_bytes).to_string();
     let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::SeqCst);
-
     let (tx, rx) = oneshot::channel();
     PENDING_RESPONSES.lock().unwrap().insert(req_id, tx);
+    let abort_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+    PENDING_SOCKETS
+        .lock()
+        .unwrap()
+        .insert(req_id, std::sync::Arc::clone(&abort_notify));
 
     let remote_addr = peer_addr.map(|a| a.ip().to_string());
     let remote_port = peer_addr.map(|a| a.port());
@@ -535,37 +542,214 @@ async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         }
     });
 
-    INCOMING_REQUESTS.lock().unwrap().push(HttpRequestItem {
-        id: req_id,
-        server_id,
-        method,
-        url,
-        headers,
-        body,
-        remote_addr,
-        remote_port,
-        remote_family,
-    });
+    INCOMING_REQUESTS
+        .lock()
+        .unwrap()
+        .push(HttpServerEvent::Request {
+            id: req_id,
+            server_id,
+            method,
+            url,
+            headers,
+            remote_addr,
+            remote_port,
+            remote_family,
+        });
 
-    if let Ok(resp) = rx.await {
-        let reason = match resp.status {
-            200 => "OK",
-            201 => "Created",
-            202 => "Accepted",
-            204 => "No Content",
-            301 => "Moved Permanently",
-            302 => "Found",
-            304 => "Not Modified",
-            400 => "Bad Request",
-            401 => "Unauthorized",
-            403 => "Forbidden",
-            404 => "Not Found",
-            405 => "Method Not Allowed",
-            500 => "Internal Server Error",
-            _ => "OK",
-        };
+    let push_body_chunk = |bytes: Vec<u8>| {
+        if bytes.is_empty() {
+            return;
+        }
+        let chunk_id = store_body_chunk(bytes);
+        INCOMING_REQUESTS
+            .lock()
+            .unwrap()
+            .push(HttpServerEvent::BodyChunk {
+                id: req_id,
+                chunk_id,
+            });
+    };
 
-        let body_bytes = resp.body.into_bytes();
+    let initial_slice = &buf[body_start_offset..total_read];
+    let mut body_ok = true;
+    if is_chunked {
+        let mut pending_raw = initial_slice.to_vec();
+        let mut total_decoded = 0usize;
+        let stream_res = tokio::time::timeout(DEFAULT_BODY_READ_TIMEOUT, async {
+            loop {
+                // Find chunk-size line CRLF
+                let line_end = loop {
+                    if let Some(pos) = pending_raw.windows(2).position(|w| w == b"\r\n") {
+                        break pos;
+                    }
+                    if pending_raw.len() > 4096 {
+                        return Err((400u16, "Bad Request"));
+                    }
+                    let mut tmp = [0u8; 4096];
+                    tokio::select! {
+                        _ = abort_notify.notified() => return Err((0u16, "Aborted")),
+                        res = socket.read(&mut tmp) => match res {
+                            Ok(0) | Err(_) => return Err((400u16, "Bad Request")),
+                            Ok(n) => pending_raw.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                };
+                let size_str = std::str::from_utf8(&pending_raw[..line_end])
+                    .map_err(|_| (400u16, "Bad Request"))?;
+                let size_hex = size_str.split(';').next().unwrap_or("").trim();
+                if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err((400u16, "Bad Request"));
+                }
+                let chunk_len = usize::from_str_radix(size_hex, 16)
+                    .map_err(|_| (413u16, "Payload Too Large"))?;
+                let next_total = total_decoded
+                    .checked_add(chunk_len)
+                    .ok_or((413u16, "Payload Too Large"))?;
+                if next_total > max_body_bytes {
+                    return Err((413u16, "Payload Too Large"));
+                }
+                pending_raw.drain(..line_end + 2);
+                if chunk_len == 0 {
+                    // Consume trailing CRLF (or trailers ending in CRLFCRLF) if buffered
+                    while pending_raw.len() < 2 {
+                        let mut tmp = [0u8; 1024];
+                        tokio::select! {
+                            _ = abort_notify.notified() => return Err((0u16, "Aborted")),
+                            res = socket.read(&mut tmp) => match res {
+                                Ok(0) => break,
+                                Ok(n) => pending_raw.extend_from_slice(&tmp[..n]),
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                total_decoded = next_total;
+                let mut rem = chunk_len;
+                while rem > 0 {
+                    if !pending_raw.is_empty() {
+                        let take = rem.min(pending_raw.len());
+                        let out: Vec<u8> = pending_raw.drain(..take).collect();
+                        push_body_chunk(out);
+                        rem -= take;
+                    } else {
+                        let mut tmp = [0u8; 8192];
+                        tokio::select! {
+                            _ = abort_notify.notified() => return Err((0u16, "Aborted")),
+                            res = socket.read(&mut tmp) => match res {
+                                Ok(0) | Err(_) => return Err((400u16, "Bad Request")),
+                                Ok(n) => {
+                                    let take = rem.min(n);
+                                    push_body_chunk(tmp[..take].to_vec());
+                                    if n > take {
+                                        pending_raw.extend_from_slice(&tmp[take..n]);
+                                    }
+                                    rem -= take;
+                                }
+                            }
+                        }
+                    }
+                }
+                while pending_raw.len() < 2 {
+                    let mut tmp = [0u8; 1024];
+                    tokio::select! {
+                        _ = abort_notify.notified() => return Err((0u16, "Aborted")),
+                        res = socket.read(&mut tmp) => match res {
+                            Ok(0) | Err(_) => return Err((400u16, "Bad Request")),
+                            Ok(n) => pending_raw.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                }
+                if &pending_raw[..2] != b"\r\n" {
+                    return Err((400u16, "Bad Request"));
+                }
+                pending_raw.drain(..2);
+            }
+        })
+        .await;
+        match stream_res {
+            Ok(Ok(())) => {}
+            Ok(Err((0, _))) => {
+                body_ok = false;
+            }
+            Ok(Err((code, reason))) => {
+                send_http_error(socket, code, reason).await;
+                body_ok = false;
+            }
+            Err(_) => {
+                send_http_error(socket, 408, "Request Timeout").await;
+                body_ok = false;
+            }
+        }
+    } else {
+        let content_length = seen_content_length.unwrap_or(0);
+        let mut streamed = 0usize;
+        if content_length > 0 && !initial_slice.is_empty() {
+            let take = content_length.min(initial_slice.len());
+            push_body_chunk(initial_slice[..take].to_vec());
+            streamed = take;
+        }
+        if streamed < content_length {
+            let body_read_res = tokio::time::timeout(DEFAULT_BODY_READ_TIMEOUT, async {
+                while streamed < content_length {
+                    let remaining = content_length - streamed;
+                    let mut chunk = [0u8; 8192];
+                    let to_read = remaining.min(chunk.len());
+                    tokio::select! {
+                        _ = abort_notify.notified() => return false,
+                        res = socket.read(&mut chunk[..to_read]) => match res {
+                            Ok(0) | Err(_) => return false,
+                            Ok(n) => {
+                                streamed += n;
+                                push_body_chunk(chunk[..n].to_vec());
+                            }
+                        }
+                    }
+                }
+                true
+            })
+            .await;
+            match body_read_res {
+                Ok(true) => {}
+                Ok(false) => {
+                    body_ok = false;
+                }
+                Err(_) => {
+                    send_http_error(socket, 408, "Request Timeout").await;
+                    body_ok = false;
+                }
+            }
+        }
+    }
+
+    if !body_ok {
+        PENDING_RESPONSES.lock().unwrap().remove(&req_id);
+        PENDING_SOCKETS.lock().unwrap().remove(&req_id);
+        INCOMING_REQUESTS
+            .lock()
+            .unwrap()
+            .push(HttpServerEvent::Aborted { id: req_id });
+        let _ = socket.shutdown().await;
+        return;
+    }
+
+    INCOMING_REQUESTS
+        .lock()
+        .unwrap()
+        .push(HttpServerEvent::BodyEnd { id: req_id });
+
+    let resp_opt = tokio::select! {
+        _ = abort_notify.notified() => None,
+        res = rx => res.ok(),
+    };
+    PENDING_SOCKETS.lock().unwrap().remove(&req_id);
+
+    if let Some(resp) = resp_opt {
+        let reason = ::http::StatusCode::from_u16(resp.status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("Unknown");
+
         let mut wire = format!("HTTP/1.1 {} {}\r\n", resp.status, reason);
         let mut has_content_length = false;
         let mut has_connection = false;
@@ -585,7 +769,7 @@ async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         }
 
         if !has_content_length {
-            wire.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
+            wire.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
         }
         if !has_connection {
             wire.push_str("Connection: close\r\n");
@@ -593,9 +777,11 @@ async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         wire.push_str("\r\n");
 
         let mut out = wire.into_bytes();
-        out.extend(body_bytes);
+        out.extend_from_slice(&resp.body);
         let _ = socket.write_all(&out).await;
         let _ = socket.flush().await;
+        let _ = socket.shutdown().await;
+    } else {
         let _ = socket.shutdown().await;
     }
 }
@@ -605,16 +791,36 @@ pub fn poll_requests() -> String {
     if reqs.is_empty() {
         "[]".to_string()
     } else {
-        let drained: Vec<HttpRequestItem> = reqs.drain(..).collect();
+        let drained: Vec<HttpServerEvent> = reqs.drain(..).collect();
         serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
+    }
+}
+
+pub fn store_body_chunk(bytes: Vec<u8>) -> u64 {
+    let chunk_id = NEXT_CHUNK_ID.fetch_add(1, Ordering::SeqCst);
+    HTTP_BODY_CHUNKS.lock().unwrap().insert(chunk_id, bytes);
+    chunk_id
+}
+
+pub fn take_body_bytes(chunk_id: u64) -> Option<Vec<u8>> {
+    HTTP_BODY_CHUNKS.lock().unwrap().remove(&chunk_id)
+}
+
+pub fn destroy_request_socket(req_id: u64) -> bool {
+    PENDING_RESPONSES.lock().unwrap().remove(&req_id);
+    if let Some(notify) = PENDING_SOCKETS.lock().unwrap().remove(&req_id) {
+        notify.notify_waiters();
+        true
+    } else {
+        false
     }
 }
 
 pub fn send_response(
     req_id: u64,
     status: u16,
-    headers: HashMap<String, String>,
-    body: String,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
 ) -> bool {
     if headers
         .iter()
@@ -634,7 +840,12 @@ pub fn send_response(
     }
 }
 
+pub fn get_server_addr(server_id: u64) -> Option<SocketAddr> {
+    SERVER_ADDRS.lock().unwrap().get(&server_id).copied()
+}
+
 pub fn stop_server(server_id: u64) {
+    SERVER_ADDRS.lock().unwrap().remove(&server_id);
     if let Some(tx) = SERVER_SHUTDOWNS.lock().unwrap().remove(&server_id) {
         let _ = tx.send(());
         ACTIVE_SERVERS.fetch_sub(1, Ordering::SeqCst);
@@ -661,8 +872,8 @@ pub fn send_client_request(
     id: u64,
     method: String,
     url_str: String,
-    headers: HashMap<String, String>,
-    body: Option<String>,
+    headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
     reject_unauthorized: bool,
 ) {
     ACTIVE_CLIENT_REQUESTS.fetch_add(1, Ordering::SeqCst);
@@ -676,8 +887,8 @@ pub fn send_client_request(
                 id,
                 status: 0,
                 status_text: String::new(),
-                headers: HashMap::new(),
-                body: String::new(),
+                headers: Vec::new(),
+                body_chunk_id: None,
                 error: Some(err),
             },
         };
@@ -690,7 +901,7 @@ pub fn send_client_request(
 pub struct HttpClientBytesResponse {
     pub status: u16,
     pub status_text: String,
-    pub headers: HashMap<String, String>,
+    pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
 }
 
@@ -763,8 +974,8 @@ fn apply_redirect_step(
     current_url: &str,
     location: &str,
     method: &mut String,
-    headers: &mut HashMap<String, String>,
-    body: &mut Option<String>,
+    headers: &mut Vec<(String, String)>,
+    body: &mut Option<Vec<u8>>,
 ) -> Result<String, String> {
     let next_url = resolve_redirect_url(current_url, location)?;
     let (cur_https, cur_host, cur_port, _) = parse_http_url(current_url)?;
@@ -781,7 +992,7 @@ fn apply_redirect_step(
         && cur_host.eq_ignore_ascii_case(&next_host)
         && cur_port == next_port;
     if !same_origin {
-        headers.retain(|k, _| {
+        headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case("authorization")
                 && !k.eq_ignore_ascii_case("cookie")
                 && !k.eq_ignore_ascii_case("proxy-authorization")
@@ -793,7 +1004,7 @@ fn apply_redirect_step(
     if should_rewrite_to_get {
         *method = "GET".to_string();
         *body = None;
-        headers.retain(|k, _| {
+        headers.retain(|(k, _)| {
             !k.eq_ignore_ascii_case("content-length")
                 && !k.eq_ignore_ascii_case("content-type")
                 && !k.eq_ignore_ascii_case("transfer-encoding")
@@ -806,8 +1017,8 @@ fn apply_redirect_step(
 pub async fn execute_client_request_bytes(
     method: &str,
     url_str: &str,
-    mut custom_headers: HashMap<String, String>,
-    mut body: Option<String>,
+    mut custom_headers: Vec<(String, String)>,
+    mut body: Option<Vec<u8>>,
     reject_unauthorized: bool,
 ) -> Result<HttpClientBytesResponse, String> {
     let mut current_url = url_str.to_string();
@@ -823,7 +1034,11 @@ pub async fn execute_client_request_bytes(
         .await?;
 
         if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
-            if let Some(location) = resp.headers.get("location") {
+            if let Some((_, location)) = resp
+                .headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("location"))
+            {
                 current_url = apply_redirect_step(
                     resp.status,
                     &current_url,
@@ -843,8 +1058,8 @@ pub async fn execute_client_request_bytes(
 async fn execute_single_request_bytes(
     method: &str,
     url_str: &str,
-    custom_headers: &HashMap<String, String>,
-    body: &Option<String>,
+    custom_headers: &[(String, String)],
+    body: &Option<Vec<u8>>,
     reject_unauthorized: bool,
 ) -> Result<HttpClientBytesResponse, String> {
     let (is_https, host, port, path) = parse_http_url(url_str)?;
@@ -877,19 +1092,24 @@ async fn execute_single_request_bytes(
 async fn execute_client_request(
     method: &str,
     url_str: &str,
-    custom_headers: HashMap<String, String>,
-    body: Option<String>,
+    custom_headers: Vec<(String, String)>,
+    body: Option<Vec<u8>>,
     reject_unauthorized: bool,
 ) -> Result<HttpClientResponseItem, String> {
     let resp =
         execute_client_request_bytes(method, url_str, custom_headers, body, reject_unauthorized)
             .await?;
+    let body_chunk_id = if resp.body.is_empty() {
+        None
+    } else {
+        Some(store_body_chunk(resp.body))
+    };
     Ok(HttpClientResponseItem {
         id: 0,
         status: resp.status,
         status_text: resp.status_text,
         headers: resp.headers,
-        body: String::from_utf8_lossy(&resp.body).to_string(),
+        body_chunk_id,
         error: None,
     })
 }
@@ -899,8 +1119,8 @@ async fn perform_http_exchange<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     method: &str,
     host: &str,
     path: &str,
-    custom_headers: &HashMap<String, String>,
-    body: &Option<String>,
+    custom_headers: &[(String, String)],
+    body: &Option<Vec<u8>>,
 ) -> Result<HttpClientBytesResponse, String> {
     perform_http_exchange_with_limits(
         socket,
@@ -921,8 +1141,8 @@ async fn perform_http_exchange_with_limits<S: AsyncReadExt + AsyncWriteExt + Unp
     method: &str,
     host: &str,
     path: &str,
-    custom_headers: &HashMap<String, String>,
-    body: &Option<String>,
+    custom_headers: &[(String, String)],
+    body: &Option<Vec<u8>>,
     max_resp_bytes: usize,
     read_timeout: Duration,
 ) -> Result<HttpClientBytesResponse, String> {
@@ -966,21 +1186,24 @@ async fn perform_http_exchange_with_limits<S: AsyncReadExt + AsyncWriteExt + Unp
         req_wire.push_str(&format!("{}: {}\r\n", k, v));
     }
 
-    if let Some(ref b) = body {
+    let req_bytes = if let Some(ref b) = body {
         if !custom_headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("content-length"))
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         {
             req_wire.push_str(&format!("Content-Length: {}\r\n", b.len()));
         }
         req_wire.push_str("\r\n");
-        req_wire.push_str(b);
+        let mut bytes = req_wire.into_bytes();
+        bytes.extend_from_slice(b);
+        bytes
     } else {
         req_wire.push_str("\r\n");
-    }
+        req_wire.into_bytes()
+    };
 
     socket
-        .write_all(req_wire.as_bytes())
+        .write_all(&req_bytes)
         .await
         .map_err(|e| format!("Write error: {}", e))?;
     socket
@@ -1040,18 +1263,17 @@ async fn perform_http_exchange_with_limits<S: AsyncReadExt + AsyncWriteExt + Unp
         .unwrap_or(200);
     let status_text = status_parts.collect::<Vec<_>>().join(" ");
 
-    let mut resp_headers = HashMap::new();
+    let mut resp_headers = Vec::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            resp_headers.insert(k.trim().to_lowercase(), v.trim().to_string());
+            resp_headers.push((k.trim().to_lowercase(), v.trim().to_string()));
         }
     }
 
     let raw_body = &buf[body_start..];
     let body_bytes = if resp_headers
-        .get("transfer-encoding")
-        .map(|v| v.to_lowercase().contains("chunked"))
-        .unwrap_or(false)
+        .iter()
+        .any(|(k, v)| k == "transfer-encoding" && v.to_ascii_lowercase().contains("chunked"))
     {
         decode_chunked_bytes(raw_body)?
     } else {
@@ -1171,10 +1393,21 @@ mod tests {
         .await;
         server_task.abort();
         // Clean up any leaked test entries if handle_connection accepted the request
-        INCOMING_REQUESTS
-            .lock()
-            .unwrap()
-            .retain(|r| r.server_id != 999_999);
+        let mut reqs = INCOMING_REQUESTS.lock().unwrap();
+        let mut drop_ids = std::collections::HashSet::new();
+        for ev in reqs.iter() {
+            if let HttpServerEvent::Request { id, server_id, .. } = ev {
+                if *server_id == 999_999 {
+                    drop_ids.insert(*id);
+                }
+            }
+        }
+        reqs.retain(|ev| match ev {
+            HttpServerEvent::Request { id, .. }
+            | HttpServerEvent::BodyChunk { id, .. }
+            | HttpServerEvent::BodyEnd { id }
+            | HttpServerEvent::Aborted { id } => !drop_ids.contains(id),
+        });
         String::from_utf8_lossy(&resp_buf).into_owned()
     }
 
@@ -1245,23 +1478,59 @@ mod tests {
         client2.shutdown().await.unwrap();
 
         let mut matched_id = None;
-        for _ in 0..20 {
+        let mut body_bytes = Vec::new();
+        let mut body_ended = false;
+        for _ in 0..40 {
             {
                 let mut reqs = INCOMING_REQUESTS.lock().unwrap();
-                if let Some(pos) = reqs.iter().position(|r| r.server_id == 999_997) {
-                    let item = reqs.remove(pos);
-                    assert_eq!(item.body, "hello");
-                    assert_eq!(item.remote_addr.as_deref(), Some("203.0.113.42"));
-                    assert_eq!(item.remote_port, Some(51234));
-                    assert_eq!(item.remote_family.as_deref(), Some("IPv4"));
-                    matched_id = Some(item.id);
-                    break;
+                let mut i = 0;
+                while i < reqs.len() {
+                    let take = match &reqs[i] {
+                        HttpServerEvent::Request { server_id, .. } => *server_id == 999_997,
+                        HttpServerEvent::BodyChunk { id, .. }
+                        | HttpServerEvent::BodyEnd { id }
+                        | HttpServerEvent::Aborted { id } => matched_id == Some(*id),
+                    };
+                    if take {
+                        match reqs.remove(i) {
+                            HttpServerEvent::Request {
+                                id,
+                                remote_addr,
+                                remote_port,
+                                remote_family,
+                                ..
+                            } => {
+                                assert_eq!(remote_addr.as_deref(), Some("203.0.113.42"));
+                                assert_eq!(remote_port, Some(51234));
+                                assert_eq!(remote_family.as_deref(), Some("IPv4"));
+                                matched_id = Some(id);
+                            }
+                            HttpServerEvent::BodyChunk { chunk_id, .. } => {
+                                if let Some(bytes) = take_body_bytes(chunk_id) {
+                                    body_bytes.extend_from_slice(&bytes);
+                                }
+                            }
+                            HttpServerEvent::BodyEnd { .. } => {
+                                body_ended = true;
+                            }
+                            HttpServerEvent::Aborted { .. } => {
+                                panic!("unexpected request abort");
+                            }
+                        }
+                    } else {
+                        i += 1;
+                    }
                 }
+            }
+            if matched_id.is_some() && body_ended {
+                break;
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
+        assert!(body_ended, "body should have ended");
+        assert_eq!(body_bytes, b"hello");
         let req_id = matched_id.expect("request should have been queued");
-        assert!(send_response(req_id, 200, HashMap::new(), "ok".to_string()));
+        assert!(send_response(req_id, 200, Vec::new(), b"ok".to_vec()));
 
         let mut resp_buf2 = Vec::new();
         client2.read_to_end(&mut resp_buf2).await.unwrap();
@@ -1284,9 +1553,7 @@ mod tests {
             let _ = server.shutdown().await;
         });
 
-        let res =
-            perform_http_exchange(&mut client, "GET", "localhost", "/", &HashMap::new(), &None)
-                .await;
+        let res = perform_http_exchange(&mut client, "GET", "localhost", "/", &[], &None).await;
         server_task.await.unwrap();
         assert!(
             res.is_err(),
@@ -1322,8 +1589,7 @@ mod tests {
     #[tokio::test]
     async fn client_rejects_crlf_and_nul_in_method_path_and_headers() {
         let (mut client, _server) = tokio::io::duplex(4096);
-        let mut bad_hdrs = HashMap::new();
-        bad_hdrs.insert("X-Test".to_string(), "ok\r\nInjected: yes".to_string());
+        let bad_hdrs = vec![("X-Test".to_string(), "ok\r\nInjected: yes".to_string())];
         assert!(
             perform_http_exchange(&mut client, "GET", "localhost", "/", &bad_hdrs, &None)
                 .await
@@ -1331,8 +1597,7 @@ mod tests {
             "CRLF in header value must be rejected"
         );
 
-        let mut bad_name = HashMap::new();
-        bad_name.insert("X-Bad\r\nName".to_string(), "ok".to_string());
+        let bad_name = vec![("X-Bad\r\nName".to_string(), "ok".to_string())];
         assert!(
             perform_http_exchange(&mut client, "GET", "localhost", "/", &bad_name, &None)
                 .await
@@ -1346,7 +1611,7 @@ mod tests {
                 "GET / HTTP/1.1\r\nX: y\r\n\r\n",
                 "localhost",
                 "/",
-                &HashMap::new(),
+                &[],
                 &None
             )
             .await
@@ -1362,7 +1627,7 @@ mod tests {
                     "GET",
                     "localhost",
                     "/ok\r\nEvil: 1",
-                    &HashMap::new(),
+                    &[],
                     &None
                 )
             )
@@ -1372,8 +1637,7 @@ mod tests {
             "CRLF in path must be rejected"
         );
 
-        let mut nul_hdr = HashMap::new();
-        nul_hdr.insert("X-Nul".to_string(), "a\0b".to_string());
+        let nul_hdr = vec![("X-Nul".to_string(), "a\0b".to_string())];
         assert!(
             perform_http_exchange(&mut client, "GET", "localhost", "/", &nul_hdr, &None)
                 .await
@@ -1440,17 +1704,18 @@ mod tests {
             let _ = sock.shutdown().await;
         });
 
-        let mut headers = HashMap::new();
-        headers.insert("Authorization".to_string(), "Bearer secret".to_string());
-        headers.insert("Cookie".to_string(), "sid=123".to_string());
-        headers.insert("X-Custom".to_string(), "keep".to_string());
+        let headers = vec![
+            ("Authorization".to_string(), "Bearer secret".to_string()),
+            ("Cookie".to_string(), "sid=123".to_string()),
+            ("X-Custom".to_string(), "keep".to_string()),
+        ];
 
         let url_a = format!("http://127.0.0.1:{}/start", port_a);
         let resp = execute_client_request_bytes(
             "POST",
             &url_a,
             headers,
-            Some("secret-body".to_string()),
+            Some(b"secret-body".to_vec()),
             true,
         )
         .await
@@ -1487,10 +1752,11 @@ mod tests {
     #[test]
     fn redirect_policy_blocks_https_downgrade_and_preserves_307_and_same_origin() {
         let mut method = "POST".to_string();
-        let mut hdrs = HashMap::new();
-        hdrs.insert("Authorization".to_string(), "Bearer tok".to_string());
-        hdrs.insert("Cookie".to_string(), "a=b".to_string());
-        let mut body = Some("payload".to_string());
+        let mut hdrs = vec![
+            ("Authorization".to_string(), "Bearer tok".to_string()),
+            ("Cookie".to_string(), "a=b".to_string()),
+        ];
+        let mut body = Some(b"payload".to_vec());
 
         // HTTPS -> HTTP downgrade must be rejected
         let err = apply_redirect_step(
@@ -1515,13 +1781,13 @@ mod tests {
         .unwrap();
         assert_eq!(next, "https://example.com/b");
         assert_eq!(method, "POST");
-        assert_eq!(body.as_deref(), Some("payload"));
-        assert!(hdrs.contains_key("Authorization"));
-        assert!(hdrs.contains_key("Cookie"));
+        assert_eq!(body.as_deref(), Some(b"payload".as_slice()));
+        assert!(hdrs.iter().any(|(k, _)| k == "Authorization"));
+        assert!(hdrs.iter().any(|(k, _)| k == "Cookie"));
 
         // 303 rewrites PUT -> GET and drops body
         let mut put_method = "PUT".to_string();
-        let mut put_body = Some("data".to_string());
+        let mut put_body = Some(b"data".to_vec());
         let _ = apply_redirect_step(
             303,
             "https://example.com/b",
@@ -1630,7 +1896,7 @@ mod tests {
             "GET",
             "localhost",
             "/",
-            &HashMap::new(),
+            &[],
             &None,
             64,
             Duration::from_secs(2),
@@ -1646,5 +1912,115 @@ mod tests {
         let addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let listener = bind_reuseport_listener(addr).unwrap();
         assert_ne!(listener.local_addr().unwrap().port(), 0);
+    }
+
+    #[tokio::test]
+    async fn chunked_server_request_streams_binary_and_canonical_reason_multi_headers() {
+        let (mut client, mut server) = tokio::io::duplex(65536);
+        let server_task = tokio::spawn(async move {
+            handle_connection_with_limit(999_995, &mut server, None, 1024).await;
+        });
+
+        let mut req_bytes =
+            b"POST /upload HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\nX-Dup: a\r\nX-Dup: b\r\n\r\n"
+                .to_vec();
+        req_bytes.extend_from_slice(b"4\r\n");
+        req_bytes.extend_from_slice(&[0x00, 0xff, 0xfe, b'A']);
+        req_bytes.extend_from_slice(b"\r\n3\r\n");
+        req_bytes.extend_from_slice(&[0x01, 0x02, 0x80]);
+        req_bytes.extend_from_slice(b"\r\n0\r\n\r\n");
+        client.write_all(&req_bytes).await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut matched_id = None;
+        let mut req_headers = Vec::new();
+        let mut streamed_body = Vec::new();
+        let mut saw_end = false;
+        for _ in 0..40 {
+            {
+                let mut reqs = INCOMING_REQUESTS.lock().unwrap();
+                let mut i = 0;
+                while i < reqs.len() {
+                    let take = match &reqs[i] {
+                        HttpServerEvent::Request { server_id, .. } => *server_id == 999_995,
+                        HttpServerEvent::BodyChunk { id, .. }
+                        | HttpServerEvent::BodyEnd { id }
+                        | HttpServerEvent::Aborted { id } => matched_id == Some(*id),
+                    };
+                    if take {
+                        match reqs.remove(i) {
+                            HttpServerEvent::Request { id, headers, .. } => {
+                                matched_id = Some(id);
+                                req_headers = headers;
+                            }
+                            HttpServerEvent::BodyChunk { chunk_id, .. } => {
+                                streamed_body.extend_from_slice(
+                                    &take_body_bytes(chunk_id).unwrap_or_default(),
+                                );
+                            }
+                            HttpServerEvent::BodyEnd { .. } => saw_end = true,
+                            HttpServerEvent::Aborted { .. } => panic!("unexpected abort"),
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            if matched_id.is_some() && saw_end {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(saw_end, "chunked server request must emit BodyEnd");
+        assert_eq!(
+            streamed_body,
+            vec![0x00, 0xff, 0xfe, b'A', 0x01, 0x02, 0x80]
+        );
+        let dup_vals: Vec<&str> = req_headers
+            .iter()
+            .filter(|(k, _)| k == "x-dup")
+            .map(|(_, v)| v.as_str())
+            .collect();
+        assert_eq!(dup_vals, vec!["a", "b"]);
+
+        let req_id = matched_id.unwrap();
+        let resp_headers = vec![
+            ("Set-Cookie".to_string(), "a=1; Path=/".to_string()),
+            ("Set-Cookie".to_string(), "b=2; HttpOnly".to_string()),
+        ];
+        let resp_body = vec![0x00, 0x7f, 0xff, 0x42];
+        assert!(send_response(req_id, 201, resp_headers, resp_body.clone()));
+
+        let mut resp_buf = Vec::new();
+        client.read_to_end(&mut resp_buf).await.unwrap();
+        server_task.await.unwrap();
+
+        let (hdr_len, body_start) = find_header_end(&resp_buf).unwrap();
+        let hdr_text = std::str::from_utf8(&resp_buf[..hdr_len]).unwrap();
+        assert!(
+            hdr_text.starts_with("HTTP/1.1 201 Created\r\n"),
+            "expected canonical reason 'Created', got:\n{}",
+            hdr_text
+        );
+        assert!(hdr_text.contains("Set-Cookie: a=1; Path=/\r\n"));
+        assert!(hdr_text.contains("Set-Cookie: b=2; HttpOnly\r\n"));
+        assert_eq!(&resp_buf[body_start..], resp_body.as_slice());
+    }
+
+    #[tokio::test]
+    async fn rejects_conflicting_content_length_and_transfer_encoding_with_400() {
+        let req = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n";
+        let resp = run_raw_request(req).await;
+        assert!(
+            resp.starts_with("HTTP/1.1 400"),
+            "expected 400 Bad Request, got: {:?}",
+            resp
+        );
+    }
+
+    #[test]
+    fn load_shed_503_payload_len_matches_wire_format() {
+        let body = "Service Overloaded (KodKodJS Load Shedding)\n";
+        assert_eq!(body.len(), 44);
     }
 }

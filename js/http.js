@@ -48,6 +48,10 @@ function createSocket(data = {}) {
   const socket = new EventEmitter();
   socket.readable = true;
   socket.writable = true;
+  socket.destroyed = false;
+  socket._destroyed = false;
+  socket._timer = null;
+  socket._reqId = data.id;
   socket.remoteAddress = data.remote_addr !== undefined && data.remote_addr !== null
     ? data.remote_addr
     : (data.remoteAddress !== undefined ? data.remoteAddress : undefined);
@@ -58,8 +62,47 @@ function createSocket(data = {}) {
     ? data.remote_family
     : (data.remoteFamily !== undefined ? data.remoteFamily : undefined);
   socket.encrypted = false;
-  socket.destroy = () => {};
-  socket.setTimeout = () => {};
+  socket._clearTimer = () => {
+    if (socket._timer !== null) {
+      clearTimeout(socket._timer);
+      socket._timer = null;
+    }
+  };
+  socket.destroy = (err) => {
+    if (socket._destroyed) return socket;
+    socket._destroyed = true;
+    socket.destroyed = true;
+    socket.readable = false;
+    socket.writable = false;
+    socket._clearTimer();
+    if (socket._reqId !== undefined && typeof __kod_http_destroy === 'function') {
+      __kod_http_destroy(socket._reqId);
+    }
+    if (globalThis.__kod_active_http_requests && socket._reqId !== undefined) {
+      globalThis.__kod_active_http_requests.delete(socket._reqId);
+    }
+    if (err) {
+      socket.emit('error', err);
+    }
+    socket.emit('close', Boolean(err));
+    return socket;
+  };
+  socket.setTimeout = (msecs, callback) => {
+    socket._clearTimer();
+    if (typeof callback === 'function') {
+      socket.once('timeout', callback);
+    }
+    const ms = Number(msecs);
+    if (Number.isFinite(ms) && ms > 0) {
+      socket._timer = setTimeout(() => {
+        socket._timer = null;
+        if (!socket._destroyed) {
+          socket.emit('timeout');
+        }
+      }, ms);
+    }
+    return socket;
+  };
   return socket;
 }
 
@@ -69,17 +112,48 @@ class IncomingMessage extends Readable {
     this.httpVersion = data.httpVersion || '1.1';
     this.method = data.method || 'GET';
     this.url = data.url || '/';
-    this.headers = data.headers || {};
+    this.headers = {};
     this.rawHeaders = [];
-    for (const [k, v] of Object.entries(this.headers)) {
-      this.rawHeaders.push(k, v);
+    if (Array.isArray(data.headers)) {
+      for (const pair of data.headers) {
+        if (!Array.isArray(pair) || pair.length < 2) continue;
+        const origKey = String(pair[0]);
+        const lowerKey = origKey.toLowerCase();
+        const val = String(pair[1]);
+        this.rawHeaders.push(origKey, val);
+        if (lowerKey === 'set-cookie') {
+          if (Array.isArray(this.headers[lowerKey])) {
+            this.headers[lowerKey].push(val);
+          } else {
+            this.headers[lowerKey] = [val];
+          }
+        } else if (Object.prototype.hasOwnProperty.call(this.headers, lowerKey)) {
+          this.headers[lowerKey] = `${this.headers[lowerKey]}, ${val}`;
+        } else {
+          this.headers[lowerKey] = val;
+        }
+      }
+    } else if (data.headers && typeof data.headers === 'object') {
+      for (const [k, v] of Object.entries(data.headers)) {
+        const lowerKey = k.toLowerCase();
+        if (Array.isArray(v)) {
+          for (const item of v) {
+            this.rawHeaders.push(k, String(item));
+          }
+          this.headers[lowerKey] = v.map(String);
+        } else {
+          const val = String(v);
+          this.rawHeaders.push(k, val);
+          this.headers[lowerKey] = lowerKey === 'set-cookie' ? [val] : val;
+        }
+      }
     }
     this.statusCode = data.statusCode || null;
     this.statusMessage = data.statusMessage || null;
     this.complete = false;
     this.aborted = false;
     this.upgrade = false;
-    this.socket = data.socket || createSocket();
+    this.socket = data.socket || createSocket(data);
   }
 }
 
@@ -88,8 +162,9 @@ class ServerResponse extends EventEmitter {
     super();
     this.reqId = reqId;
     this.statusCode = 200;
-    this.statusMessage = 'OK';
+    this.statusMessage = undefined;
     this._headers = {};
+    this._headerNames = {};
     this.headersSent = false;
     this.writable = true;
     this.writableEnded = false;
@@ -101,25 +176,54 @@ class ServerResponse extends EventEmitter {
 
   setHeader(name, value) {
     const validName = validateHeaderName(name);
-    const validValue = validateHeaderValue(validName, value);
-    this._headers[validName.toLowerCase()] = validValue;
+    const lower = validName.toLowerCase();
+    this._headerNames[lower] = validName;
+    if (Array.isArray(value)) {
+      this._headers[lower] = value.map(v => validateHeaderValue(validName, v));
+    } else {
+      this._headers[lower] = validateHeaderValue(validName, value);
+    }
+    return this;
+  }
+
+  appendHeader(name, value) {
+    const validName = validateHeaderName(name);
+    const lower = validName.toLowerCase();
+    const existing = this._headers[lower];
+    const extra = Array.isArray(value)
+      ? value.map(v => validateHeaderValue(validName, v))
+      : [validateHeaderValue(validName, value)];
+    this._headerNames[lower] = this._headerNames[lower] || validName;
+    if (existing === undefined) {
+      this._headers[lower] = Array.isArray(value) ? extra : extra[0];
+    } else if (Array.isArray(existing)) {
+      this._headers[lower] = existing.concat(extra);
+    } else {
+      this._headers[lower] = [existing, ...extra];
+    }
     return this;
   }
 
   getHeader(name) {
-    return this._headers[name.toLowerCase()];
+    return this._headers[String(name).toLowerCase()];
   }
 
   getHeaders() {
-    return Object.assign({}, this._headers);
+    const out = {};
+    for (const [k, v] of Object.entries(this._headers)) {
+      out[k] = Array.isArray(v) ? v.slice() : v;
+    }
+    return out;
   }
 
   hasHeader(name) {
-    return Object.prototype.hasOwnProperty.call(this._headers, name.toLowerCase());
+    return Object.prototype.hasOwnProperty.call(this._headers, String(name).toLowerCase());
   }
 
   removeHeader(name) {
-    delete this._headers[name.toLowerCase()];
+    const lower = String(name).toLowerCase();
+    delete this._headers[lower];
+    delete this._headerNames[lower];
   }
 
   writeHead(statusCode, statusMessage, headers) {
@@ -127,9 +231,9 @@ class ServerResponse extends EventEmitter {
       headers = statusMessage;
       statusMessage = undefined;
     }
-    this.statusCode = statusCode;
-    if (statusMessage) {
-      this.statusMessage = statusMessage;
+    this.statusCode = Number(statusCode) || 200;
+    if (statusMessage !== undefined) {
+      this.statusMessage = String(statusMessage);
     }
     if (headers) {
       for (const [k, v] of Object.entries(headers)) {
@@ -139,9 +243,30 @@ class ServerResponse extends EventEmitter {
     return this;
   }
 
+  _normalizeChunk(chunk, encoding) {
+    if (typeof Buffer !== 'undefined' && Buffer.isBuffer(chunk)) {
+      return chunk;
+    }
+    if (chunk instanceof Uint8Array) {
+      return typeof Buffer !== 'undefined'
+        ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+        : chunk;
+    }
+    if (ArrayBuffer.isView(chunk)) {
+      return typeof Buffer !== 'undefined'
+        ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength)
+        : new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    }
+    const str = typeof chunk === 'string' ? chunk : String(chunk);
+    return typeof Buffer !== 'undefined'
+      ? Buffer.from(str, encoding || 'utf8')
+      : new TextEncoder().encode(str);
+  }
+
   write(chunk, encoding) {
+    if (this.headersSent) return false;
     if (chunk !== null && chunk !== undefined) {
-      this._bodyChunks.push(chunk);
+      this._bodyChunks.push(this._normalizeChunk(chunk, encoding));
     }
     return true;
   }
@@ -160,27 +285,47 @@ class ServerResponse extends EventEmitter {
     this.writableEnded = true;
     this.writableFinished = true;
     this.finished = true;
+    if (this.statusMessage === undefined) {
+      this.statusMessage = STATUS_CODES[this.statusCode] || 'Unknown';
+    }
 
     if (data !== null && data !== undefined) {
-      this._bodyChunks.push(data);
+      this._bodyChunks.push(this._normalizeChunk(data, encoding));
     }
 
-    let finalBody = '';
-    if (this._bodyChunks.length > 0) {
-      finalBody = this._bodyChunks
-        .map(c => {
-          if (typeof c === 'string') return c;
-          if (typeof Buffer !== 'undefined' && Buffer.isBuffer(c)) return c.toString('utf8');
-          return String(c);
-        })
-        .join('');
+    let finalBody = null;
+    if (this._bodyChunks.length === 1) {
+      finalBody = this._bodyChunks[0];
+    } else if (this._bodyChunks.length > 1) {
+      finalBody = typeof Buffer !== 'undefined'
+        ? Buffer.concat(this._bodyChunks)
+        : this._bodyChunks[0];
     }
 
-    if (typeof __kod_http_respond === 'function') {
+    const headerPairs = [];
+    for (const [lower, val] of Object.entries(this._headers)) {
+      const wireName = this._headerNames[lower] || lower;
+      if (Array.isArray(val)) {
+        for (const item of val) {
+          headerPairs.push([wireName, item]);
+        }
+      } else {
+        headerPairs.push([wireName, val]);
+      }
+    }
+
+    if (this.socket && typeof this.socket._clearTimer === 'function') {
+      this.socket._clearTimer();
+    }
+    if (globalThis.__kod_active_http_requests) {
+      globalThis.__kod_active_http_requests.delete(this.reqId);
+    }
+
+    if (typeof __kod_http_respond === 'function' && (!this.socket || !this.socket.destroyed)) {
       __kod_http_respond(
         this.reqId,
         this.statusCode,
-        JSON.stringify(this._headers),
+        JSON.stringify(headerPairs),
         finalBody
       );
     }
@@ -208,7 +353,7 @@ class Server extends EventEmitter {
       callback = host;
       host = '0.0.0.0';
     }
-    const p = Number(port) || 3000;
+    const p = (port === undefined || port === null) ? 3000 : Number(port);
     const serverId = typeof __kod_http_listen === 'function' ? __kod_http_listen(p, host) : -1;
     if (serverId < 0) {
       const err = new Error(`Failed to bind HTTP server on ${host}:${p}`);
@@ -218,6 +363,9 @@ class Server extends EventEmitter {
 
     this.serverId = serverId;
     this.listening = true;
+    this._address = typeof __kod_http_address === 'function'
+      ? JSON.parse(__kod_http_address(serverId) || 'null')
+      : { address: host, family: 'IPv4', port: p };
 
     if (typeof globalThis.__kod_register_http_server === 'function') {
       globalThis.__kod_register_http_server(serverId, this);
@@ -230,27 +378,90 @@ class Server extends EventEmitter {
     return this;
   }
 
+  address() {
+    return this.listening ? this._address : null;
+  }
+
+  _handleEvent(ev) {
+    if (!ev || !ev.type || ev.type === 'request') {
+      this._handleRequest(ev);
+      return;
+    }
+    if (!globalThis.__kod_active_http_requests) {
+      if (ev.chunk_id && typeof __kod_http_take_bytes === 'function') {
+        __kod_http_take_bytes(ev.chunk_id);
+      }
+      return;
+    }
+    const entry = globalThis.__kod_active_http_requests.get(ev.id);
+    if (ev.type === 'body_chunk') {
+      const raw = typeof __kod_http_take_bytes === 'function'
+        ? __kod_http_take_bytes(ev.chunk_id)
+        : null;
+      if (entry && !entry.req.aborted && raw && raw.length > 0) {
+        const chunk = typeof Buffer !== 'undefined'
+          ? Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength)
+          : raw;
+        entry.req.push(chunk);
+      }
+    } else if (ev.type === 'body_end') {
+      if (entry && !entry.req.aborted) {
+        entry.req.complete = true;
+        entry.req.push(null);
+      }
+    } else if (ev.type === 'aborted') {
+      globalThis.__kod_active_http_requests.delete(ev.id);
+      if (entry) {
+        entry.req.aborted = true;
+        entry.socket._clearTimer();
+        entry.req.destroy();
+      }
+    }
+  }
+
   _handleRequest(data) {
     const socket = createSocket(data);
     const req = new IncomingMessage(Object.assign({}, data, { socket }));
     const res = new ServerResponse(data.id, socket);
 
-    const schedule = typeof setImmediate === 'function'
-      ? setImmediate
-      : (fn) => setTimeout(fn, 0);
+    if (!data.type) {
+      const schedule = typeof setImmediate === 'function'
+        ? setImmediate
+        : (fn) => setTimeout(fn, 0);
+      try {
+        this.emit('request', req, res);
+        schedule(() => {
+          if (data.body) {
+            req.push(typeof Buffer !== 'undefined' ? Buffer.from(data.body) : data.body);
+          }
+          req.complete = true;
+          req.push(null);
+        });
+      } catch (err) {
+        console.error('Unhandled error in HTTP request listener:', err);
+        if (!res.headersSent) {
+          res.writeHead(500, { 'Content-Type': 'text/plain' });
+          res.end('Internal Server Error');
+        }
+      }
+      return;
+    }
+
+    if (!globalThis.__kod_active_http_requests) {
+      globalThis.__kod_active_http_requests = new Map();
+    }
+    globalThis.__kod_active_http_requests.set(data.id, {
+      server: this,
+      req,
+      res,
+      socket
+    });
 
     try {
       this.emit('request', req, res);
-      schedule(() => {
-        if (data.body) {
-          req.push(typeof Buffer !== 'undefined' ? Buffer.from(data.body) : data.body);
-        }
-        req.complete = true;
-        req.push(null);
-      });
     } catch (err) {
       console.error('Unhandled error in HTTP request listener:', err);
-      if (!res.headersSent) {
+      if (!res.headersSent && !socket.destroyed) {
         res.writeHead(500, { 'Content-Type': 'text/plain' });
         res.end('Internal Server Error');
       }
@@ -317,27 +528,38 @@ globalThis.fetch = function(input, options = {}) {
       return;
     }
 
-    let rawHeaders = {};
+    const headerPairs = [];
     const hdrs = options.headers !== undefined ? options.headers : (isReq ? input.headers : null);
     if (hdrs) {
-      if (typeof globalThis.Headers === 'function' && hdrs instanceof globalThis.Headers) {
-        rawHeaders = hdrs.raw();
-      } else if (typeof hdrs.entries === 'function') {
-        for (const [k, v] of hdrs.entries()) rawHeaders[k] = v;
+      if (typeof hdrs.entries === 'function') {
+        for (const [k, v] of hdrs.entries()) headerPairs.push([k, v]);
+      } else if (Array.isArray(hdrs)) {
+        for (const pair of hdrs) {
+          if (Array.isArray(pair) && pair.length >= 2) headerPairs.push([pair[0], pair[1]]);
+        }
       } else {
-        rawHeaders = Object.assign({}, hdrs);
+        for (const [k, v] of Object.entries(hdrs)) {
+          if (Array.isArray(v)) {
+            for (const item of v) headerPairs.push([k, item]);
+          } else if (v !== undefined) {
+            headerPairs.push([k, v]);
+          }
+        }
       }
     }
 
-    let body = '';
+    let body = null;
     const rawBody = options.body !== undefined ? options.body : (isReq ? input._bodyBuffer : null);
     if (rawBody !== null && rawBody !== undefined) {
-      if (typeof Buffer !== 'undefined' && Buffer.isBuffer(rawBody)) {
-        body = rawBody.toString('utf8');
-      } else if (rawBody instanceof Uint8Array) {
-        body = new TextDecoder().decode(rawBody);
+      if (rawBody instanceof Uint8Array) {
+        body = rawBody;
+      } else if (rawBody instanceof ArrayBuffer) {
+        body = new Uint8Array(rawBody);
+      } else if (ArrayBuffer.isView(rawBody)) {
+        body = new Uint8Array(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
       } else {
-        body = String(rawBody);
+        const s = String(rawBody);
+        body = typeof Buffer !== 'undefined' ? Buffer.from(s, 'utf8') : new TextEncoder().encode(s);
       }
     }
 
@@ -365,26 +587,45 @@ globalThis.fetch = function(input, options = {}) {
         if (signal && typeof signal.removeEventListener === 'function') {
           signal.removeEventListener('abort', onAbort);
         }
+        const rawBytes = data.body_chunk_id && typeof __kod_http_take_bytes === 'function'
+          ? __kod_http_take_bytes(data.body_chunk_id)
+          : null;
+        const bodyBuf = rawBytes
+          ? (typeof Buffer !== 'undefined'
+              ? Buffer.from(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength)
+              : rawBytes)
+          : (typeof Buffer !== 'undefined' ? Buffer.alloc(0) : new Uint8Array(0));
         if (typeof globalThis.Response === 'function') {
-          resolve(new globalThis.Response(data.body, {
+          const respBody = (data.status === 204 || data.status === 304 || method === 'HEAD') && bodyBuf.length === 0
+            ? null
+            : bodyBuf;
+          resolve(new globalThis.Response(respBody, {
             status: data.status,
             statusText: data.status_text,
             headers: data.headers,
             url
           }));
         } else {
+          const fallbackHeaders = {};
+          if (Array.isArray(data.headers)) {
+            for (const [hk, hv] of data.headers) {
+              fallbackHeaders[String(hk).toLowerCase()] = hv;
+            }
+          }
+          const textBody = bodyBuf.toString ? bodyBuf.toString('utf8') : new TextDecoder().decode(bodyBuf);
           resolve({
             status: data.status,
             statusText: data.status_text,
             ok: data.status >= 200 && data.status < 300,
             headers: {
-              get: (name) => data.headers[name.toLowerCase()] || null,
-              raw: () => Object.assign({}, data.headers)
+              get: (name) => fallbackHeaders[name.toLowerCase()] || null,
+              raw: () => Object.assign({}, fallbackHeaders)
             },
-            text: () => Promise.resolve(data.body),
+            arrayBuffer: () => Promise.resolve(bodyBuf.buffer.slice(bodyBuf.byteOffset, bodyBuf.byteOffset + bodyBuf.byteLength)),
+            text: () => Promise.resolve(textBody),
             json: () => {
               try {
-                return Promise.resolve(JSON.parse(data.body));
+                return Promise.resolve(JSON.parse(textBody));
               } catch (e) {
                 return Promise.reject(e);
               }
@@ -406,7 +647,7 @@ globalThis.fetch = function(input, options = {}) {
     try {
       validateMethod(method);
       validateRequestTarget(url);
-      for (const [k, v] of Object.entries(rawHeaders)) {
+      for (const [k, v] of headerPairs) {
         validateHeaderName(k);
         validateHeaderValue(k, v);
       }
@@ -417,7 +658,7 @@ globalThis.fetch = function(input, options = {}) {
       return;
     }
     if (typeof __kod_http_client_request === 'function') {
-      __kod_http_client_request(id, method, url, JSON.stringify(rawHeaders), body, rejectUnauthorized);
+      __kod_http_client_request(id, method, url, JSON.stringify(headerPairs), body, rejectUnauthorized);
     } else {
       settled = true;
       globalThis.__pending_client_requests.delete(id);
@@ -436,42 +677,62 @@ class ClientRequest extends EventEmitter {
     this.headers = this.options.headers || {};
     for (const [k, v] of Object.entries(this.headers)) {
       validateHeaderName(k);
-      validateHeaderValue(k, v);
+      if (Array.isArray(v)) {
+        for (const item of v) validateHeaderValue(k, item);
+      } else {
+        validateHeaderValue(k, v);
+      }
     }
-    this.body = '';
+    this._bodyChunks = [];
 
     if (typeof callback === 'function') {
       this.on('response', callback);
     }
   }
 
-  write(chunk) {
-    if (chunk) this.body += chunk;
+  write(chunk, encoding) {
+    if (chunk !== null && chunk !== undefined) {
+      if (typeof Buffer !== 'undefined' && Buffer.isBuffer(chunk)) {
+        this._bodyChunks.push(chunk);
+      } else if (chunk instanceof Uint8Array) {
+        this._bodyChunks.push(typeof Buffer !== 'undefined' ? Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength) : chunk);
+      } else {
+        const s = String(chunk);
+        this._bodyChunks.push(typeof Buffer !== 'undefined' ? Buffer.from(s, encoding || 'utf8') : new TextEncoder().encode(s));
+      }
+    }
     return true;
   }
 
-  end(chunk) {
-    if (chunk) this.body += chunk;
+  end(chunk, encoding) {
+    if (chunk !== null && chunk !== undefined) {
+      this.write(chunk, encoding);
+    }
+    const reqBody = this._bodyChunks.length > 0
+      ? (typeof Buffer !== 'undefined' ? Buffer.concat(this._bodyChunks) : this._bodyChunks[0])
+      : undefined;
 
     globalThis.fetch(this.url, {
       method: this.method,
       headers: this.headers,
-      body: this.body || undefined
+      body: reqBody
     })
       .then(res => {
+        const headerEntries = Array.from(res.headers.entries());
         const im = new IncomingMessage({
           method: this.method,
           url: this.url,
-          headers: res.headers.raw(),
+          headers: headerEntries,
           statusCode: res.status,
           statusMessage: res.statusText
         });
 
         this.emit('response', im);
 
-        res.text().then(text => {
-          if (text) {
-            im.push(typeof Buffer !== 'undefined' ? Buffer.from(text) : text);
+        res.arrayBuffer().then(ab => {
+          const bytes = new Uint8Array(ab);
+          if (bytes.length > 0) {
+            im.push(typeof Buffer !== 'undefined' ? Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength) : bytes);
           }
           im.complete = true;
           im.push(null);
@@ -500,20 +761,49 @@ function get(url, options, callback) {
 }
 
 const STATUS_CODES = {
+  100: 'Continue',
+  101: 'Switching Protocols',
   200: 'OK',
   201: 'Created',
   202: 'Accepted',
+  203: 'Non-Authoritative Information',
   204: 'No Content',
+  205: 'Reset Content',
+  206: 'Partial Content',
+  300: 'Multiple Choices',
   301: 'Moved Permanently',
   302: 'Found',
+  303: 'See Other',
   304: 'Not Modified',
+  307: 'Temporary Redirect',
+  308: 'Permanent Redirect',
   400: 'Bad Request',
   401: 'Unauthorized',
+  402: 'Payment Required',
   403: 'Forbidden',
   404: 'Not Found',
   405: 'Method Not Allowed',
+  406: 'Not Acceptable',
+  408: 'Request Timeout',
+  409: 'Conflict',
+  410: 'Gone',
+  411: 'Length Required',
+  412: 'Precondition Failed',
+  413: 'Payload Too Large',
+  414: 'URI Too Long',
+  415: 'Unsupported Media Type',
+  416: 'Range Not Satisfiable',
+  418: "I'm a Teapot",
+  422: 'Unprocessable Content',
+  426: 'Upgrade Required',
+  429: 'Too Many Requests',
+  431: 'Request Header Fields Too Large',
   500: 'Internal Server Error',
-  503: 'Service Unavailable'
+  501: 'Not Implemented',
+  502: 'Bad Gateway',
+  503: 'Service Unavailable',
+  504: 'Gateway Timeout',
+  505: 'HTTP Version Not Supported'
 };
 
 const METHODS = [

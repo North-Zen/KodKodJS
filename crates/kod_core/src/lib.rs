@@ -1641,6 +1641,35 @@ unsafe extern "C" fn native_http_poll_requests(
     true
 }
 
+fn parse_http_headers_json(headers_json: &str) -> Vec<(String, String)> {
+    if let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(headers_json) {
+        return pairs;
+    }
+    if let Ok(map) =
+        serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(headers_json)
+    {
+        let mut out = Vec::new();
+        for (k, v) in map {
+            match v {
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        match item {
+                            serde_json::Value::String(s) => out.push((k.clone(), s)),
+                            serde_json::Value::Null => {}
+                            other => out.push((k.clone(), other.to_string())),
+                        }
+                    }
+                }
+                serde_json::Value::String(s) => out.push((k, s)),
+                serde_json::Value::Null => {}
+                other => out.push((k, other.to_string())),
+            }
+        }
+        return out;
+    }
+    Vec::new()
+}
+
 unsafe extern "C" fn native_http_respond(
     cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,
@@ -1653,13 +1682,7 @@ unsafe extern "C" fn native_http_respond(
         let headers_val = *args.argv_.add(2);
         let body_val = *args.argv_.add(3);
 
-        let req_id = if req_id_val.is_int32() {
-            req_id_val.to_int32() as u64
-        } else if req_id_val.is_double() {
-            req_id_val.to_double() as u64
-        } else {
-            0
-        };
+        let req_id = js_arg_opt_u64(req_id_val).unwrap_or(0);
 
         let status = if status_val.is_int32() {
             status_val.to_int32() as u16
@@ -1672,17 +1695,16 @@ unsafe extern "C" fn native_http_respond(
             let headers_json = if headers_val.is_string() {
                 jsstr_to_string(&cx_wrapped, NonNull::new(headers_val.to_string()).unwrap())
             } else {
-                "{}".to_string()
+                "[]".to_string()
             };
 
-            let body = if body_val.is_string() {
-                jsstr_to_string(&cx_wrapped, NonNull::new(body_val.to_string()).unwrap())
+            let body = if body_val.is_null_or_undefined() {
+                Vec::new()
             } else {
-                String::new()
+                js_val_to_bytes(cx, body_val)
             };
 
-            let headers: HashMap<String, String> =
-                serde_json::from_str(&headers_json).unwrap_or_default();
+            let headers = parse_http_headers_json(&headers_json);
 
             let ok = http::send_response(req_id, status, headers, body);
             *vp = BooleanValue(ok);
@@ -1970,6 +1992,68 @@ unsafe extern "C" fn native_http_close(
         http::stop_server(server_id);
     }
     *vp = BooleanValue(true);
+    true
+}
+
+unsafe extern "C" fn native_http_take_bytes(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        if let Some(chunk_id) = js_arg_opt_u64(*args.argv_.add(0)) {
+            if let Some(bytes) = http::take_body_bytes(chunk_id) {
+                if let Some(val) = bytes_to_uint8array(cx, &bytes) {
+                    *vp = val;
+                    return true;
+                }
+            }
+        }
+    }
+    *vp = NullValue();
+    true
+}
+
+unsafe extern "C" fn native_http_destroy(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let ok = if args.argc_ >= 1 {
+        js_arg_opt_u64(*args.argv_.add(0))
+            .map(http::destroy_request_socket)
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    *vp = BooleanValue(ok);
+    true
+}
+
+unsafe extern "C" fn native_http_address(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 1 {
+        if let Some(server_id) = js_arg_opt_u64(*args.argv_.add(0)) {
+            if let Some(addr) = http::get_server_addr(server_id) {
+                let family = if addr.is_ipv6() { "IPv6" } else { "IPv4" };
+                let json = serde_json::json!({
+                    "address": addr.ip().to_string(),
+                    "family": family,
+                    "port": addr.port(),
+                })
+                .to_string();
+                set_string_rval(cx, vp, &json);
+                return true;
+            }
+        }
+    }
+    *vp = NullValue();
     true
 }
 
@@ -2402,17 +2486,13 @@ unsafe extern "C" fn native_http_client_request(
                 "{}".to_string()
             };
 
-            let body = if body_val.is_string() {
-                Some(jsstr_to_string(
-                    &cx_wrapped,
-                    NonNull::new(body_val.to_string()).unwrap(),
-                ))
-            } else {
+            let body = if body_val.is_null_or_undefined() {
                 None
+            } else {
+                Some(js_val_to_bytes(cx, body_val))
             };
 
-            let headers: HashMap<String, String> =
-                serde_json::from_str(&headers_json).unwrap_or_default();
+            let headers = parse_http_headers_json(&headers_json);
 
             let reject_unauthorized = if args.argc_ >= 6 {
                 let ru_val = *args.argv_.add(5);
@@ -3678,6 +3758,9 @@ impl Runtime {
                     ("__kod_http_poll_requests", native_http_poll_requests, 0),
                     ("__kod_http_respond", native_http_respond, 4),
                     ("__kod_http_close", native_http_close, 1),
+                    ("__kod_http_take_bytes", native_http_take_bytes, 1),
+                    ("__kod_http_destroy", native_http_destroy, 1),
+                    ("__kod_http_address", native_http_address, 1),
                     ("__kod_http_client_request", native_http_client_request, 6),
                     (
                         "__kod_http_poll_client_responses",
@@ -3949,11 +4032,24 @@ impl Runtime {
                         const raw = __kod_http_poll_requests();
                         if (raw && raw !== '[]') {{
                             try {{
-                                const requests = JSON.parse(raw);
-                                for (const item of requests) {{
-                                    const server = globalThis.__kod_active_http_servers.get(item.server_id);
-                                    if (server) {{
-                                        server._handleRequest(item);
+                                const events = JSON.parse(raw);
+                                for (const item of events) {{
+                                    if (item.type === 'request' || !item.type) {{
+                                        const server = globalThis.__kod_active_http_servers.get(item.server_id);
+                                        if (server) {{
+                                            if (typeof server._handleEvent === 'function') {{
+                                                server._handleEvent(item);
+                                            }} else {{
+                                                server._handleRequest(item);
+                                            }}
+                                        }}
+                                    }} else {{
+                                        const active = globalThis.__kod_active_http_requests && globalThis.__kod_active_http_requests.get(item.id);
+                                        if (active && active.server && typeof active.server._handleEvent === 'function') {{
+                                            active.server._handleEvent(item);
+                                        }} else if (item.chunk_id && typeof __kod_http_take_bytes === 'function') {{
+                                            __kod_http_take_bytes(item.chunk_id);
+                                        }}
                                     }}
                                 }}
                             }} catch (err) {{

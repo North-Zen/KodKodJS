@@ -216,7 +216,10 @@ async fn handle_h2_server_stream_with_limit(
         });
 
     if let Ok(payload) = rx.await {
-        let status = http::StatusCode::from_u16(payload.status).unwrap_or(http::StatusCode::OK);
+        let Ok(status) = http::StatusCode::from_u16(payload.status) else {
+            respond.send_reset(h2::Reason::INTERNAL_ERROR);
+            return;
+        };
         let mut builder = http::Response::builder().status(status);
         for (k, v) in payload.headers {
             let lower = k.to_ascii_lowercase();
@@ -376,6 +379,10 @@ pub fn send_response(
     headers: HashMap<String, String>,
     body_base64: &str,
 ) -> bool {
+    if http::StatusCode::from_u16(status).is_err() {
+        PENDING_H2_RESPONSES.lock().unwrap().remove(&stream_id);
+        return false;
+    }
     let body = B64.decode(body_base64.as_bytes()).unwrap_or_default();
     if let Some(tx) = PENDING_H2_RESPONSES.lock().unwrap().remove(&stream_id) {
         tx.send(H2ResponsePayload {
@@ -800,5 +807,11 @@ mod tests {
             .iter()
             .any(|r| r.server_id == 999_888);
         assert!(!queued);
+    }
+
+    #[test]
+    fn send_response_rejects_invalid_status_code() {
+        assert!(!send_response(999_999, 99, HashMap::new(), ""));
+        assert!(!send_response(999_999, 1000, HashMap::new(), ""));
     }
 }
