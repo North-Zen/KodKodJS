@@ -63,3 +63,8 @@ oxc_transformer = "0.160.0"
 oxc_codegen = "0.160.0"
 rusqlite = { version = "0.32", features = ["bundled"] }
 libloading = "0.8"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
