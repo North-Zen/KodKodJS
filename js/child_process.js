@@ -77,6 +77,20 @@ function serializeOptions(options) {
   const opts = {};
   if (options.cwd !== undefined) opts.cwd = String(options.cwd);
   if (options.shell !== undefined) opts.shell = options.shell;
+  if (options.timeout !== undefined && Number(options.timeout) > 0) {
+    opts.timeout = Number(options.timeout);
+  }
+  if (options.maxBuffer !== undefined) {
+    const mb = Number(options.maxBuffer);
+    if (mb === Infinity) {
+      opts.maxBuffer = 0;
+    } else if (Number.isFinite(mb) && mb >= 0) {
+      opts.maxBuffer = mb;
+    }
+  }
+  if (options.killSignal !== undefined) {
+    opts.killSignal = String(options.killSignal);
+  }
   if (options.env && typeof options.env === 'object') {
     const env = {};
     for (const [k, v] of Object.entries(options.env)) {
@@ -129,22 +143,59 @@ function spawn(command, args, options) {
 function runExecHelper(command, args, options, callback) {
   const opts = options || {};
   const encoding = opts.encoding !== undefined ? opts.encoding : 'utf8';
+  const maxBuffer = opts.maxBuffer !== undefined ? Number(opts.maxBuffer) : 1024 * 1024;
+  const timeoutMs = opts.timeout !== undefined ? Number(opts.timeout) : 0;
+  const killSignal = opts.killSignal || 'SIGTERM';
   const child = spawn(command, args, opts);
 
   const stdoutChunks = [];
   const stderrChunks = [];
+  let stdoutLen = 0;
+  let stderrLen = 0;
   let spawnErr = null;
+  let killedByTimeout = false;
+  let killedByMaxBuf = false;
+  let timer = null;
+
+  if (Number.isFinite(timeoutMs) && timeoutMs > 0) {
+    timer = setTimeout(() => {
+      killedByTimeout = true;
+      child.kill(killSignal);
+    }, timeoutMs);
+  }
 
   child.stdout.on('data', (chunk) => {
-    stdoutChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    stdoutLen += buf.length;
+    if (Number.isFinite(maxBuffer) && stdoutLen > maxBuffer && !killedByMaxBuf) {
+      killedByMaxBuf = true;
+      spawnErr = new Error('stdout maxBuffer length exceeded');
+      spawnErr.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+      child.kill(killSignal);
+      return;
+    }
+    stdoutChunks.push(buf);
   });
   child.stderr.on('data', (chunk) => {
-    stderrChunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    stderrLen += buf.length;
+    if (Number.isFinite(maxBuffer) && stderrLen > maxBuffer && !killedByMaxBuf) {
+      killedByMaxBuf = true;
+      spawnErr = new Error('stderr maxBuffer length exceeded');
+      spawnErr.code = 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER';
+      child.kill(killSignal);
+      return;
+    }
+    stderrChunks.push(buf);
   });
   child.on('error', (err) => {
-    spawnErr = err;
+    if (!spawnErr) spawnErr = err;
   });
   child.on('close', (code, signal) => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
     if (typeof callback !== 'function') return;
     const stdoutBuf = Buffer.concat(stdoutChunks);
     const stderrBuf = Buffer.concat(stderrChunks);
@@ -152,10 +203,11 @@ function runExecHelper(command, args, options, callback) {
     const stderr = encoding && encoding !== 'buffer' ? stderrBuf.toString(encoding) : stderrBuf;
 
     let err = spawnErr;
-    if (!err && (code !== 0 || signal)) {
+    if (!err && (killedByTimeout || code !== 0 || signal)) {
       err = new Error(`Command failed: ${command}`);
-      err.code = code;
+      err.code = killedByTimeout ? code : code;
       err.signal = signal;
+      err.killed = killedByTimeout || child.killed;
       err.stdout = stdout;
       err.stderr = stderr;
     }
@@ -208,7 +260,13 @@ function spawnSync(command, args, options) {
   const res = JSON.parse(raw);
   const stdout = decodeOutput(res.stdout_hex, normOpts.encoding);
   const stderr = decodeOutput(res.stderr_hex, normOpts.encoding);
-  const error = res.error ? new Error(res.error) : null;
+  let error = null;
+  if (res.error) {
+    error = new Error(res.error);
+    if (res.error_code) {
+      error.code = res.error_code;
+    }
+  }
 
   return {
     pid: res.pid || 0,
