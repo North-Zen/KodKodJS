@@ -16,7 +16,7 @@ use mozjs::rust::wrappers2::{
     CompileJsonModule1, CompileModule1, FinishLoadingImportedModule,
     FinishLoadingImportedModuleFailedWithPendingException, GetModuleRequestSpecifier,
     GetModuleRequestType, JS_DefineProperty, JS_GetModulePrivate, JS_GetScriptPrivate,
-    LoadRequestedModules1, ModuleEvaluate, ModuleLink, RunJobs, ThrowOnModuleEvaluationFailure,
+    LoadRequestedModules1, ModuleEvaluate, ModuleLink, ThrowOnModuleEvaluationFailure,
 };
 use mozjs::rust::{transform_str_to_source_text, CompileOptionsWrapper, HandleObject};
 
@@ -46,6 +46,7 @@ const BUILTIN_MODULES: &[&str] = &[
     "querystring",
     "tty",
     "assert",
+    "assert/strict",
     "diagnostics_channel",
     "child_process",
     "async_hooks",
@@ -801,7 +802,7 @@ pub unsafe extern "C" fn module_load_hook(
             let _ = FinishLoadingImportedModuleFailedWithPendingException(&mut cx, payload_handle);
             return true;
         }
-        RunJobs(&mut cx);
+        crate::run_jobs_current_global(&mut cx);
         if !load_promise.get().is_null()
             && !ThrowOnModuleEvaluationFailure(
                 &mut cx,
@@ -898,7 +899,7 @@ pub unsafe fn start_esm_entry(
             filename
         )));
     }
-    RunJobs(cx);
+    crate::run_jobs_current_global(cx);
 
     if !load_promise.get().is_null()
         && !ThrowOnModuleEvaluationFailure(
@@ -927,7 +928,7 @@ pub unsafe fn start_esm_entry(
             filename
         )));
     }
-    RunJobs(cx);
+    crate::run_jobs_current_global(cx);
 
     if eval_rval.get().is_object() {
         Ok(Some(eval_rval.get().to_object()))

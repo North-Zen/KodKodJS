@@ -6,6 +6,27 @@
 
   const kodVersion = typeof __kod_version === 'function' ? __kod_version() : '0.0.0';
 
+  const nextTickQueue = [];
+  global.__kod_drain_next_ticks = function() {
+    while (nextTickQueue.length > 0) {
+      const entry = nextTickQueue.shift();
+      try {
+        entry.cb.apply(undefined, entry.args);
+      } catch (err) {
+        if (
+          global.process &&
+          typeof global.process.listenerCount === 'function' &&
+          global.process.listenerCount('uncaughtException') > 0
+        ) {
+          global.process.emit('uncaughtException', err, 'uncaughtException');
+        } else {
+          throw err;
+        }
+      }
+    }
+  };
+  global.__kod_has_pending_next_ticks = () => nextTickQueue.length > 0;
+
   global.process = {
     argv: argvArr,
     env: envObj,
@@ -25,7 +46,7 @@
       if (typeof callback !== 'function') {
         throw new TypeError('The "callback" argument must be of type function');
       }
-      Promise.resolve().then(() => callback(...args));
+      nextTickQueue.push({ cb: callback, args });
     },
     dlopen: function(module, filename) {
       if (!module || typeof module !== 'object') {
@@ -72,25 +93,304 @@
     }
   }
 
+  function normalizeTextDecoderEncoding(label) {
+    const norm = String(label === undefined ? 'utf-8' : label).trim().toLowerCase();
+    if (
+      norm === 'utf-8' ||
+      norm === 'utf8' ||
+      norm === 'unicode-1-1-utf-8' ||
+      norm === 'unicode11utf8' ||
+      norm === 'unicode20utf8' ||
+      norm === 'x-unicode20utf8'
+    ) {
+      return 'utf-8';
+    }
+    if (
+      norm === 'latin1' ||
+      norm === 'iso-8859-1' ||
+      norm === 'iso8859-1' ||
+      norm === 'iso88591' ||
+      norm === 'iso_8859-1' ||
+      norm === 'iso_8859-1:1987' ||
+      norm === 'l1' ||
+      norm === 'ascii' ||
+      norm === 'us-ascii' ||
+      norm === 'windows-1252' ||
+      norm === 'cp1252' ||
+      norm === 'x-cp1252'
+    ) {
+      return 'windows-1252';
+    }
+    if (
+      norm === 'utf-16le' ||
+      norm === 'utf-16' ||
+      norm === 'ucs-2' ||
+      norm === 'ucs2' ||
+      norm === 'unicode' ||
+      norm === 'unicodefffe'
+    ) {
+      return 'utf-16le';
+    }
+    if (norm === 'utf-16be' || norm === 'unicodefeff') {
+      return 'utf-16be';
+    }
+    const err = new RangeError(`The "${label}" encoding is not supported`);
+    err.code = 'ERR_ENCODING_NOT_SUPPORTED';
+    throw err;
+  }
+
+  function makeInvalidEncodedDataError(enc) {
+    const err = new TypeError(`The encoded data was not valid for encoding ${enc}`);
+    err.code = 'ERR_ENCODING_INVALID_ENCODED_DATA';
+    return err;
+  }
+
+  function toDecoderBytes(input) {
+    if (input === undefined || input === null) return new Uint8Array(0);
+    if (input instanceof Uint8Array) return input;
+    if (ArrayBuffer.isView(input)) {
+      return new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
+    }
+    if (input instanceof ArrayBuffer) {
+      return new Uint8Array(input);
+    }
+    throw new TypeError('The "input" argument must be an instance of ArrayBuffer or ArrayBufferView.');
+  }
+
+  function decodeUtf8Bytes(bytes, fatal, stream) {
+    let out = '';
+    let i = 0;
+    const len = bytes.length;
+    while (i < len) {
+      const b0 = bytes[i];
+      if (b0 <= 0x7f) {
+        out += String.fromCharCode(b0);
+        i++;
+        continue;
+      }
+      if (b0 >= 0xc2 && b0 <= 0xdf) {
+        if (i + 1 >= len) {
+          if (stream) return { text: out, pending: bytes.slice(i) };
+          if (fatal) throw makeInvalidEncodedDataError('utf-8');
+          out += '\ufffd';
+          i++;
+          continue;
+        }
+        const b1 = bytes[i + 1];
+        if (b1 < 0x80 || b1 > 0xbf) {
+          if (fatal) throw makeInvalidEncodedDataError('utf-8');
+          out += '\ufffd';
+          i++;
+          continue;
+        }
+        out += String.fromCharCode(((b0 & 0x1f) << 6) | (b1 & 0x3f));
+        i += 2;
+        continue;
+      }
+      if (b0 >= 0xe0 && b0 <= 0xef) {
+        const minB1 = b0 === 0xe0 ? 0xa0 : 0x80;
+        const maxB1 = b0 === 0xed ? 0x9f : 0xbf;
+        if (i + 1 >= len) {
+          if (stream) return { text: out, pending: bytes.slice(i) };
+          if (fatal) throw makeInvalidEncodedDataError('utf-8');
+          out += '\ufffd';
+          i++;
+          continue;
+        }
+        const b1 = bytes[i + 1];
+        if (b1 < minB1 || b1 > maxB1) {
+          if (fatal) throw makeInvalidEncodedDataError('utf-8');
+          out += '\ufffd';
+          i++;
+          continue;
+        }
+        if (i + 2 >= len) {
+          if (stream) return { text: out, pending: bytes.slice(i) };
+          if (fatal) throw makeInvalidEncodedDataError('utf-8');
+          out += '\ufffd';
+          i += 2;
+          continue;
+        }
+        const b2 = bytes[i + 2];
+        if (b2 < 0x80 || b2 > 0xbf) {
+          if (fatal) throw makeInvalidEncodedDataError('utf-8');
+          out += '\ufffd';
+          i += 2;
+          continue;
+        }
+        out += String.fromCharCode(((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f));
+        i += 3;
+        continue;
+      }
+      if (b0 >= 0xf0 && b0 <= 0xf4) {
+        const minB1 = b0 === 0xf0 ? 0x90 : 0x80;
+        const maxB1 = b0 === 0xf4 ? 0x8f : 0xbf;
+        if (i + 1 >= len) {
+          if (stream) return { text: out, pending: bytes.slice(i) };
+          if (fatal) throw makeInvalidEncodedDataError('utf-8');
+          out += '\ufffd';
+          i++;
+          continue;
+        }
+        const b1 = bytes[i + 1];
+        if (b1 < minB1 || b1 > maxB1) {
+          if (fatal) throw makeInvalidEncodedDataError('utf-8');
+          out += '\ufffd';
+          i++;
+          continue;
+        }
+        if (i + 2 >= len) {
+          if (stream) return { text: out, pending: bytes.slice(i) };
+          if (fatal) throw makeInvalidEncodedDataError('utf-8');
+          out += '\ufffd';
+          i += 2;
+          continue;
+        }
+        const b2 = bytes[i + 2];
+        if (b2 < 0x80 || b2 > 0xbf) {
+          if (fatal) throw makeInvalidEncodedDataError('utf-8');
+          out += '\ufffd';
+          i += 2;
+          continue;
+        }
+        if (i + 3 >= len) {
+          if (stream) return { text: out, pending: bytes.slice(i) };
+          if (fatal) throw makeInvalidEncodedDataError('utf-8');
+          out += '\ufffd';
+          i += 3;
+          continue;
+        }
+        const b3 = bytes[i + 3];
+        if (b3 < 0x80 || b3 > 0xbf) {
+          if (fatal) throw makeInvalidEncodedDataError('utf-8');
+          out += '\ufffd';
+          i += 3;
+          continue;
+        }
+        const cp = ((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f);
+        out += String.fromCodePoint(cp);
+        i += 4;
+        continue;
+      }
+      if (fatal) throw makeInvalidEncodedDataError('utf-8');
+      out += '\ufffd';
+      i++;
+    }
+    return { text: out, pending: null };
+  }
+
+  function decodeUtf16Bytes(bytes, bigEndian, fatal, stream) {
+    const enc = bigEndian ? 'utf-16be' : 'utf-16le';
+    const usable = bytes.length - (bytes.length % 2);
+    let out = '';
+    for (let i = 0; i < usable; i += 2) {
+      const code = bigEndian
+        ? ((bytes[i] << 8) | bytes[i + 1])
+        : (bytes[i] | (bytes[i + 1] << 8));
+      if (code >= 0xd800 && code <= 0xdbff) {
+        if (i + 3 < usable) {
+          const low = bigEndian
+            ? ((bytes[i + 2] << 8) | bytes[i + 3])
+            : (bytes[i + 2] | (bytes[i + 3] << 8));
+          if (low >= 0xdc00 && low <= 0xdfff) {
+            out += String.fromCharCode(code, low);
+            i += 2;
+            continue;
+          }
+        } else if (stream && i + 2 === usable) {
+          return { text: out, pending: bytes.slice(i) };
+        }
+        if (fatal) throw makeInvalidEncodedDataError(enc);
+        out += '\ufffd';
+      } else if (code >= 0xdc00 && code <= 0xdfff) {
+        if (fatal) throw makeInvalidEncodedDataError(enc);
+        out += '\ufffd';
+      } else {
+        out += String.fromCharCode(code);
+      }
+    }
+    let pending = null;
+    if (usable < bytes.length) {
+      if (stream) {
+        pending = bytes.slice(usable);
+      } else {
+        if (fatal) throw makeInvalidEncodedDataError(enc);
+        out += '\ufffd';
+      }
+    }
+    return { text: out, pending };
+  }
+
   class TextDecoder {
     constructor(encoding = 'utf-8', options = {}) {
-      this._encoding = 'utf-8';
-      this.fatal = !!options.fatal;
-      this.ignoreBOM = !!options.ignoreBOM;
+      this._encoding = normalizeTextDecoderEncoding(encoding);
+      const opts = options && typeof options === 'object' ? options : {};
+      this.fatal = !!opts.fatal;
+      this.ignoreBOM = !!opts.ignoreBOM;
+      this._bomSeen = false;
+      this._pending = null;
     }
     get encoding() { return this._encoding; }
     decode(input, options = {}) {
-      if (!input) return '';
-      if (global.Buffer) {
-        if (global.Buffer.isBuffer(input)) return input.toString('utf8');
-        if (input instanceof Uint8Array || ArrayBuffer.isView(input)) {
-          return global.Buffer.from(input.buffer, input.byteOffset, input.byteLength).toString('utf8');
-        }
-        if (input instanceof ArrayBuffer) {
-          return global.Buffer.from(input).toString('utf8');
-        }
+      const stream = !!(options && options.stream);
+      let bytes = toDecoderBytes(input);
+      if (this._pending && this._pending.length > 0) {
+        const merged = new Uint8Array(this._pending.length + bytes.length);
+        merged.set(this._pending, 0);
+        merged.set(bytes, this._pending.length);
+        bytes = merged;
+        this._pending = null;
       }
-      return String(input);
+
+      if (!this.ignoreBOM && !this._bomSeen) {
+        if (this._encoding === 'utf-8') {
+          if (stream && bytes.length > 0 && bytes.length < 3 && (bytes[0] === 0xef && (bytes.length === 1 || bytes[1] === 0xbb))) {
+            this._pending = bytes.slice();
+            return '';
+          }
+          if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+            bytes = bytes.subarray(3);
+          }
+        } else if (this._encoding === 'utf-16le') {
+          if (stream && bytes.length === 1 && bytes[0] === 0xff) {
+            this._pending = bytes.slice();
+            return '';
+          }
+          if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+            bytes = bytes.subarray(2);
+          }
+        } else if (this._encoding === 'utf-16be') {
+          if (stream && bytes.length === 1 && bytes[0] === 0xfe) {
+            this._pending = bytes.slice();
+            return '';
+          }
+          if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+            bytes = bytes.subarray(2);
+          }
+        }
+        if (bytes.length > 0) this._bomSeen = true;
+      }
+
+      let resultText = '';
+      if (this._encoding === 'utf-8') {
+        const res = decodeUtf8Bytes(bytes, this.fatal, stream);
+        resultText = res.text;
+        this._pending = res.pending;
+      } else if (this._encoding === 'windows-1252') {
+        for (let i = 0; i < bytes.length; i++) {
+          resultText += String.fromCharCode(bytes[i]);
+        }
+      } else {
+        const res = decodeUtf16Bytes(bytes, this._encoding === 'utf-16be', this.fatal, stream);
+        resultText = res.text;
+        this._pending = res.pending;
+      }
+
+      if (!stream) {
+        this._bomSeen = false;
+        this._pending = null;
+      }
+      return resultText;
     }
   }
 
@@ -357,44 +657,110 @@
     return root + res.join(sep);
   }
 
+  function isExistingFile(pathStr) {
+    if (!__kod_file_exists(pathStr)) return false;
+    const st = typeof __kod_stat_sync === 'function' ? JSON.parse(__kod_stat_sync(pathStr) || '{}') : {};
+    return !!st.isFile;
+  }
+
+  function matchExportConditions(target, conditions) {
+    if (target === null || target === undefined) return null;
+    if (typeof target === 'string') return target;
+    if (Array.isArray(target)) {
+      for (const item of target) {
+        const matched = matchExportConditions(item, conditions);
+        if (matched !== null) return matched;
+      }
+      return null;
+    }
+    if (typeof target === 'object') {
+      for (const key of Object.keys(target)) {
+        if (key === 'default' || conditions.includes(key)) {
+          const matched = matchExportConditions(target[key], conditions);
+          if (matched !== null) return matched;
+        }
+      }
+    }
+    return null;
+  }
+
+  function resolvePackageExports(exportsField, subpath, conditions) {
+    if (exportsField === null || exportsField === undefined) return undefined;
+    if (typeof exportsField === 'string' || Array.isArray(exportsField)) {
+      return subpath === '.' ? matchExportConditions(exportsField, conditions) : null;
+    }
+    if (typeof exportsField !== 'object') return null;
+
+    const keys = Object.keys(exportsField);
+    const hasSubpathKeys = keys.some(k => k.startsWith('.'));
+    if (!hasSubpathKeys) {
+      return subpath === '.' ? matchExportConditions(exportsField, conditions) : null;
+    }
+
+    if (Object.prototype.hasOwnProperty.call(exportsField, subpath)) {
+      return matchExportConditions(exportsField[subpath], conditions);
+    }
+
+    let bestPattern = null;
+    let bestStarMatch = '';
+    for (const key of keys) {
+      const starIdx = key.indexOf('*');
+      if (starIdx === -1) continue;
+      const prefix = key.slice(0, starIdx);
+      const suffix = key.slice(starIdx + 1);
+      if (
+        subpath.length >= prefix.length + suffix.length &&
+        subpath.startsWith(prefix) &&
+        subpath.endsWith(suffix)
+      ) {
+        if (
+          !bestPattern ||
+          prefix.length > bestPattern.prefix.length ||
+          (prefix.length === bestPattern.prefix.length && suffix.length > bestPattern.suffix.length)
+        ) {
+          bestPattern = { key, prefix, suffix };
+          bestStarMatch = subpath.slice(prefix.length, subpath.length - suffix.length);
+        }
+      }
+    }
+    if (bestPattern) {
+      const matched = matchExportConditions(exportsField[bestPattern.key], conditions);
+      if (typeof matched === 'string') {
+        return matched.replace(/\*/g, bestStarMatch);
+      }
+    }
+    return null;
+  }
+
   function resolveFileWithExtensions(base) {
     // 1. Try exact file
-    if (__kod_file_exists(base)) {
-      const st = typeof __kod_stat_sync === 'function' ? JSON.parse(__kod_stat_sync(base) || '{}') : {};
-      if (st.isFile) return base;
-    }
+    if (isExistingFile(base)) return base;
     // 2. Try .js, .ts, .tsx, .cts, .json, .node
-    if (__kod_file_exists(base + '.js')) return base + '.js';
-    if (__kod_file_exists(base + '.ts')) return base + '.ts';
-    if (__kod_file_exists(base + '.tsx')) return base + '.tsx';
-    if (__kod_file_exists(base + '.cts')) return base + '.cts';
-    if (__kod_file_exists(base + '.json')) return base + '.json';
-    if (__kod_file_exists(base + '.node')) return base + '.node';
+    if (isExistingFile(base + '.js')) return base + '.js';
+    if (isExistingFile(base + '.ts')) return base + '.ts';
+    if (isExistingFile(base + '.tsx')) return base + '.tsx';
+    if (isExistingFile(base + '.cts')) return base + '.cts';
+    if (isExistingFile(base + '.json')) return base + '.json';
+    if (isExistingFile(base + '.node')) return base + '.node';
 
-    // 3. Try directory with package.json
+    // 3. Try directory with package.json (exports takes priority over main; CJS conditions exclude import)
     const pkgPath = base + '/package.json';
-    if (__kod_file_exists(pkgPath)) {
+    if (isExistingFile(pkgPath)) {
       try {
         const pkgContent = __kod_read_file_sync(pkgPath);
         if (pkgContent) {
           const pkg = JSON.parse(pkgContent);
-          let target = pkg.main;
-          if (!target && pkg.exports) {
-            if (typeof pkg.exports === 'string') {
-              target = pkg.exports;
-            } else if (typeof pkg.exports === 'object') {
-              if (typeof pkg.exports['.'] === 'string') {
-                target = pkg.exports['.'];
-              } else if (pkg.exports['.'] && typeof pkg.exports['.'] === 'object') {
-                target = pkg.exports['.']['require'] || pkg.exports['.']['default'] || pkg.exports['.']['import'];
-              } else if (pkg.exports['require']) {
-                target = pkg.exports['require'];
-              } else if (pkg.exports['default']) {
-                target = pkg.exports['default'];
-              }
+          if (pkg.exports !== undefined && pkg.exports !== null) {
+            const exportedTarget = resolvePackageExports(pkg.exports, '.', ['node', 'require', 'default']);
+            if (typeof exportedTarget === 'string' && exportedTarget.startsWith('./')) {
+              const cand = normalizePath(base + '/' + exportedTarget);
+              if (isExistingFile(cand)) return cand;
+              const resolved = resolveFileWithExtensions(cand);
+              if (resolved) return resolved;
             }
+            return null;
           }
-          if (!target) target = 'index.js';
+          const target = typeof pkg.main === 'string' && pkg.main.length > 0 ? pkg.main : 'index.js';
           const resolved = resolveFileWithExtensions(normalizePath(base + '/' + target));
           if (resolved) return resolved;
         }
@@ -402,22 +768,74 @@
     }
 
     // 4. Try directory index files
-    if (__kod_file_exists(base + '/index.js')) return base + '/index.js';
-    if (__kod_file_exists(base + '/index.ts')) return base + '/index.ts';
-    if (__kod_file_exists(base + '/index.tsx')) return base + '/index.tsx';
-    if (__kod_file_exists(base + '/index.cts')) return base + '/index.cts';
-    if (__kod_file_exists(base + '/index.json')) return base + '/index.json';
-    if (__kod_file_exists(base + '/index.node')) return base + '/index.node';
+    if (isExistingFile(base + '/index.js')) return base + '/index.js';
+    if (isExistingFile(base + '/index.ts')) return base + '/index.ts';
+    if (isExistingFile(base + '/index.tsx')) return base + '/index.tsx';
+    if (isExistingFile(base + '/index.cts')) return base + '/index.cts';
+    if (isExistingFile(base + '/index.json')) return base + '/index.json';
+    if (isExistingFile(base + '/index.node')) return base + '/index.node';
 
     return null;
+  }
+
+  function parsePackageSpecifier(id) {
+    if (!id || id.startsWith('/') || id.startsWith('.')) return null;
+    if (id.startsWith('@')) {
+      const parts = id.split('/');
+      if (parts.length < 2 || !parts[1]) return null;
+      const pkgName = parts[0] + '/' + parts[1];
+      const subpath = parts.length > 2 ? './' + parts.slice(2).join('/') : '.';
+      return { pkgName, subpath };
+    }
+    const slash = id.indexOf('/');
+    const pkgName = slash === -1 ? id : id.slice(0, slash);
+    const subpath = slash === -1 ? '.' : './' + id.slice(slash + 1);
+    return { pkgName, subpath };
+  }
+
+  function findNodeModulesPackageInDir(nmDir, id) {
+    const parsed = parsePackageSpecifier(id);
+    if (parsed) {
+      const pkgDir = normalizePath(nmDir + '/' + parsed.pkgName);
+      const pkgJsonPath = pkgDir + '/package.json';
+      if (isExistingFile(pkgJsonPath)) {
+        try {
+          const pkgContent = __kod_read_file_sync(pkgJsonPath);
+          const pkg = JSON.parse(pkgContent || '{}');
+          if (pkg.exports !== undefined && pkg.exports !== null) {
+            const target = resolvePackageExports(pkg.exports, parsed.subpath, ['node', 'require', 'default']);
+            if (typeof target === 'string' && target.startsWith('./')) {
+              const cand = normalizePath(pkgDir + '/' + target);
+              if (isExistingFile(cand)) return { resolved: cand, stop: true };
+              const resolved = resolveFileWithExtensions(cand);
+              if (resolved) return { resolved, stop: true };
+            }
+            return { resolved: null, stop: true };
+          }
+          if (parsed.subpath === '.') {
+            if (typeof pkg.main === 'string' && pkg.main.length > 0) {
+              const resolved = resolveFileWithExtensions(normalizePath(pkgDir + '/' + pkg.main));
+              if (resolved) return { resolved, stop: true };
+            }
+            const resolved = resolveFileWithExtensions(pkgDir);
+            if (resolved) return { resolved, stop: true };
+          } else {
+            const resolved = resolveFileWithExtensions(normalizePath(pkgDir + '/' + parsed.subpath));
+            if (resolved) return { resolved, stop: true };
+          }
+        } catch (_) {}
+      }
+    }
+    const fallback = resolveFileWithExtensions(normalizePath(nmDir + '/' + id));
+    return { resolved: fallback, stop: !!fallback };
   }
 
   function findNodeModulesPackage(startDir, id) {
     let curr = startDir;
     while (true) {
-      const candidate = normalizePath(curr + '/node_modules/' + id);
-      const resolved = resolveFileWithExtensions(candidate);
-      if (resolved) return resolved;
+      const hit = findNodeModulesPackageInDir(normalizePath(curr + '/node_modules'), id);
+      if (hit.resolved) return hit.resolved;
+      if (hit.stop) return null;
 
       const parent = dirname(curr);
       if (!parent || parent === curr || parent === '/') break;
@@ -426,35 +844,75 @@
     return null;
   }
 
-  const moduleCache = Object.create(null);
+  function isPathLikeSpecifier(id) {
+    return (
+      id.startsWith('./') ||
+      id.startsWith('../') ||
+      id.startsWith('.\\') ||
+      id.startsWith('..\\') ||
+      id === '.' ||
+      id === '..' ||
+      isAbsolutePath(id)
+    );
+  }
 
-  function createRequire(currentDir) {
-    function require(id) {
+  function resolveModulePath(currentDir, id, options) {
+    if (builtins.has(id)) {
+      return id;
+    }
+    if (options && Array.isArray(options.paths)) {
+      for (const searchPath of options.paths) {
+        if (typeof searchPath !== 'string') continue;
+        if (isPathLikeSpecifier(id)) {
+          const resolved = resolveFileWithExtensions(resolvePath(searchPath, id));
+          if (resolved) return resolved;
+        } else {
+          const directHit = findNodeModulesPackageInDir(searchPath, id);
+          if (directHit.resolved) return directHit.resolved;
+          if (!directHit.stop) {
+            const walked = findNodeModulesPackage(searchPath, id);
+            if (walked) return walked;
+          }
+        }
+      }
+      return null;
+    }
+    if (isPathLikeSpecifier(id)) {
+      return resolveFileWithExtensions(resolvePath(currentDir, id));
+    }
+    return findNodeModulesPackage(currentDir, id);
+  }
+
+  const moduleCache = Object.create(null);
+  let mainModule = null;
+  global.__kod_set_main_module = (mod) => {
+    mainModule = mod;
+  };
+
+  function createRequire(currentDir, owningModule = null) {
+    function loadModuleById(id, isMain) {
       if (typeof id !== 'string') {
         throw new TypeError('The "id" argument must be of type string.');
       }
 
-      // Check builtins
       if (builtins.has(id)) {
         return builtins.get(id);
       }
 
-      let finalPath = null;
-      if (id.startsWith('./') || id.startsWith('../') || id.startsWith('/')) {
-        const candidate = resolvePath(currentDir, id);
-        finalPath = resolveFileWithExtensions(candidate);
-      } else {
-        // node_modules lookup
-        finalPath = findNodeModulesPackage(currentDir, id);
-      }
-
+      const finalPath = resolveModulePath(currentDir, id);
       if (!finalPath) {
-        throw new Error(`Cannot find module '${id}' from '${currentDir}'`);
+        const err = new Error(`Cannot find module '${id}' from '${currentDir}'`);
+        err.code = 'MODULE_NOT_FOUND';
+        throw err;
       }
 
       // Check cache
       if (moduleCache[finalPath]) {
-        return moduleCache[finalPath].exports;
+        const cached = moduleCache[finalPath];
+        if (owningModule && Array.isArray(owningModule.children) && !owningModule.children.includes(cached)) {
+          owningModule.children.push(cached);
+        }
+        return cached.exports;
       }
 
       if (finalPath.endsWith('.node')) {
@@ -463,9 +921,16 @@
           id: finalPath,
           filename: finalPath,
           path: dirname(finalPath),
-          loaded: false
+          loaded: false,
+          children: [],
+          require: null
         };
+        module.require = createRequire(dirname(finalPath), module);
         moduleCache[finalPath] = module;
+        if (isMain) mainModule = module;
+        if (owningModule && Array.isArray(owningModule.children)) {
+          owningModule.children.push(module);
+        }
         try {
           global.process.dlopen(module, finalPath);
           module.loaded = true;
@@ -482,17 +947,23 @@
         throw new Error(`Failed to read module '${finalPath}'`);
       }
 
+      const fileDir = dirname(finalPath);
       const module = {
         exports: {},
         id: finalPath,
         filename: finalPath,
-        path: dirname(finalPath),
-        loaded: false
+        path: fileDir,
+        loaded: false,
+        children: [],
+        require: null
       };
+      const localRequire = createRequire(fileDir, module);
+      module.require = localRequire;
       moduleCache[finalPath] = module;
-
-      const fileDir = dirname(finalPath);
-      const localRequire = createRequire(fileDir);
+      if (isMain) mainModule = module;
+      if (owningModule && Array.isArray(owningModule.children)) {
+        owningModule.children.push(module);
+      }
 
       if (finalPath.endsWith('.json')) {
         try {
@@ -524,8 +995,29 @@
       return module.exports;
     }
 
+    function require(id) {
+      return loadModuleById(id, false);
+    }
+
     require.cache = moduleCache;
-    require.resolve = (id) => resolvePath(currentDir, id);
+    Object.defineProperty(require, 'main', {
+      get: () => mainModule,
+      enumerable: true,
+      configurable: true
+    });
+    require.resolve = (id, options) => {
+      if (typeof id !== 'string') {
+        throw new TypeError('The "id" argument must be of type string.');
+      }
+      const resolved = resolveModulePath(currentDir, id, options);
+      if (!resolved) {
+        const err = new Error(`Cannot find module '${id}'`);
+        err.code = 'MODULE_NOT_FOUND';
+        throw err;
+      }
+      return resolved;
+    };
+    require._loadMain = (id) => loadModuleById(id, true);
     return require;
   }
 
@@ -627,7 +1119,11 @@
     defineBuiltin('tty', __kod_builtin_tty);
   }
   if (typeof __kod_builtin_assert === 'string') {
-    defineBuiltin('assert', __kod_builtin_assert);
+    const assertMod = defineBuiltin('assert', __kod_builtin_assert);
+    if (assertMod && assertMod.strict) {
+      builtins.set('assert/strict', assertMod.strict);
+      builtins.set('node:assert/strict', assertMod.strict);
+    }
   }
   if (typeof __kod_builtin_diagnostics_channel === 'string') {
     defineBuiltin('diagnostics_channel', __kod_builtin_diagnostics_channel);
@@ -794,7 +1290,7 @@
     const absPath = resolvePath(global.process.cwd(), mainPath);
     const mainDir = dirname(absPath);
     const mainRequire = createRequire(mainDir);
-    return mainRequire(absPath);
+    return mainRequire._loadMain(absPath);
   };
 
 })(globalThis);

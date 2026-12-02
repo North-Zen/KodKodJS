@@ -27,7 +27,7 @@ use mozjs::rust::{
     evaluate_script, CompileOptionsWrapper, JSEngine, RealmOptions, Runtime as MozRuntime,
     SIMPLE_GLOBAL_CLASS,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::mem::ManuallyDrop;
@@ -176,95 +176,189 @@ unsafe extern "C" fn jq_get_host_defined_global(
 
 unsafe extern "C" fn jq_trace_non_gc_thing_microtask(_trc: *mut JSTracer, _value_ptr: *mut JSVal) {}
 
+thread_local! {
+    static ACTIVE_GLOBAL: Cell<*mut jsapi::JSObject> = const { Cell::new(ptr::null_mut()) };
+}
+
+struct ActiveGlobalGuard(*mut jsapi::JSObject);
+
+impl ActiveGlobalGuard {
+    fn enter(global: *mut jsapi::JSObject) -> Self {
+        let prev = ACTIVE_GLOBAL.with(|cell| cell.replace(global));
+        Self(prev)
+    }
+}
+
+impl Drop for ActiveGlobalGuard {
+    fn drop(&mut self) {
+        ACTIVE_GLOBAL.with(|cell| cell.set(self.0));
+    }
+}
+
+unsafe fn drain_next_ticks_for_global(cx: &mut JSContext, global: mozjs::gc::HandleObject) -> bool {
+    let raw_cx = cx.raw_cx();
+    let mut realm = AutoRealm::new_from_handle(cx, global);
+    let realm_cx = &mut *realm;
+    rooted!(in(raw_cx) let mut fn_val = UndefinedValue());
+    let ok_get = JS_GetProperty(
+        raw_cx,
+        global.into(),
+        c"__kod_drain_next_ticks".as_ptr(),
+        fn_val.handle_mut().into(),
+    );
+    if !ok_get {
+        JS_ClearPendingException(raw_cx);
+        return true;
+    }
+    if !fn_val.get().is_object() {
+        return true;
+    }
+    rooted!(in(raw_cx) let global_val = ObjectValue(global.get()));
+    rooted!(in(raw_cx) let mut rval = UndefinedValue());
+    let args = HandleValueArray::empty();
+    if !Call(
+        realm_cx,
+        global_val.handle(),
+        fn_val.handle(),
+        &args,
+        rval.handle_mut(),
+    ) {
+        let err_msg = take_and_format_pending_exception(realm_cx, global)
+            .unwrap_or_else(|| "Unhandled exception in process.nextTick".to_string());
+        PENDING_MICROTASK_ERROR.with(|slot| {
+            let mut slot = slot.borrow_mut();
+            if slot.is_none() {
+                *slot = Some(err_msg);
+            }
+        });
+        return false;
+    }
+    true
+}
+
+pub(crate) unsafe fn drain_next_ticks_current_global(cx: &mut JSContext) -> bool {
+    let raw_cx = cx.raw_cx();
+    let raw_global = ACTIVE_GLOBAL.with(|cell| {
+        let g = cell.get();
+        if g.is_null() {
+            CurrentGlobalOrNull(raw_cx)
+        } else {
+            g
+        }
+    });
+    if raw_global.is_null() {
+        return true;
+    }
+    rooted!(in(raw_cx) let global = raw_global);
+    drain_next_ticks_for_global(cx, global.handle())
+}
+
+pub(crate) unsafe fn run_jobs_current_global(cx: &mut JSContext) {
+    if !drain_next_ticks_current_global(cx) {
+        return;
+    }
+    RunJobs(cx);
+    let _ = drain_next_ticks_current_global(cx);
+}
+
 unsafe extern "C" fn jq_run_jobs(raw_cx: *mut jsapi::JSContext) {
     let Some(cx_ptr) = NonNull::new(raw_cx) else {
         return;
     };
     let mut cx = JSContext::from_ptr(cx_ptr);
 
-    while HasAnyMicroTasks(&cx) {
-        rooted!(in(raw_cx) let mut dequeued = UndefinedValue());
-        JS_DequeueNextMicroTask(&cx, dequeued.handle_mut());
-
-        let raw_job = ToMaybeWrappedJSMicroTask(&dequeued.get());
+    loop {
+        if !drain_next_ticks_current_global(&mut cx) {
+            return;
+        }
         if !HasAnyMicroTasks(&cx) {
-            JobQueueIsEmpty(&cx);
-        }
-        if raw_job.is_null() {
-            continue;
+            break;
         }
 
-        let raw_global = GetExecutionGlobalFromJSMicroTask(raw_job);
-        if raw_global.is_null() {
-            continue;
-        }
+        while HasAnyMicroTasks(&cx) {
+            rooted!(in(raw_cx) let mut dequeued = UndefinedValue());
+            JS_DequeueNextMicroTask(&cx, dequeued.handle_mut());
 
-        rooted!(in(raw_cx) let job = raw_job);
-        rooted!(in(raw_cx) let global = raw_global);
-        let mut realm = AutoRealm::new_from_handle(&mut cx, global.handle());
+            let raw_job = ToMaybeWrappedJSMicroTask(&dequeued.get());
+            if !HasAnyMicroTasks(&cx) {
+                JobQueueIsEmpty(&cx);
+            }
+            if raw_job.is_null() {
+                continue;
+            }
 
-        rooted!(in(raw_cx) let mut inc_global = ptr::null_mut::<jsapi::JSObject>());
-        rooted!(in(raw_cx) let mut host_data = ptr::null_mut::<jsapi::JSObject>());
-        let _ = MaybeGetHostDefinedDataFromJSMicroTask(
-            raw_job,
-            inc_global.handle_mut().into(),
-            host_data.handle_mut().into(),
-        );
+            let raw_global = GetExecutionGlobalFromJSMicroTask(raw_job);
+            if raw_global.is_null() {
+                continue;
+            }
 
-        rooted!(in(raw_cx) let mut prev_snap = UndefinedValue());
-        let has_prev = JS_GetProperty(
-            raw_cx,
-            global.handle().into(),
-            ALS_SNAPSHOT_PROP.as_ptr() as *const std::os::raw::c_char,
-            prev_snap.handle_mut().into(),
-        );
-        if !has_prev {
-            JS_ClearPendingException(raw_cx);
-        }
+            rooted!(in(raw_cx) let job = raw_job);
+            rooted!(in(raw_cx) let global = raw_global);
+            let mut realm = AutoRealm::new_from_handle(&mut cx, global.handle());
 
-        let need_als_swap = !host_data.get().is_null() || prev_snap.get().is_object();
-        if need_als_swap {
-            rooted!(in(raw_cx) let next_snap = if host_data.get().is_null() {
-                NullValue()
-            } else {
-                ObjectValue(host_data.get())
-            });
-            let _ = JS_SetProperty(
+            rooted!(in(raw_cx) let mut inc_global = ptr::null_mut::<jsapi::JSObject>());
+            rooted!(in(raw_cx) let mut host_data = ptr::null_mut::<jsapi::JSObject>());
+            let _ = MaybeGetHostDefinedDataFromJSMicroTask(
+                raw_job,
+                inc_global.handle_mut().into(),
+                host_data.handle_mut().into(),
+            );
+
+            rooted!(in(raw_cx) let mut prev_snap = UndefinedValue());
+            let has_prev = JS_GetProperty(
                 raw_cx,
                 global.handle().into(),
                 ALS_SNAPSHOT_PROP.as_ptr() as *const std::os::raw::c_char,
-                next_snap.handle().into(),
+                prev_snap.handle_mut().into(),
             );
-        }
-
-        if !RunJSMicroTask(&mut realm, job.handle()) {
-            let err_msg = if JS_IsExceptionPending(&realm) {
-                rooted!(in(raw_cx) let mut exc = UndefinedValue());
-                let got = JS_GetPendingException(&mut realm, exc.handle_mut());
+            if !has_prev {
                 JS_ClearPendingException(raw_cx);
-                if got {
-                    format_js_value_as_error(&mut realm, exc.get())
+            }
+
+            let need_als_swap = !host_data.get().is_null() || prev_snap.get().is_object();
+            if need_als_swap {
+                rooted!(in(raw_cx) let next_snap = if host_data.get().is_null() {
+                    NullValue()
+                } else {
+                    ObjectValue(host_data.get())
+                });
+                let _ = JS_SetProperty(
+                    raw_cx,
+                    global.handle().into(),
+                    ALS_SNAPSHOT_PROP.as_ptr() as *const std::os::raw::c_char,
+                    next_snap.handle().into(),
+                );
+            }
+
+            if !RunJSMicroTask(&mut realm, job.handle()) {
+                let err_msg = if JS_IsExceptionPending(&realm) {
+                    rooted!(in(raw_cx) let mut exc = UndefinedValue());
+                    let got = JS_GetPendingException(&mut realm, exc.handle_mut());
+                    JS_ClearPendingException(raw_cx);
+                    if got {
+                        format_js_value_as_error(&mut realm, exc.get())
+                    } else {
+                        "Unhandled exception in microtask".to_string()
+                    }
                 } else {
                     "Unhandled exception in microtask".to_string()
-                }
-            } else {
-                "Unhandled exception in microtask".to_string()
-            };
-            PENDING_MICROTASK_ERROR.with(|slot| {
-                let mut slot = slot.borrow_mut();
-                if slot.is_none() {
-                    *slot = Some(err_msg);
-                }
-            });
-        }
+                };
+                PENDING_MICROTASK_ERROR.with(|slot| {
+                    let mut slot = slot.borrow_mut();
+                    if slot.is_none() {
+                        *slot = Some(err_msg);
+                    }
+                });
+            }
 
-        if need_als_swap {
-            let _ = JS_SetProperty(
-                raw_cx,
-                global.handle().into(),
-                ALS_SNAPSHOT_PROP.as_ptr() as *const std::os::raw::c_char,
-                prev_snap.handle().into(),
-            );
+            if need_als_swap {
+                let _ = JS_SetProperty(
+                    raw_cx,
+                    global.handle().into(),
+                    ALS_SNAPSHOT_PROP.as_ptr() as *const std::os::raw::c_char,
+                    prev_snap.handle().into(),
+                );
+            }
         }
     }
 }
@@ -577,7 +671,7 @@ unsafe fn check_microtask_and_rejections(
                 );
             }
         }
-        RunJobs(cx);
+        run_jobs_current_global(cx);
         if let Some(msg) = PENDING_MICROTASK_ERROR.with(|s| s.borrow_mut().take()) {
             eprintln!("{}", msg);
             return Err(CoreError::ExecutionFailed(msg));
@@ -3706,6 +3800,7 @@ impl Runtime {
             if global.get().is_null() {
                 return Err(CoreError::NullGlobal);
             }
+            let _active_global_guard = ActiveGlobalGuard::enter(global.get());
 
             {
                 let mut realm = AutoRealm::new_from_handle(cx, global.handle());
@@ -4418,7 +4513,7 @@ impl Runtime {
                     return hasServers || hasClients || hasH2Servers || hasH2Sessions || hasNetServers || hasNetSockets || hasDgramSockets || hasTlsServers || hasTlsSockets || hasWsSockets || hasWsServers || hasChildren || hasWorkers || hasParentPort || hasNapiAsync || hasFsAsync;
                 }}
 
-                globalThis.__kod_has_pending_work = () => !(typeof __kod_worker_is_terminated === 'function' && __kod_worker_is_terminated()) && (__active_timers.size > 0 || __kod_has_async_work());
+                globalThis.__kod_has_pending_work = () => !(typeof __kod_worker_is_terminated === 'function' && __kod_worker_is_terminated()) && ((typeof __kod_has_pending_next_ticks === 'function' && __kod_has_pending_next_ticks()) || __active_timers.size > 0 || __kod_has_async_work());
 
                 globalThis.__kod_builtin_path = {:?};
                 globalThis.__kod_builtin_events = {:?};
@@ -4576,7 +4671,7 @@ impl Runtime {
                         return Err(CoreError::ExecutionFailed(detail));
                     }
                 }
-                RunJobs(cx);
+                run_jobs_current_global(cx);
                 check_microtask_and_rejections(cx, global.handle())?;
             } else {
                 let c_filename = CString::new(filename)
@@ -4592,7 +4687,7 @@ impl Runtime {
                     .unwrap_or_else(|| ".".to_string());
 
                 let wrapped_source = format!(
-                    "(function() {{ const __filename = {:?}; const __dirname = {:?}; const module = {{ exports: {{}}, id: __filename, filename: __filename, loaded: false }}; const exports = module.exports; const localRequire = globalThis.createRequire ? globalThis.createRequire(__dirname) : globalThis.require; (function(exports, require, module, __filename, __dirname) {{\n{}\n  }})(exports, localRequire, module, __filename, __dirname); return module.exports; }})()",
+                    "(function() {{ const __filename = {:?}; const __dirname = {:?}; const module = {{ exports: {{}}, id: __filename, filename: __filename, path: __dirname, loaded: false, children: [] }}; const exports = module.exports; const localRequire = globalThis.createRequire ? globalThis.createRequire(__dirname, module) : globalThis.require; module.require = localRequire; if (typeof globalThis.__kod_set_main_module === 'function') globalThis.__kod_set_main_module(module); (function(exports, require, module, __filename, __dirname) {{\n{}\n  }})(exports, localRequire, module, __filename, __dirname); module.loaded = true; return module.exports; }})()",
                     filename_str, dirname_str, effective_source
                 );
 
@@ -4609,7 +4704,7 @@ impl Runtime {
                     eprintln!("{}", detail);
                     return Err(CoreError::ExecutionFailed(detail));
                 }
-                RunJobs(cx);
+                run_jobs_current_global(cx);
                 if let Some(detail) = take_and_format_pending_exception(cx, global.handle()) {
                     eprintln!("{}", detail);
                     return Err(CoreError::ExecutionFailed(detail));
@@ -4619,7 +4714,7 @@ impl Runtime {
 
             // Drive Event Loop while there are active pending timers
             loop {
-                RunJobs(cx);
+                run_jobs_current_global(cx);
                 check_microtask_and_rejections(cx, global.handle())?;
                 rooted!(in(raw_cx) let mut step_rval = UndefinedValue());
                 let tick_start = Instant::now();
@@ -4630,7 +4725,7 @@ impl Runtime {
                     "<loop>",
                     step_rval.handle_mut(),
                 )?;
-                RunJobs(cx);
+                run_jobs_current_global(cx);
                 check_microtask_and_rejections(cx, global.handle())?;
                 let tick_lag = tick_start.elapsed();
                 if self.config.enable_tuner {
