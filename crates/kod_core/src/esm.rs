@@ -20,51 +20,10 @@ use mozjs::rust::wrappers2::{
 };
 use mozjs::rust::{transform_str_to_source_text, CompileOptionsWrapper, HandleObject};
 
+use crate::resolver::{
+    builtin_specifier, resolve_file_with_extensions, resolve_specifier, ResolveMode,
+};
 use crate::CoreError;
-
-const BUILTIN_MODULES: &[&str] = &[
-    "process",
-    "path",
-    "events",
-    "fs",
-    "fs/promises",
-    "buffer",
-    "util",
-    "os",
-    "stream",
-    "stream/web",
-    "http",
-    "crypto",
-    "zlib",
-    "dns",
-    "net",
-    "dgram",
-    "tls",
-    "https",
-    "url",
-    "string_decoder",
-    "querystring",
-    "tty",
-    "assert",
-    "assert/strict",
-    "diagnostics_channel",
-    "child_process",
-    "async_hooks",
-    "timers",
-    "timers/promises",
-    "test",
-    "ws",
-    "websocket",
-    "web",
-    "worker_threads",
-    "sqlite",
-    "perf_hooks",
-    "readline",
-    "readline/promises",
-    "vm",
-    "cluster",
-    "http2",
-];
 
 thread_local! {
     static ESM_CACHE: RefCell<HashMap<String, *mut jsapi::JSObject>> = RefCell::new(HashMap::new());
@@ -239,187 +198,6 @@ enum FileModuleKind {
     Cjs,
 }
 
-fn is_builtin_specifier(specifier: &str) -> Option<(String, String)> {
-    if specifier == "kod:test"
-        || specifier == "bun:test"
-        || specifier == "kod:ws"
-        || specifier == "kod:sqlite"
-        || specifier == "bun:sqlite"
-    {
-        return Some((specifier.to_string(), specifier.to_string()));
-    }
-    if let Some(name) = specifier.strip_prefix("node:") {
-        if BUILTIN_MODULES.contains(&name) {
-            return Some((specifier.to_string(), specifier.to_string()));
-        }
-        return Some((specifier.to_string(), specifier.to_string()));
-    }
-    if BUILTIN_MODULES.contains(&specifier) {
-        return Some((format!("node:{}", specifier), specifier.to_string()));
-    }
-    None
-}
-
-fn probe_file_with_extensions(base: &Path) -> Option<PathBuf> {
-    if base.is_file() {
-        return Some(base.to_path_buf());
-    }
-    for ext in ["mjs", "js", "mts", "ts", "tsx", "cjs", "cts", "json"] {
-        let candidate = PathBuf::from(format!("{}.{}", base.display(), ext));
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    if base.is_dir() {
-        let pkg_path = base.join("package.json");
-        if pkg_path.is_file() {
-            if let Some(resolved) = resolve_package_json_entry(base, &pkg_path, ".") {
-                return Some(resolved);
-            }
-        }
-        for idx in [
-            "index.mjs",
-            "index.js",
-            "index.mts",
-            "index.ts",
-            "index.tsx",
-            "index.cjs",
-            "index.cts",
-            "index.json",
-        ] {
-            let candidate = base.join(idx);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-    None
-}
-
-fn pick_conditional_export(val: &serde_json::Value) -> Option<String> {
-    match val {
-        serde_json::Value::String(s) => Some(s.clone()),
-        serde_json::Value::Object(map) => {
-            for key in ["import", "module", "node", "default", "require"] {
-                if let Some(sub) = map.get(key) {
-                    if let Some(res) = pick_conditional_export(sub) {
-                        return Some(res);
-                    }
-                }
-            }
-            None
-        }
-        serde_json::Value::Array(arr) => {
-            for item in arr {
-                if let Some(res) = pick_conditional_export(item) {
-                    return Some(res);
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-fn resolve_package_json_entry(pkg_dir: &Path, pkg_path: &Path, subpath: &str) -> Option<PathBuf> {
-    let content = std::fs::read_to_string(pkg_path).ok()?;
-    let json: serde_json::Value = serde_json::from_str(&content).ok()?;
-
-    if let Some(exports) = json.get("exports") {
-        let target = if subpath == "." {
-            if let Some(obj) = exports.as_object() {
-                if let Some(dot) = obj.get(".") {
-                    pick_conditional_export(dot)
-                } else {
-                    pick_conditional_export(exports)
-                }
-            } else {
-                pick_conditional_export(exports)
-            }
-        } else if let Some(obj) = exports.as_object() {
-            let key = format!("./{}", subpath.trim_start_matches("./"));
-            obj.get(&key).and_then(pick_conditional_export)
-        } else {
-            None
-        };
-
-        if let Some(t) = target {
-            let joined = pkg_dir.join(t.trim_start_matches("./"));
-            if let Some(found) = probe_file_with_extensions(&joined) {
-                return Some(found);
-            }
-        }
-    }
-
-    if subpath == "." {
-        for field in ["module", "main"] {
-            if let Some(entry) = json.get(field).and_then(|v| v.as_str()) {
-                let joined = pkg_dir.join(entry.trim_start_matches("./"));
-                if let Some(found) = probe_file_with_extensions(&joined) {
-                    return Some(found);
-                }
-            }
-        }
-        for idx in ["index.mjs", "index.js", "index.cjs"] {
-            let candidate = pkg_dir.join(idx);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    } else {
-        let joined = pkg_dir.join(subpath.trim_start_matches("./"));
-        if let Some(found) = probe_file_with_extensions(&joined) {
-            return Some(found);
-        }
-    }
-
-    None
-}
-
-fn split_bare_specifier(specifier: &str) -> (&str, &str) {
-    if let Some(rest) = specifier.strip_prefix('@') {
-        let mut parts = rest.splitn(3, '/');
-        if let (Some(scope), Some(name)) = (parts.next(), parts.next()) {
-            let pkg_len = 1 + scope.len() + 1 + name.len();
-            let pkg = &specifier[..pkg_len];
-            let sub = parts.next().unwrap_or("");
-            return (pkg, sub);
-        }
-    } else if let Some(idx) = specifier.find('/') {
-        return (&specifier[..idx], &specifier[idx + 1..]);
-    }
-    (specifier, "")
-}
-
-fn resolve_bare_node_modules(base_dir: &Path, specifier: &str) -> Option<PathBuf> {
-    let (pkg_name, subpath) = split_bare_specifier(specifier);
-    let sub_key = if subpath.is_empty() { "." } else { subpath };
-
-    let mut cur = Some(base_dir);
-    while let Some(dir) = cur {
-        let pkg_dir = dir.join("node_modules").join(pkg_name);
-        if pkg_dir.is_dir() {
-            let pkg_json = pkg_dir.join("package.json");
-            if pkg_json.is_file() {
-                if let Some(found) = resolve_package_json_entry(&pkg_dir, &pkg_json, sub_key) {
-                    return Some(found);
-                }
-            } else if subpath.is_empty() {
-                if let Some(found) = probe_file_with_extensions(&pkg_dir) {
-                    return Some(found);
-                }
-            } else {
-                let candidate = pkg_dir.join(subpath);
-                if let Some(found) = probe_file_with_extensions(&candidate) {
-                    return Some(found);
-                }
-            }
-        }
-        cur = dir.parent();
-    }
-    None
-}
-
 fn classify_file_module(path: &Path, req_type: ModuleType) -> FileModuleKind {
     if req_type == ModuleType::JSON || path.extension().and_then(|e| e.to_str()) == Some("json") {
         return FileModuleKind::Json;
@@ -456,7 +234,7 @@ fn resolve_module(
     specifier: &str,
     req_type: ModuleType,
 ) -> Result<ResolvedModule, String> {
-    if let Some((canonical_url, require_id)) = is_builtin_specifier(specifier) {
+    if let Some((canonical_url, require_id)) = builtin_specifier(specifier) {
         return Ok(ResolvedModule::Builtin {
             canonical_url,
             require_id,
@@ -471,28 +249,12 @@ fn resolve_module(
     let resolved_path = if specifier.starts_with("file://") {
         let p = file_url_to_path(specifier)
             .ok_or_else(|| format!("Invalid file URL '{}'", specifier))?;
-        probe_file_with_extensions(&p)
+        resolve_file_with_extensions(&p, ResolveMode::Esm, false)
             .ok_or_else(|| format!("Cannot find module '{}'", specifier))?
-    } else if specifier.starts_with("./")
-        || specifier.starts_with("../")
-        || specifier.starts_with('/')
-    {
-        let candidate = if specifier.starts_with('/') {
-            PathBuf::from(specifier)
-        } else {
-            base_dir.join(specifier)
-        };
-        probe_file_with_extensions(&candidate).ok_or_else(|| {
+    } else {
+        resolve_specifier(&base_dir, specifier, ResolveMode::Esm, false).ok_or_else(|| {
             format!(
                 "Cannot find module '{}' imported from '{}'",
-                specifier,
-                base_dir.display()
-            )
-        })?
-    } else {
-        resolve_bare_node_modules(&base_dir, specifier).ok_or_else(|| {
-            format!(
-                "Cannot find package '{}' imported from '{}'",
                 specifier,
                 base_dir.display()
             )

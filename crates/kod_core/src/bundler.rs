@@ -5,7 +5,12 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
+
+use crate::resolver::{
+    canonical_or_normalized, is_builtin_specifier, is_path_like_specifier,
+    resolve_specifier as resolve_shared_specifier, ResolveMode,
+};
 
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
@@ -16,51 +21,6 @@ use oxc_ast_visit::{walk, Visit};
 use oxc_codegen::{Codegen, CodegenOptions};
 use oxc_parser::Parser;
 use oxc_span::{GetSpan, SourceType, Span};
-
-const BUILTIN_MODULES: &[&str] = &[
-    "assert",
-    "async_hooks",
-    "buffer",
-    "child_process",
-    "console",
-    "crypto",
-    "diagnostics_channel",
-    "dns",
-    "events",
-    "fs",
-    "fs/promises",
-    "http",
-    "https",
-    "module",
-    "net",
-    "os",
-    "path",
-    "path/posix",
-    "path/win32",
-    "perf_hooks",
-    "process",
-    "querystring",
-    "readline",
-    "readline/promises",
-    "sqlite",
-    "stream",
-    "stream/promises",
-    "stream/web",
-    "string_decoder",
-    "test",
-    "timers",
-    "timers/promises",
-    "tls",
-    "tty",
-    "url",
-    "util",
-    "vm",
-    "web",
-    "websocket",
-    "worker_threads",
-    "ws",
-    "zlib",
-];
 
 #[derive(Debug, Clone)]
 pub struct BundleOptions {
@@ -141,144 +101,29 @@ impl<'a> Visit<'a> for RequireAndAwaitVisitor<'a> {
     }
 }
 
-fn is_builtin_specifier(spec: &str) -> bool {
-    if spec.starts_with("node:") || spec.starts_with("kod:") || spec.starts_with("bun:") {
-        return true;
-    }
-    BUILTIN_MODULES.contains(&spec)
-}
-
-fn normalize_path(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for comp in path.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-fn canonical_or_normalized(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| normalize_path(path))
-}
-
-fn resolve_file_with_extensions(base: &Path) -> Option<PathBuf> {
-    if base.is_file() {
-        return Some(canonical_or_normalized(base));
-    }
-
-    const EXTS: &[&str] = &["ts", "tsx", "mts", "cts", "js", "mjs", "cjs", "json"];
-    let base_str = base.to_string_lossy();
-    for ext in EXTS {
-        let candidate = PathBuf::from(format!("{}.{}", base_str, ext));
-        if candidate.is_file() {
-            return Some(canonical_or_normalized(&candidate));
-        }
-    }
-
-    // Check directory package.json
-    if base.is_dir() {
-        let pkg_path = base.join("package.json");
-        if pkg_path.is_file() {
-            if let Ok(content) = fs::read_to_string(&pkg_path) {
-                if let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&content) {
-                    let target = extract_pkg_entry(&pkg).unwrap_or_else(|| "index.js".to_string());
-                    let joined = base.join(target.trim_start_matches("./"));
-                    if let Some(resolved) = resolve_file_with_extensions(&joined) {
-                        return Some(resolved);
-                    }
-                }
-            }
-        }
-
-        for ext in EXTS {
-            let idx = base.join(format!("index.{}", ext));
-            if idx.is_file() {
-                return Some(canonical_or_normalized(&idx));
-            }
-        }
-    }
-
-    None
-}
-
-fn extract_pkg_entry(pkg: &serde_json::Value) -> Option<String> {
-    if let Some(main) = pkg.get("main").and_then(|v| v.as_str()) {
-        return Some(main.to_string());
-    }
-    let exports = pkg.get("exports")?;
-    if let Some(s) = exports.as_str() {
-        return Some(s.to_string());
-    }
-    if let Some(obj) = exports.as_object() {
-        if let Some(dot) = obj.get(".") {
-            if let Some(s) = dot.as_str() {
-                return Some(s.to_string());
-            }
-            if let Some(dot_obj) = dot.as_object() {
-                for key in ["require", "default", "import"] {
-                    if let Some(s) = dot_obj.get(key).and_then(|v| v.as_str()) {
-                        return Some(s.to_string());
-                    }
-                }
-            }
-        }
-        for key in ["require", "default", "import"] {
-            if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
-                return Some(s.to_string());
-            }
-        }
-    }
-    None
-}
-
-fn find_node_modules_package(start_dir: &Path, spec: &str) -> Option<PathBuf> {
-    let mut curr = Some(start_dir);
-    while let Some(dir) = curr {
-        let candidate = dir.join("node_modules").join(spec);
-        if let Some(resolved) = resolve_file_with_extensions(&candidate) {
-            return Some(resolved);
-        }
-        curr = dir.parent();
-    }
-    None
-}
-
 fn resolve_specifier(importer: &Path, spec: &str) -> Result<ResolvedTarget, String> {
     if is_builtin_specifier(spec) {
         return Ok(ResolvedTarget::External(spec.to_string()));
     }
 
     let base_dir = importer.parent().unwrap_or_else(|| Path::new("."));
-    if spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('/') {
-        let candidate = if spec.starts_with('/') {
-            PathBuf::from(spec)
-        } else {
-            base_dir.join(spec)
-        };
-        if let Some(resolved) = resolve_file_with_extensions(&candidate) {
-            return Ok(ResolvedTarget::File(resolved));
-        }
-        return Err(format!(
-            "Cannot resolve module '{}' from '{}'",
-            spec,
-            importer.display()
-        ));
-    }
-
-    if let Some(resolved) = find_node_modules_package(base_dir, spec) {
+    if let Some(resolved) = resolve_shared_specifier(base_dir, spec, ResolveMode::Bundler, true) {
         return Ok(ResolvedTarget::File(resolved));
     }
 
-    Err(format!(
-        "Cannot resolve package '{}' from '{}'",
-        spec,
-        importer.display()
-    ))
+    if is_path_like_specifier(spec) {
+        Err(format!(
+            "Cannot resolve module '{}' from '{}'",
+            spec,
+            importer.display()
+        ))
+    } else {
+        Err(format!(
+            "Cannot resolve package '{}' from '{}'",
+            spec,
+            importer.display()
+        ))
+    }
 }
 
 fn module_export_name_str(name: &ModuleExportName<'_>) -> String {

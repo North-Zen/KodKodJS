@@ -54,6 +54,7 @@ pub mod http2;
 pub mod napi;
 pub mod net;
 pub mod pkg;
+pub mod resolver;
 pub mod sqlite;
 pub mod tls;
 pub mod ts;
@@ -890,6 +891,36 @@ unsafe extern "C" fn native_file_exists(
         }
     }
     *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_resolve_module(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 2 {
+        let base_dir = js_arg_string(cx, *args.argv_.add(0)).unwrap_or_default();
+        let specifier = js_arg_string(cx, *args.argv_.add(1)).unwrap_or_default();
+        let search_paths: Option<Vec<String>> = if args.argc_ >= 3 {
+            js_arg_string(cx, *args.argv_.add(2)).and_then(|s| serde_json::from_str(&s).ok())
+        } else {
+            None
+        };
+        if let Some(resolved) = resolver::resolve_with_search_paths(
+            Path::new(&base_dir),
+            &specifier,
+            search_paths.as_deref(),
+            resolver::ResolveMode::Cjs,
+            false,
+        ) {
+            let s = resolved.to_string_lossy();
+            set_string_rval(cx, vp, &s);
+            return true;
+        }
+    }
+    *vp = NullValue();
     true
 }
 
@@ -3827,6 +3858,7 @@ impl Runtime {
                     ("__kod_read_file_sync", native_read_file_sync, 1),
                     ("__kod_write_file_sync", native_write_file_sync, 2),
                     ("__kod_file_exists", native_file_exists, 1),
+                    ("__kod_resolve_module", native_resolve_module, 3),
                     ("__kod_stat_sync", native_stat_sync, 1),
                     ("__kod_mkdir_sync", native_mkdir_sync, 2),
                     ("__kod_rm_sync", native_rm_sync, 3),
