@@ -17,8 +17,8 @@ KodKodJS is an **experimental, pre-1.0** JavaScript runtime. It is not a drop-in
 - **Concurrency & Scheduling** (experimental):
   - Multi-worker distribution (`SO_REUSEPORT` / IOCP).
   - cgroup v1/v2 memory detection applied to SpiderMonkey GC heap limit (`JSGC_MAX_BYTES`) and reported via `--stats`.
-  - Event loop lag measurement and HTTP/1 load shedding.
-  - Adaptive pool sizing is not implemented yet.
+  - Per-runtime event-loop scheduling delay measurement and HTTP/1 load shedding (with hysteresis).
+  - Container/CPU-aware startup Tokio worker sizing (`kod_tuner`).
 - **Binary**: Standalone executable `kod` (`kod <file.js>`).
 
 ---
@@ -53,7 +53,7 @@ KodKodJS/
 │   │       ├── sqlite.rs   # Built-in SQLite (`bun:sqlite` / `node:sqlite`)
 │   │       ├── child_process.rs  # Subprocess spawning & IPC
 │   │       └── worker.rs   # Worker threads (`worker_threads`)
-│   └── kod_tuner/          # Concurrency auto-tuner (adaptive pools, cgroup governor, load shedder)
+│   └── kod_tuner/          # Concurrency tuner (cgroup heap/CPU sizing, lag telemetry, load shedder)
 ├── js/                     # Core JavaScript built-ins (`node:path`, `node:events`, `node:url`, etc.)
 ├── examples/               # Standalone runtime demo scripts
 ├── tests/                  # Differential Node parity tests, integration suites & N-API fixtures
@@ -128,7 +128,7 @@ kod add <package>
 - **Module & Language Support (`partial`)**: CommonJS (`require`, `node_modules`, `exports`), ES Modules (`.mjs`, `"type": "module"`, `import.meta.url`, dynamic `import()`, top-level `await`), and TypeScript/JSX transpilation (`.ts`, `.tsx`, `.mts`, `.cts` via `oxc`).
 - **Node.js & Native Addons (`partial` / `experimental`)**: Subset of `node:*` modules (`fs`, `path`, `events`, `buffer`, `http`, `https`, `tls`, `net`, `dgram`, `http2`, `dns`, `crypto`, `zlib`, `stream`, `url`, `child_process`, `worker_threads`, `cluster`, `async_hooks`/`AsyncLocalStorage`, `vm`, `readline`, `perf_hooks`) plus experimental N-API `.node` addon loading (`process.dlopen`).
 - **Web / WinterTC & Built-in Tooling (`partial` / `experimental`)**: `fetch`, `WebSocket`, `AbortController`, `Headers`/`Request`/`Response`, `FormData`, `Blob`/`File`, WHATWG Streams, `crypto.subtle` (subset), `bun:sqlite`/`node:sqlite`, `kod test`, `kod build`, and `kod install` / `kod add`.
-- **Concurrency (experimental)**: `SO_REUSEPORT` multi-worker clustering (`--workers [N|auto]`), cgroup v1/v2 memory detection (telemetry only), and HTTP/1 event-loop lag load shedding (HTTP 503).
+- **Concurrency (experimental)**: `SO_REUSEPORT` multi-worker clustering (`--workers [N|auto]`), cgroup v1/v2 memory limit enforcement (`JSGC_MAX_BYTES`), CPU/cgroup-aware Tokio worker sizing, and HTTP/1 event-loop scheduling-lag load shedding (HTTP 503 with hysteresis).
 
 ### Module Status
 
@@ -148,7 +148,7 @@ Status legend: `stable` = backed by passing differential tests against Node.js; 
 | `node:assert` | `stub` | `deepStrictEqual` currently uses `JSON.stringify` (unreliable for Map/Set/NaN/prototypes) |
 | N-API (`process.dlopen`) | `partial` | Core N-API v8 surface (90 functions) hardened with GC finalizers, weak refs, out-of-line views, per-TSFN queues, and bounded async pool; 56 Node v24 functions not yet implemented (see [Node-API Coverage](#node-api-n-api-coverage)) |
 | Package manager (`kod install` / `add`) | `experimental` | Integrity verification (`shasum`/`sha512`) and conflict resolution incomplete |
-| Auto-tuner (`kod_tuner`) | `experimental` | cgroup/config heap limit applied (`JSGC_MAX_BYTES`) and telemetry reported (`--stats`); adaptive pool resizing not yet applied |
+| Auto-tuner (`kod_tuner`) | `experimental` | cgroup/config heap limit (`JSGC_MAX_BYTES`), CPU/cgroup Tokio worker sizing, scheduling-delay telemetry (`--stats`), and load shedding with hysteresis |
 | Windows support | `experimental` | Path handling, `.cmd` spawning, and socket options need hardening |
 
 ### Node-API (N-API) Coverage

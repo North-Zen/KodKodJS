@@ -1,7 +1,7 @@
-//! KodKodJS Concurrency Auto-Tuning Subsystem
+//! KodKodJS Concurrency Tuner Subsystem
 //!
-//! Handles adaptive threadpool allocation per workload class, container memory
-//! awareness (cgroups), and event-loop lag load shedding.
+//! Handles container- and hardware-aware sizing (cgroups CPU/memory),
+//! per-runtime event-loop lag telemetry, and hysteresis-based HTTP load shedding.
 
 pub mod governor;
 pub mod load_shedder;
@@ -10,7 +10,7 @@ pub mod supervisor;
 
 pub use governor::HeapGovernor;
 pub use load_shedder::LoadShedder;
-pub use pools::{AdaptivePool, WorkloadClass};
+pub use pools::PoolSizing;
 pub use supervisor::{ConcurrencySupervisor, TunerMetrics};
 
 #[cfg(test)]
@@ -65,14 +65,37 @@ mod tests {
     }
 
     #[test]
-    fn adaptive_pool_and_governor_defaults() {
-        let pool = AdaptivePool::new(WorkloadClass::BlockingIo, 2, 16);
-        assert_eq!(pool.class(), WorkloadClass::BlockingIo);
-        assert_eq!(pool.min_threads(), 2);
-        assert_eq!(pool.max_threads(), 16);
-        assert_eq!(pool.current_threads(), 2);
+    fn pool_sizing_respects_host_cpus_and_cgroup_quota() {
+        let dir = std::env::temp_dir().join(format!(
+            "kod_tuner_cpu_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let cpu_max = dir.join("cpu.max");
 
-        let _gov = HeapGovernor::detect();
+        // Unconstrained cgroup ("max") clamps host CPUs to [1, 16]
+        std::fs::write(&cpu_max, "max 100000\n").expect("write cpu.max");
+        let host_cap = PoolSizing::detect_from_cgroup(32, &cpu_max);
+        assert_eq!(host_cap.cgroup_cpu_quota, None);
+        assert_eq!(host_cap.io_worker_threads, 16);
+
+        // 2-vCPU cgroup quota overrides higher host CPU count
+        std::fs::write(&cpu_max, "200000 100000\n").expect("write cpu.max 2");
+        let two_vcpu = PoolSizing::detect_from_cgroup(8, &cpu_max);
+        assert_eq!(two_vcpu.cgroup_cpu_quota, Some(2));
+        assert_eq!(two_vcpu.io_worker_threads, 2);
+
+        // Fractional 0.5-vCPU cgroup rounds up to 1 worker thread
+        std::fs::write(&cpu_max, "50000 100000\n").expect("write cpu.max 0.5");
+        let half_vcpu = PoolSizing::detect_from_cgroup(8, &cpu_max);
+        assert_eq!(half_vcpu.cgroup_cpu_quota, Some(1));
+        assert_eq!(half_vcpu.io_worker_threads, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

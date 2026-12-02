@@ -84,8 +84,9 @@ static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
 pub fn get_runtime() -> &'static tokio::runtime::Runtime {
     TOKIO_RT.get_or_init(|| {
+        let workers = kod_tuner::PoolSizing::detect().io_worker_threads;
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(4)
+            .worker_threads(workers)
             .enable_all()
             .build()
             .expect("Failed to initialize Tokio runtime for HTTP")
