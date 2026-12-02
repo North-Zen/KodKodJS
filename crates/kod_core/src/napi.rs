@@ -613,26 +613,27 @@ struct NapiCallbackEntry {
 
 pub struct NapiEnvImpl {
     cx: *mut jsapi::JSContext,
-    scopes: Vec<NapiScope>,
+    scopes: RefCell<Vec<NapiScope>>,
     // Holds escaped handles when an escapable scope has no enclosing parent scope.
     #[allow(clippy::vec_box)]
-    root_escaped: Vec<Box<NapiValueBox>>,
-    last_error: napi_extended_error_info,
-    last_error_msg: CString,
-    callbacks: HashMap<u32, NapiCallbackEntry>,
-    next_cb_id: u32,
-    wraps: HashMap<u64, Rc<NapiWrapRecord>>,
-    next_wrap_id: u64,
+    root_escaped: RefCell<Vec<Box<NapiValueBox>>>,
+    last_error: UnsafeCell<napi_extended_error_info>,
+    last_error_msg: RefCell<CString>,
+    callbacks: RefCell<HashMap<u32, NapiCallbackEntry>>,
+    next_cb_id: Cell<u32>,
+    wraps: RefCell<HashMap<u64, Rc<NapiWrapRecord>>>,
+    next_wrap_id: Cell<u64>,
     // Internal WeakMap (never exposed to JS) mapping wrapped JSObjects -> sentinel GC object
-    wrap_map: Option<RootedTraceableBox<Heap<*mut jsapi::JSObject>>>,
-    weak_registry: Box<WeakRefRegistry>,
+    wrap_map: RefCell<Option<RootedTraceableBox<Heap<*mut jsapi::JSObject>>>>,
+    weak_registry: UnsafeCell<Box<WeakRefRegistry>>,
     env_alive: Rc<Cell<bool>>,
 }
 
 impl Drop for NapiEnvImpl {
     fn drop(&mut self) {
         let self_ptr = self as *mut NapiEnvImpl;
-        let records: Vec<Rc<NapiWrapRecord>> = self.wraps.drain().map(|(_, v)| v).collect();
+        let records: Vec<Rc<NapiWrapRecord>> =
+            self.wraps.get_mut().drain().map(|(_, v)| v).collect();
         for rec in records {
             if !rec.finalized.replace(true) {
                 if let Some(cb) = rec.finalize_cb {
@@ -670,11 +671,11 @@ impl Drop for NapiEnvImpl {
             guard.finalized = true;
             tsfn.condvar.notify_all();
         }
-        if self.weak_registry.registered {
+        if self.weak_registry.get_mut().registered {
             unsafe {
                 jsapi::JS_RemoveWeakPointerZonesCallback(self.cx, Some(napi_weak_pointer_zones_cb));
             }
-            self.weak_registry.registered = false;
+            self.weak_registry.get_mut().registered = false;
         }
     }
 }
@@ -683,61 +684,59 @@ impl NapiEnvImpl {
     fn new(cx: *mut jsapi::JSContext) -> Self {
         Self {
             cx,
-            scopes: Vec::new(),
-            root_escaped: Vec::new(),
-            last_error: napi_extended_error_info {
+            scopes: RefCell::new(Vec::new()),
+            root_escaped: RefCell::new(Vec::new()),
+            last_error: UnsafeCell::new(napi_extended_error_info {
                 error_message: ptr::null(),
                 engine_reserved: ptr::null_mut(),
                 engine_error_code: 0,
                 error_code: napi_ok,
-            },
-            last_error_msg: CString::new("").unwrap(),
-            callbacks: HashMap::new(),
-            next_cb_id: 1,
-            wraps: HashMap::new(),
-            next_wrap_id: 1,
-            wrap_map: None,
-            weak_registry: Box::new(WeakRefRegistry::new()),
+            }),
+            last_error_msg: RefCell::new(CString::new("").unwrap()),
+            callbacks: RefCell::new(HashMap::new()),
+            next_cb_id: Cell::new(1),
+            wraps: RefCell::new(HashMap::new()),
+            next_wrap_id: Cell::new(1),
+            wrap_map: RefCell::new(None),
+            weak_registry: UnsafeCell::new(Box::new(WeakRefRegistry::new())),
             env_alive: Rc::new(Cell::new(true)),
         }
     }
 
-    unsafe fn register_weak_object(&mut self, obj: *mut jsapi::JSObject) -> Rc<WeakRefBox> {
-        if !self.weak_registry.registered {
-            let reg_ptr = &mut *self.weak_registry as *mut WeakRefRegistry as *mut c_void;
+    unsafe fn register_weak_object(&self, obj: *mut jsapi::JSObject) -> Rc<WeakRefBox> {
+        let reg = &mut **self.weak_registry.get();
+        if !reg.registered {
+            let reg_ptr = (reg as *mut WeakRefRegistry).cast::<c_void>();
             if jsapi::JS_AddWeakPointerZonesCallback(
                 self.cx,
                 Some(napi_weak_pointer_zones_cb),
                 reg_ptr,
             ) {
-                self.weak_registry.registered = true;
+                reg.registered = true;
             }
         }
         let slot = Rc::new(WeakRefBox {
             obj: UnsafeCell::new(Heap::default()),
         });
         (*slot.obj.get()).set(obj);
-        self.weak_registry.slots.push(Rc::downgrade(&slot));
+        reg.slots.push(Rc::downgrade(&slot));
         slot
     }
 
-    unsafe fn ensure_wrap_map(&mut self) -> Result<*mut jsapi::JSObject, napi_status> {
-        if let Some(ref wm) = self.wrap_map {
+    unsafe fn ensure_wrap_map(&self) -> Result<*mut jsapi::JSObject, napi_status> {
+        if let Some(ref wm) = *self.wrap_map.borrow() {
             return Ok(wm.get());
         }
         let wm = jsapi::JS::NewWeakMapObject(self.cx);
         if wm.is_null() {
             return Err(self.set_error(napi_generic_failure, "Failed to create wrap WeakMap"));
         }
-        self.wrap_map = Some(RootedTraceableBox::from_box(Heap::boxed(wm)));
+        *self.wrap_map.borrow_mut() = Some(RootedTraceableBox::from_box(Heap::boxed(wm)));
         Ok(wm)
     }
 
-    unsafe fn get_wrap_id(
-        &mut self,
-        obj: *mut jsapi::JSObject,
-    ) -> Result<Option<u64>, napi_status> {
-        let Some(wm_ptr) = self.wrap_map.as_ref().map(|w| w.get()) else {
+    unsafe fn get_wrap_id(&self, obj: *mut jsapi::JSObject) -> Result<Option<u64>, napi_status> {
+        let Some(wm_ptr) = self.wrap_map.borrow().as_ref().map(|w| w.get()) else {
             return Ok(None);
         };
         let raw_cx = self.cx;
@@ -776,7 +775,7 @@ impl NapiEnvImpl {
     }
 
     unsafe fn set_wrap_record(
-        &mut self,
+        &self,
         obj: *mut jsapi::JSObject,
         record: Option<Rc<NapiWrapRecord>>,
     ) -> Result<(), napi_status> {
@@ -817,53 +816,118 @@ impl NapiEnvImpl {
         Ok(())
     }
 
-    fn set_error(&mut self, code: napi_status, msg: &str) -> napi_status {
-        self.last_error_msg =
-            CString::new(msg).unwrap_or_else(|_| CString::new("N-API error").unwrap());
-        self.last_error.error_message = self.last_error_msg.as_ptr();
-        self.last_error.error_code = code;
+    fn set_error(&self, code: napi_status, msg: &str) -> napi_status {
+        let cstr = CString::new(msg).unwrap_or_else(|_| CString::new("N-API error").unwrap());
+        let ptr = cstr.as_ptr();
+        *self.last_error_msg.borrow_mut() = cstr;
+        // SAFETY: `NapiEnvImpl` methods execute solely on the single owning JS thread,
+        // so mutating `last_error` briefly here never aliases an active `&mut`.
+        unsafe {
+            let err = &mut *self.last_error.get();
+            err.error_message = ptr;
+            err.error_code = code;
+        }
         code
     }
 
-    fn clear_error(&mut self) -> napi_status {
-        self.last_error.error_message = ptr::null();
-        self.last_error.error_code = napi_ok;
+    fn clear_error(&self) -> napi_status {
+        // SAFETY: Executed solely on the single owning JS thread without overlapping borrows.
+        unsafe {
+            let err = &mut *self.last_error.get();
+            err.error_message = ptr::null();
+            err.error_code = napi_ok;
+        }
         napi_ok
     }
 
-    fn push_scope(&mut self, escapable: bool) -> *mut c_void {
-        self.scopes.push(NapiScope {
+    fn register_callback(&self, entry: NapiCallbackEntry) -> u32 {
+        let cb_id = self.next_cb_id.get();
+        self.next_cb_id.set(cb_id.wrapping_add(1));
+        self.callbacks.borrow_mut().insert(cb_id, entry);
+        cb_id
+    }
+
+    fn get_callback(&self, cb_id: u32) -> Option<NapiCallbackEntry> {
+        self.callbacks.borrow().get(&cb_id).copied()
+    }
+
+    fn push_scope(&self, escapable: bool) -> *mut c_void {
+        let mut scopes = self.scopes.borrow_mut();
+        scopes.push(NapiScope {
             values: Vec::new(),
             escapable,
             escaped: false,
         });
-        self.scopes.len() as *mut c_void
+        scopes.len() as *mut c_void
     }
 
-    fn pop_scope(&mut self, scope: *mut c_void) -> napi_status {
+    fn pop_scope(&self, scope: *mut c_void) -> napi_status {
         let expected_len = scope as usize;
-        if expected_len == 0 || self.scopes.len() != expected_len {
+        let mismatch = {
+            let mut scopes = self.scopes.borrow_mut();
+            if expected_len == 0 || scopes.len() != expected_len {
+                true
+            } else {
+                scopes.pop();
+                false
+            }
+        };
+        if mismatch {
             return self.set_error(napi_handle_scope_mismatch, "Handle scope mismatch");
         }
-        self.scopes.pop();
         napi_ok
     }
 
-    unsafe fn alloc_value(&mut self, val: JSVal) -> napi_value {
+    unsafe fn alloc_value(&self, val: JSVal) -> napi_value {
         let boxed = Box::new(NapiValueBox {
             rooted: RootedTraceableBox::from_box(Heap::boxed(val)),
         });
         let raw = &*boxed as *const NapiValueBox as *mut NapiValueBox;
-        if let Some(top) = self.scopes.last_mut() {
+        let mut scopes = self.scopes.borrow_mut();
+        if let Some(top) = scopes.last_mut() {
             top.values.push(boxed);
         } else {
-            self.scopes.push(NapiScope {
+            scopes.push(NapiScope {
                 values: vec![boxed],
                 escapable: false,
                 escaped: false,
             });
         }
         raw
+    }
+
+    unsafe fn escape_handle(
+        &self,
+        scope: napi_escapable_handle_scope,
+        escapee: napi_value,
+    ) -> Result<napi_value, napi_status> {
+        let idx = scope as usize;
+        let mut scopes = self.scopes.borrow_mut();
+        if idx == 0 || idx > scopes.len() {
+            drop(scopes);
+            return Err(self.set_error(napi_handle_scope_mismatch, "Escapable scope mismatch"));
+        }
+        let s = &mut scopes[idx - 1];
+        if !s.escapable {
+            drop(scopes);
+            return Err(self.set_error(napi_handle_scope_mismatch, "Scope is not escapable"));
+        }
+        if s.escaped {
+            drop(scopes);
+            return Err(self.set_error(napi_escape_called_twice, "napi_escape_handle called twice"));
+        }
+        s.escaped = true;
+        let val = (*escapee).rooted.get();
+        let boxed = Box::new(NapiValueBox {
+            rooted: RootedTraceableBox::from_box(Heap::boxed(val)),
+        });
+        let raw = &*boxed as *const NapiValueBox as *mut NapiValueBox;
+        if idx >= 2 {
+            scopes[idx - 2].values.push(boxed);
+        } else {
+            self.root_escaped.borrow_mut().push(boxed);
+        }
+        Ok(raw)
     }
 
     unsafe fn js_cx(&self) -> JSContext {
@@ -898,7 +962,7 @@ unsafe fn unwrap_val(v: napi_value) -> Option<JSVal> {
 }
 
 unsafe fn make_js_error(
-    env: &mut NapiEnvImpl,
+    env: &NapiEnvImpl,
     ctor_name: &[u8],
     msg: *const c_char,
     code: *const c_char,
@@ -995,9 +1059,9 @@ unsafe extern "C" fn napi_js_trampoline(
     }
     let cb_id = cb_id_val.to_number() as u32;
     let env_ptr = get_or_create_env(raw_cx);
-    let env = &mut *env_ptr;
+    let env = &*env_ptr;
 
-    let entry = match env.callbacks.get(&cb_id).copied() {
+    let entry = match env.get_callback(cb_id) {
         Some(e) => e,
         None => {
             *vp = UndefinedValue();
@@ -1106,7 +1170,7 @@ pub unsafe fn dlopen_node_addon(
     LOADED_LIBRARIES.with(|libs| libs.borrow_mut().push(lib));
 
     let env_ptr = get_or_create_env(raw_cx);
-    let env = &mut *env_ptr;
+    let env = &*env_ptr;
     let scope = env.push_scope(false);
 
     let exports_val = env.alloc_value(ObjectValue(exports_obj));
@@ -1146,7 +1210,7 @@ pub unsafe extern "C" fn napi_open_handle_scope(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     *result = env_ref.push_scope(false);
     env_ref.clear_error()
 }
@@ -1174,7 +1238,7 @@ pub unsafe extern "C" fn napi_open_escapable_handle_scope(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     *result = env_ref.push_scope(true);
     env_ref.clear_error()
 }
@@ -1204,31 +1268,14 @@ pub unsafe extern "C" fn napi_escape_handle(
     if env.is_null() || result.is_null() || escapee.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
-    let idx = scope as usize;
-    if idx == 0 || idx > env_ref.scopes.len() {
-        return env_ref.set_error(napi_handle_scope_mismatch, "Escapable scope mismatch");
+    let env_ref = &*env;
+    match env_ref.escape_handle(scope, escapee) {
+        Ok(raw) => {
+            *result = raw;
+            env_ref.clear_error()
+        }
+        Err(st) => st,
     }
-    let s = &mut env_ref.scopes[idx - 1];
-    if !s.escapable {
-        return env_ref.set_error(napi_handle_scope_mismatch, "Scope is not escapable");
-    }
-    if s.escaped {
-        return env_ref.set_error(napi_escape_called_twice, "napi_escape_handle called twice");
-    }
-    s.escaped = true;
-    let val = (*escapee).rooted.get();
-    let boxed = Box::new(NapiValueBox {
-        rooted: RootedTraceableBox::from_box(Heap::boxed(val)),
-    });
-    let raw = &*boxed as *const NapiValueBox as *mut NapiValueBox;
-    if idx >= 2 {
-        env_ref.scopes[idx - 2].values.push(boxed);
-    } else {
-        env_ref.root_escaped.push(boxed);
-    }
-    *result = raw;
-    env_ref.clear_error()
 }
 
 /// # Safety
@@ -1275,7 +1322,7 @@ pub unsafe extern "C" fn napi_get_global(env: napi_env, result: *mut napi_value)
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let cx = env_ref.js_cx();
     let global = CurrentGlobalOrNull(&cx);
     if global.is_null() {
@@ -1362,7 +1409,7 @@ pub unsafe extern "C" fn napi_create_string_utf8(
     if env.is_null() || result.is_null() || (str_ptr.is_null() && length != 0) {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let s = if str_ptr.is_null() {
         String::new()
     } else if length == NAPI_AUTO_LENGTH {
@@ -1386,7 +1433,7 @@ pub unsafe extern "C" fn napi_create_object(env: napi_env, result: *mut napi_val
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let mut cx = env_ref.js_cx();
     let obj = JS_NewPlainObject(&mut cx);
     if obj.is_null() {
@@ -1403,7 +1450,7 @@ pub unsafe extern "C" fn napi_create_array(env: napi_env, result: *mut napi_valu
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let mut cx = env_ref.js_cx();
     let arr = NewArrayObject1(&mut cx, 0);
     if arr.is_null() {
@@ -1424,7 +1471,7 @@ pub unsafe extern "C" fn napi_create_array_with_length(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let mut cx = env_ref.js_cx();
     let arr = NewArrayObject1(&mut cx, length);
     if arr.is_null() {
@@ -1448,7 +1495,7 @@ pub unsafe extern "C" fn napi_create_function(
     if env.is_null() || result.is_null() || cb.is_none() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let name_cstr = if utf8name.is_null() {
         CString::new("").unwrap()
     } else if length == NAPI_AUTO_LENGTH {
@@ -1458,16 +1505,11 @@ pub unsafe extern "C" fn napi_create_function(
         CString::new(bytes).unwrap_or_else(|_| CString::new("").unwrap())
     };
 
-    let cb_id = env_ref.next_cb_id;
-    env_ref.next_cb_id = env_ref.next_cb_id.wrapping_add(1);
-    env_ref.callbacks.insert(
-        cb_id,
-        NapiCallbackEntry {
-            env,
-            cb: cb.unwrap(),
-            data,
-        },
-    );
+    let cb_id = env_ref.register_callback(NapiCallbackEntry {
+        env,
+        cb: cb.unwrap(),
+        data,
+    });
 
     let raw_cx = env_ref.cx;
     let mut cx = env_ref.js_cx();
@@ -1498,7 +1540,7 @@ pub unsafe extern "C" fn napi_create_error(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let cx = env_ref.js_cx();
     let msg_val = unwrap_val(msg).unwrap_or_else(UndefinedValue);
     let msg_str = if msg_val.is_string() {
@@ -1544,7 +1586,7 @@ pub unsafe extern "C" fn napi_create_type_error(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let cx = env_ref.js_cx();
     let msg_val = unwrap_val(msg).unwrap_or_else(UndefinedValue);
     let msg_str = if msg_val.is_string() {
@@ -1996,7 +2038,7 @@ pub unsafe extern "C" fn napi_throw_error(
     if env.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let err_val = make_js_error(env_ref, b"Error\0", msg, code);
     let raw_cx = env_ref.cx;
     let mut cx = env_ref.js_cx();
@@ -2020,7 +2062,7 @@ pub unsafe extern "C" fn napi_throw_type_error(
     if env.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let err_val = make_js_error(env_ref, b"TypeError\0", msg, code);
     let raw_cx = env_ref.cx;
     let mut cx = env_ref.js_cx();
@@ -2079,7 +2121,7 @@ pub unsafe extern "C" fn napi_get_last_error_info(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    *result = &(*env).last_error as *const napi_extended_error_info;
+    *result = (*env).last_error.get();
     napi_ok
 }
 
@@ -2095,7 +2137,7 @@ pub unsafe extern "C" fn napi_create_reference(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let val = match unwrap_val(value) {
         Some(v) => v,
         None => return env_ref.set_error(napi_invalid_arg, "Null napi_value"),
@@ -2173,7 +2215,7 @@ pub unsafe extern "C" fn napi_reference_unref(
     if env.is_null() || ref_ptr.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let r = &mut *ref_ptr;
     if r.refcount == 0 {
         return env_ref.set_error(
@@ -2396,7 +2438,7 @@ pub unsafe extern "C" fn napi_call_function(
     if env.is_null() || func.is_null() || (argc > 0 && argv.is_null()) {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let recv_val = unwrap_val(recv).unwrap_or_else(UndefinedValue);
     let func_val = match unwrap_val(func) {
         Some(v) if v.is_object() && JS_ObjectIsFunction(v.to_object()) => v,
@@ -2458,7 +2500,7 @@ pub unsafe extern "C" fn napi_new_instance(
     if env.is_null() || constructor.is_null() || result.is_null() || (argc > 0 && argv.is_null()) {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let ctor_val = match unwrap_val(constructor) {
         Some(v) if v.is_object() => v,
         _ => return env_ref.set_error(napi_function_expected, "Expected constructor"),
@@ -2530,7 +2572,7 @@ pub unsafe extern "C" fn napi_coerce_to_bool(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let val = match unwrap_val(value) {
         Some(v) => v,
         None => return env_ref.set_error(napi_invalid_arg, "Null napi_value"),
@@ -2553,7 +2595,7 @@ pub unsafe extern "C" fn napi_coerce_to_number(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let val = match unwrap_val(value) {
         Some(v) => v,
         None => return env_ref.set_error(napi_invalid_arg, "Null napi_value"),
@@ -2583,7 +2625,7 @@ pub unsafe extern "C" fn napi_coerce_to_object(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let val = match unwrap_val(value) {
         Some(v) => v,
         None => return env_ref.set_error(napi_invalid_arg, "Null napi_value"),
@@ -2613,7 +2655,7 @@ pub unsafe extern "C" fn napi_coerce_to_string(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let val = match unwrap_val(value) {
         Some(v) => v,
         None => return env_ref.set_error(napi_invalid_arg, "Null napi_value"),
@@ -2644,7 +2686,7 @@ pub unsafe extern "C" fn napi_strict_equals(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let lval = match unwrap_val(lhs) {
         Some(v) => v,
         None => return env_ref.set_error(napi_invalid_arg, "Null lhs"),
@@ -2677,7 +2719,7 @@ pub unsafe extern "C" fn napi_instanceof(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let obj_val = match unwrap_val(object) {
         Some(v) => v,
         None => return env_ref.set_error(napi_invalid_arg, "Null object"),
@@ -2712,7 +2754,7 @@ pub unsafe extern "C" fn napi_is_array(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let val = match unwrap_val(value) {
         Some(v) => v,
         None => return env_ref.set_error(napi_invalid_arg, "Null napi_value"),
@@ -2743,7 +2785,7 @@ pub unsafe extern "C" fn napi_get_property_names(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let obj_val = match unwrap_val(object) {
         Some(v) if v.is_object() => v,
         _ => return env_ref.set_error(napi_object_expected, "Expected object"),
@@ -2808,7 +2850,7 @@ pub unsafe extern "C" fn napi_set_property(
     if env.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let obj = match unwrap_val(object) {
         Some(v) if v.is_object() => v.to_object(),
         _ => return env_ref.set_error(napi_object_expected, "Expected object"),
@@ -2848,7 +2890,7 @@ pub unsafe extern "C" fn napi_get_property(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let obj = match unwrap_val(object) {
         Some(v) if v.is_object() => v.to_object(),
         _ => return env_ref.set_error(napi_object_expected, "Expected object"),
@@ -2888,7 +2930,7 @@ pub unsafe extern "C" fn napi_has_property(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let obj = match unwrap_val(object) {
         Some(v) if v.is_object() => v.to_object(),
         _ => return env_ref.set_error(napi_object_expected, "Expected object"),
@@ -2928,7 +2970,7 @@ pub unsafe extern "C" fn napi_delete_property(
     if env.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let obj = match unwrap_val(object) {
         Some(v) if v.is_object() => v.to_object(),
         _ => return env_ref.set_error(napi_object_expected, "Expected object"),
@@ -2973,7 +3015,7 @@ pub unsafe extern "C" fn napi_is_buffer(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let val = match unwrap_val(value) {
         Some(v) => v,
         None => {
@@ -3004,7 +3046,7 @@ pub unsafe extern "C" fn napi_is_buffer(
 }
 
 unsafe fn create_buffer_object(
-    env_ref: &mut NapiEnvImpl,
+    env_ref: &NapiEnvImpl,
     length: usize,
 ) -> Result<*mut jsapi::JSObject, napi_status> {
     let raw_cx = env_ref.cx;
@@ -3063,7 +3105,7 @@ unsafe fn create_buffer_object(
 }
 
 unsafe fn get_out_of_line_view_data(
-    env_ref: &mut NapiEnvImpl,
+    env_ref: &NapiEnvImpl,
     view_obj: *mut jsapi::JSObject,
 ) -> Result<(usize, *mut c_void), napi_status> {
     if !jsapi::JS::EnsureNonInlineArrayBufferOrView(env_ref.cx, view_obj) {
@@ -3085,7 +3127,7 @@ unsafe fn get_out_of_line_view_data(
 }
 
 unsafe fn get_out_of_line_arraybuffer_data(
-    env_ref: &mut NapiEnvImpl,
+    env_ref: &NapiEnvImpl,
     ab_obj: *mut jsapi::JSObject,
 ) -> Result<(usize, *mut c_void), napi_status> {
     if !jsapi::JS::EnsureNonInlineArrayBufferOrView(env_ref.cx, ab_obj) {
@@ -3113,7 +3155,7 @@ pub unsafe extern "C" fn napi_create_buffer(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let buf_obj = match create_buffer_object(env_ref, length) {
         Ok(o) => o,
         Err(st) => return st,
@@ -3141,7 +3183,7 @@ pub unsafe extern "C" fn napi_create_buffer_copy(
     if env.is_null() || result.is_null() || (length > 0 && data.is_null()) {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let buf_obj = match create_buffer_object(env_ref, length) {
         Ok(o) => o,
         Err(st) => return st,
@@ -3172,7 +3214,7 @@ pub unsafe extern "C" fn napi_get_buffer_info(
     if env.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let obj = match unwrap_val(value) {
         Some(v) if v.is_object() && jsapi::JS_IsArrayBufferViewObject(v.to_object()) => {
             v.to_object()
@@ -3206,7 +3248,7 @@ pub unsafe extern "C" fn napi_is_arraybuffer(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let is_ab = match unwrap_val(value) {
         Some(v) if v.is_object() => jsapi::IsArrayBufferObject(v.to_object()),
         _ => false,
@@ -3227,7 +3269,7 @@ pub unsafe extern "C" fn napi_create_arraybuffer(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let ab = jsapi::NewArrayBuffer(env_ref.cx, byte_length);
     if ab.is_null() {
         return env_ref.set_error(napi_generic_failure, "Failed to create ArrayBuffer");
@@ -3254,7 +3296,7 @@ pub unsafe extern "C" fn napi_get_arraybuffer_info(
     if env.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let ab = match unwrap_val(arraybuffer) {
         Some(v) if v.is_object() && jsapi::IsArrayBufferObject(v.to_object()) => v.to_object(),
         _ => return env_ref.set_error(napi_invalid_arg, "Expected ArrayBuffer"),
@@ -3286,7 +3328,7 @@ pub unsafe extern "C" fn napi_is_typedarray(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let is_ta = match unwrap_val(value) {
         Some(v) if v.is_object() => jsapi::JS_IsTypedArrayObject(v.to_object()),
         _ => false,
@@ -3309,7 +3351,7 @@ pub unsafe extern "C" fn napi_create_typedarray(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let ab = match unwrap_val(arraybuffer) {
         Some(v) if v.is_object() && jsapi::IsArrayBufferObject(v.to_object()) => v.to_object(),
         _ => return env_ref.set_error(napi_invalid_arg, "Expected ArrayBuffer"),
@@ -3396,7 +3438,7 @@ pub unsafe extern "C" fn napi_get_typedarray_info(
     if env.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let ta = match unwrap_val(typedarray) {
         Some(v) if v.is_object() && jsapi::JS_IsTypedArrayObject(v.to_object()) => v.to_object(),
         _ => return env_ref.set_error(napi_invalid_arg, "Expected TypedArray"),
@@ -3459,7 +3501,7 @@ pub unsafe extern "C" fn napi_create_promise(
     if env.is_null() || deferred.is_null() || promise.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let promise_obj = jsapi::NewPromiseObject(env_ref.cx, HandleObject::null().into());
     if promise_obj.is_null() {
         return env_ref.set_error(napi_generic_failure, "Failed to create Promise");
@@ -3483,7 +3525,7 @@ pub unsafe extern "C" fn napi_resolve_deferred(
     if env.is_null() || deferred.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let d = Box::from_raw(deferred);
     let res_val = unwrap_val(resolution).unwrap_or_else(UndefinedValue);
     let raw_cx = env_ref.cx;
@@ -3510,7 +3552,7 @@ pub unsafe extern "C" fn napi_reject_deferred(
     if env.is_null() || deferred.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let d = Box::from_raw(deferred);
     let rej_val = unwrap_val(rejection).unwrap_or_else(UndefinedValue);
     let raw_cx = env_ref.cx;
@@ -3845,7 +3887,7 @@ pub unsafe extern "C" fn napi_define_class(
     {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let name_cstr = if utf8name.is_null() {
         CString::new("").unwrap()
     } else if length == NAPI_AUTO_LENGTH {
@@ -3855,16 +3897,11 @@ pub unsafe extern "C" fn napi_define_class(
         CString::new(bytes).unwrap_or_else(|_| CString::new("").unwrap())
     };
 
-    let cb_id = env_ref.next_cb_id;
-    env_ref.next_cb_id = env_ref.next_cb_id.wrapping_add(1);
-    env_ref.callbacks.insert(
-        cb_id,
-        NapiCallbackEntry {
-            env,
-            cb: constructor.unwrap(),
-            data,
-        },
-    );
+    let cb_id = env_ref.register_callback(NapiCallbackEntry {
+        env,
+        cb: constructor.unwrap(),
+        data,
+    });
 
     let raw_cx = env_ref.cx;
     let mut cx = env_ref.js_cx();
@@ -3950,7 +3987,7 @@ pub unsafe extern "C" fn napi_wrap(
     if env.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let obj = match unwrap_val(js_object) {
         Some(v) if v.is_object() => v.to_object(),
         _ => return env_ref.set_error(napi_object_expected, "Expected object"),
@@ -3960,8 +3997,8 @@ pub unsafe extern "C" fn napi_wrap(
         Ok(None) => {}
         Err(st) => return st,
     }
-    let wrap_id = env_ref.next_wrap_id;
-    env_ref.next_wrap_id = env_ref.next_wrap_id.wrapping_add(1);
+    let wrap_id = env_ref.next_wrap_id.get();
+    env_ref.next_wrap_id.set(wrap_id.wrapping_add(1));
     let record = Rc::new(NapiWrapRecord {
         wrap_id,
         native_object,
@@ -3974,7 +4011,7 @@ pub unsafe extern "C" fn napi_wrap(
     if let Err(st) = env_ref.set_wrap_record(obj, Some(Rc::clone(&record))) {
         return st;
     }
-    env_ref.wraps.insert(wrap_id, record);
+    env_ref.wraps.borrow_mut().insert(wrap_id, record);
     if !result.is_null() {
         let st = napi_create_reference(env, js_object, 0, result);
         if st != napi_ok {
@@ -3995,7 +4032,7 @@ pub unsafe extern "C" fn napi_unwrap(
     if env.is_null() || result.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let obj = match unwrap_val(js_object) {
         Some(v) if v.is_object() => v.to_object(),
         _ => return env_ref.set_error(napi_object_expected, "Expected object"),
@@ -4007,12 +4044,18 @@ pub unsafe extern "C" fn napi_unwrap(
         }
         Err(st) => return st,
     };
-    match env_ref.wraps.get(&wrap_id) {
-        Some(entry) if !entry.finalized.get() => {
-            *result = entry.native_object;
+    let found = env_ref
+        .wraps
+        .borrow()
+        .get(&wrap_id)
+        .filter(|entry| !entry.finalized.get())
+        .map(|entry| entry.native_object);
+    match found {
+        Some(ptr) => {
+            *result = ptr;
             env_ref.clear_error()
         }
-        _ => env_ref.set_error(napi_invalid_arg, "Wrapped native pointer not found"),
+        None => env_ref.set_error(napi_invalid_arg, "Wrapped native pointer not found"),
     }
 }
 
@@ -4027,7 +4070,7 @@ pub unsafe extern "C" fn napi_remove_wrap(
     if env.is_null() {
         return napi_invalid_arg;
     }
-    let env_ref = &mut *env;
+    let env_ref = &*env;
     let obj = match unwrap_val(js_object) {
         Some(v) if v.is_object() => v.to_object(),
         _ => return env_ref.set_error(napi_object_expected, "Expected object"),
@@ -4039,7 +4082,7 @@ pub unsafe extern "C" fn napi_remove_wrap(
         }
         Err(st) => return st,
     };
-    let entry = env_ref.wraps.remove(&wrap_id);
+    let entry = env_ref.wraps.borrow_mut().remove(&wrap_id);
     if let Err(st) = env_ref.set_wrap_record(obj, None) {
         return st;
     }
@@ -5040,6 +5083,104 @@ mod tests {
             assert_eq!(napi_delete_async_work(env, cancel_work), napi_ok);
             drop(cancel_job);
             drop(job_boxes);
+        });
+    }
+
+    #[test]
+    fn reentrant_napi_callbacks_and_property_definitions_work_without_aliasing_ub() {
+        unsafe extern "C" fn inner_cb(env: napi_env, info: napi_callback_info) -> napi_value {
+            let mut argc = 1usize;
+            let mut arg0: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_get_cb_info(
+                    env,
+                    info,
+                    &mut argc,
+                    &mut arg0,
+                    ptr::null_mut(),
+                    ptr::null_mut()
+                ),
+                napi_ok
+            );
+            let mut n = 0i32;
+            assert_eq!(napi_get_value_int32(env, arg0, &mut n), napi_ok);
+            let mut out: napi_value = ptr::null_mut();
+            assert_eq!(napi_create_int32(env, n + 10, &mut out), napi_ok);
+            out
+        }
+
+        unsafe extern "C" fn outer_cb(env: napi_env, info: napi_callback_info) -> napi_value {
+            let mut argc = 2usize;
+            let mut args: [napi_value; 2] = [ptr::null_mut(); 2];
+            assert_eq!(
+                napi_get_cb_info(
+                    env,
+                    info,
+                    &mut argc,
+                    args.as_mut_ptr(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                ),
+                napi_ok
+            );
+            let mut obj: napi_value = ptr::null_mut();
+            assert_eq!(napi_create_object(env, &mut obj), napi_ok);
+            let prop = napi_property_descriptor {
+                utf8name: c"inner".as_ptr(),
+                name: ptr::null_mut(),
+                method: Some(inner_cb),
+                getter: None,
+                setter: None,
+                value: ptr::null_mut(),
+                attributes: napi_default_jsproperty,
+                data: ptr::null_mut(),
+            };
+            assert_eq!(napi_define_properties(env, obj, 1, &prop), napi_ok);
+
+            let mut undef: napi_value = ptr::null_mut();
+            assert_eq!(napi_get_undefined(env, &mut undef), napi_ok);
+            let call_args = [obj, args[1]];
+            let mut res: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_call_function(env, undef, args[0], 2, call_args.as_ptr(), &mut res),
+                napi_ok
+            );
+            res
+        }
+
+        run_with_napi_env(|env, cx, global| unsafe {
+            let raw_cx = cx.raw_cx();
+            let mut outer_fn: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_create_function(
+                    env,
+                    c"outer".as_ptr(),
+                    NAPI_AUTO_LENGTH,
+                    Some(outer_cb),
+                    ptr::null_mut(),
+                    &mut outer_fn,
+                ),
+                napi_ok
+            );
+            let mut global_napi: napi_value = ptr::null_mut();
+            assert_eq!(napi_get_global(env, &mut global_napi), napi_ok);
+            assert_eq!(
+                napi_set_named_property(env, global_napi, c"__outer".as_ptr(), outer_fn),
+                napi_ok
+            );
+
+            rooted!(in(raw_cx) let mut rval = UndefinedValue());
+            let opts =
+                CompileOptionsWrapper::new(cx, CString::new("reentrant_test.js").unwrap(), 1);
+            assert!(evaluate_script(
+                cx,
+                global,
+                "__outer((obj, x) => obj.inner(x) * 2, 5)",
+                rval.handle_mut(),
+                opts,
+            )
+            .is_ok());
+            assert_eq!(rval.get().to_int32(), 30);
         });
     }
 }
