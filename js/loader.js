@@ -260,30 +260,101 @@
     return module.exports;
   }
 
-  // Path utilities for the loader
+  // Path utilities for the loader (POSIX + Windows absolute paths)
+  function isSep(code) {
+    return code === 47 /* / */ || code === 92 /* \ */;
+  }
+
+  function isAbsolutePath(p) {
+    if (!p || p.length === 0) return false;
+    const c0 = p.charCodeAt(0);
+    if (isSep(c0)) return true;
+    return (
+      p.length >= 3 &&
+      ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) &&
+      p.charCodeAt(1) === 58 &&
+      isSep(p.charCodeAt(2))
+    );
+  }
+
+  function splitLoaderRoot(p) {
+    if (p.length >= 2 && isSep(p.charCodeAt(0)) && isSep(p.charCodeAt(1))) {
+      const rest = p.slice(2).split(/[\\/]/).filter(Boolean);
+      if (rest.length >= 2) {
+        return {
+          root: `\\\\${rest[0]}\\${rest[1]}\\`,
+          rest: rest.slice(2).join('/'),
+          sep: '\\'
+        };
+      }
+    }
+    if (
+      p.length >= 3 &&
+      ((p.charCodeAt(0) >= 65 && p.charCodeAt(0) <= 90) ||
+        (p.charCodeAt(0) >= 97 && p.charCodeAt(0) <= 122)) &&
+      p.charCodeAt(1) === 58 &&
+      isSep(p.charCodeAt(2))
+    ) {
+      return {
+        root: `${p.slice(0, 2)}\\`,
+        rest: p.slice(3),
+        sep: '\\'
+      };
+    }
+    if (p.length > 0 && isSep(p.charCodeAt(0))) {
+      return {
+        root: p[0],
+        rest: p.slice(1),
+        sep: p[0]
+      };
+    }
+    const defaultSep = typeof process !== 'undefined' && process.platform === 'win32' ? '\\' : '/';
+    return { root: '', rest: p, sep: defaultSep };
+  }
+
   function dirname(p) {
-    const idx = p.lastIndexOf('/');
-    if (idx <= 0) return idx === 0 ? '/' : '.';
-    return p.slice(0, idx);
+    if (!p || p.length === 0) return '.';
+    const { root } = splitLoaderRoot(p);
+    let end = -1;
+    let matchedSep = true;
+    for (let i = p.length - 1; i >= root.length; --i) {
+      if (isSep(p.charCodeAt(i))) {
+        if (!matchedSep) {
+          end = i;
+          break;
+        }
+      } else {
+        matchedSep = false;
+      }
+    }
+    if (end === -1) return root || '.';
+    if (end < root.length) return root;
+    return p.slice(0, end);
   }
 
   function resolvePath(baseDir, relative) {
-    if (relative.startsWith('/')) return normalizePath(relative);
-    return normalizePath(baseDir + '/' + relative);
+    if (isAbsolutePath(relative)) return normalizePath(relative);
+    const sep = baseDir.includes('\\') && !baseDir.includes('/') ? '\\' : '/';
+    return normalizePath(baseDir + sep + relative);
   }
 
   function normalizePath(p) {
-    const parts = p.split('/');
+    const { root, rest, sep } = splitLoaderRoot(p);
+    const parts = rest.split(/[\\/]/);
     const res = [];
     for (const part of parts) {
       if (!part || part === '.') continue;
       if (part === '..') {
-        if (res.length > 0) res.pop();
+        if (res.length > 0 && res[res.length - 1] !== '..') {
+          res.pop();
+        } else if (!root) {
+          res.push('..');
+        }
       } else {
         res.push(part);
       }
     }
-    return (p.startsWith('/') ? '/' : '') + res.join('/');
+    return root + res.join(sep);
   }
 
   function resolveFileWithExtensions(base) {

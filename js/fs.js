@@ -1,12 +1,28 @@
 // Built-in node:fs implementation for KodKodJS
 
+function isAbsolutePath(p) {
+  if (p.length === 0) return false;
+  const c0 = p.charCodeAt(0);
+  if (c0 === 47 /* / */ || c0 === 92 /* \ */) return true;
+  if (
+    p.length >= 3 &&
+    ((c0 >= 65 && c0 <= 90) || (c0 >= 97 && c0 <= 122)) &&
+    p.charCodeAt(1) === 58 /* : */
+  ) {
+    const c2 = p.charCodeAt(2);
+    return c2 === 47 || c2 === 92;
+  }
+  return false;
+}
+
 function resolvePath(p) {
   if (typeof p !== 'string') {
     throw new TypeError('The "path" argument must be of type string');
   }
-  if (p.startsWith('/')) return p;
+  if (isAbsolutePath(p)) return p;
   const cwd = typeof process !== 'undefined' ? process.cwd() : '.';
-  return (cwd.endsWith('/') ? cwd : cwd + '/') + p;
+  const sep = typeof process !== 'undefined' && process.platform === 'win32' ? '\\' : '/';
+  return (cwd.endsWith('/') || cwd.endsWith('\\') ? cwd : cwd + sep) + p;
 }
 
 const fs = {
