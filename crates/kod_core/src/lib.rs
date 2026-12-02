@@ -1169,6 +1169,37 @@ mod tests {
     }
 
     #[test]
+    fn runtime_executes_typescript_decorators_with_metadata() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let script = r#"
+            // Minimal Reflect.metadata so `emitDecoratorMetadata` output can be observed.
+            const store = new Map();
+            (Reflect as any).metadata = (k: string, v: unknown) => (t: any, key?: string) => {
+                store.set(k + ':' + (key ?? ''), v);
+            };
+            const log: string[] = [];
+            function Controller(path: string) { return (t: any) => { t.__path = path; log.push('class'); }; }
+            function Get(path: string) { return (t: any, k: string, d: PropertyDescriptor) => { log.push('method:' + k + path); }; }
+            function Inject(token: string) { return (t: any, k: string | undefined, i: number) => { log.push('param:' + i + token); }; }
+            class Service {}
+            @Controller('/cats')
+            class CatsController {
+                constructor(@Inject('svc') public svc: Service, public name: string) {}
+                @Get('/list') list(): string { return 'ok'; }
+            }
+            if ((CatsController as any).__path !== '/cats') throw new Error('class decorator not applied');
+            const order = log.join(',');
+            if (order !== 'method:list/list,param:0svc,class') throw new Error('decorator order: ' + order);
+            const types = store.get('design:paramtypes:') as unknown[];
+            if (!types || types[0] !== Service || types[1] !== String) throw new Error('paramtypes metadata missing');
+        "#;
+        let res = rt
+            .execute_script(script, "test_decorators.ts")
+            .expect("decorated TS script should execute");
+        assert!(matches!(res, JsResult::Other | JsResult::Undefined));
+    }
+
+    #[test]
     fn process_version_matches_cargo_pkg_version() {
         let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
         let expected_ver = env!("CARGO_PKG_VERSION");

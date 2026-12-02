@@ -22,6 +22,39 @@
   };
   globalThis.performance = { now: () => __kod_now() };
 
+  // Helpers used by transpiled TypeScript decorators (`experimentalDecorators` and
+  // `emitDecoratorMetadata`). The transpiler emits `babelHelpers.<name>(...)` calls.
+  if (typeof globalThis.babelHelpers === 'undefined') {
+    Object.defineProperty(globalThis, 'babelHelpers', {
+      value: {
+        decorate(decorators, target, key, desc) {
+          const argc = arguments.length;
+          let r = argc < 3 ? target : desc === null ? (desc = Object.getOwnPropertyDescriptor(target, key)) : desc;
+          if (typeof Reflect === 'object' && typeof Reflect.decorate === 'function') {
+            r = Reflect.decorate(decorators, target, key, desc);
+          } else {
+            for (let i = decorators.length - 1; i >= 0; i--) {
+              const d = decorators[i];
+              if (d) r = (argc < 3 ? d(r) : argc > 3 ? d(target, key, r) : d(target, key)) || r;
+            }
+          }
+          return argc > 3 && r && Object.defineProperty(target, key, r), r;
+        },
+        decorateParam(paramIndex, decorator) {
+          return function (target, key) { decorator(target, key, paramIndex); };
+        },
+        decorateMetadata(metadataKey, metadataValue) {
+          if (typeof Reflect === 'object' && typeof Reflect.metadata === 'function') {
+            return Reflect.metadata(metadataKey, metadataValue);
+          }
+        },
+      },
+      writable: true,
+      configurable: true,
+      enumerable: false,
+    });
+  }
+
   let __timer_counter = 0;
   const __active_timers = new Map();
   globalThis.__kod_active_http_servers = new Map();

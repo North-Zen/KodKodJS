@@ -9,7 +9,10 @@ use oxc_codegen::{Codegen, CodegenOptions};
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
-use oxc_transformer::{JsxOptions, JsxRuntime, TransformOptions, Transformer};
+use oxc_transformer::{
+    DecoratorOptions, HelperLoaderMode, HelperLoaderOptions, JsxOptions, JsxRuntime,
+    TransformOptions, Transformer,
+};
 
 /// Returns `true` if `path` has a TypeScript or TSX file extension
 /// (`.ts`, `.tsx`, `.mts`, `.cts`).
@@ -57,6 +60,19 @@ pub fn transpile_ts_with_map(
         jsx: JsxOptions {
             runtime: JsxRuntime::Classic,
             ..JsxOptions::enable()
+        },
+        // `experimentalDecorators` + `emitDecoratorMetadata` semantics, as used by
+        // decorator-based frameworks. Without this `@decorator` is a syntax error.
+        decorator: DecoratorOptions {
+            legacy: true,
+            emit_decorator_metadata: true,
+            ..DecoratorOptions::default()
+        },
+        // Helpers are read from the global `babelHelpers` object, defined in `js/prelude.js`
+        // (there is no `@oxc-project/runtime` package, and inline helpers are not implemented).
+        helper_loader: HelperLoaderOptions {
+            mode: HelperLoaderMode::External,
+            ..HelperLoaderOptions::default()
         },
         ..Default::default()
     };
