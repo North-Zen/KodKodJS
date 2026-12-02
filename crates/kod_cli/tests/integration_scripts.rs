@@ -142,6 +142,26 @@ fn integration_esm_and_typescript_scripts() {
 }
 
 #[test]
+fn integration_mutant_framework_suite() {
+    // Mutant (decorator-based DI + HTTP framework) exercises TS decorators, metadata,
+    // streams and the HTTP server/client end to end.
+    let root = repo_root();
+    let out = Command::new(kod_bin())
+        .arg("test")
+        .arg(root.join("packages").join("mutant"))
+        .current_dir(&root)
+        .output()
+        .expect("run kod test packages/mutant");
+    assert!(
+        out.status.success(),
+        "mutant suite failed (code {:?}):\nstdout:\n{}\nstderr:\n{}",
+        out.status.code(),
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[test]
 fn integration_napi_official_headers() {
     let root = repo_root();
     let napi_script = root.join("tests").join("napi").join("test_napi.js");
