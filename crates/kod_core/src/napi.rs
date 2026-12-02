@@ -14,13 +14,14 @@ use mozjs::jsval::{
 };
 use mozjs::rooted;
 use mozjs::rust::wrappers2::{
-    Call, Construct, CurrentGlobalOrNull, GetArrayLength, IsArray, JS_ClearPendingException,
-    JS_DeletePropertyById, JS_GetElement, JS_GetPendingException, JS_GetProperty,
-    JS_GetPropertyById, JS_HasInstance, JS_HasProperty, JS_HasPropertyById, JS_IsExceptionPending,
-    JS_NewPlainObject, JS_SetElement, JS_SetPendingException, JS_SetProperty, JS_SetPropertyById,
-    JS_ValueToId, NewArrayObject1, NewFunctionWithReserved, StrictlyEqual,
+    Call, Construct, CurrentGlobalOrNull, GetArrayLength, GetPropertyKeys, IsArray,
+    JS_ClearPendingException, JS_DeletePropertyById, JS_GetElement, JS_GetPendingException,
+    JS_GetProperty, JS_GetPropertyById, JS_HasInstance, JS_HasProperty, JS_HasPropertyById,
+    JS_IdToValue, JS_IsExceptionPending, JS_NewPlainObject, JS_SetElement, JS_SetPendingException,
+    JS_SetProperty, JS_SetPropertyById, JS_ValueToId, NewArrayObject1, NewFunctionWithReserved,
+    StrictlyEqual,
 };
-use mozjs::rust::HandleObject;
+use mozjs::rust::{HandleObject, IdVector};
 use std::cell::{Cell, RefCell, UnsafeCell};
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
@@ -2839,55 +2840,61 @@ pub unsafe extern "C" fn napi_get_property_names(
     if let Err(st) = env_ref.check_pending_exception() {
         return st;
     }
-    let obj_val = match unwrap_val(object) {
-        Some(v) if v.is_object() => v,
+    let obj_ptr = match unwrap_val(object) {
+        Some(v) if v.is_object() => v.to_object(),
         _ => return env_ref.set_error(napi_object_expected, "Expected object"),
     };
     let raw_cx = env_ref.cx;
     let mut cx = env_ref.js_cx();
-    rooted!(in(raw_cx) let global = CurrentGlobalOrNull(&cx));
-    rooted!(in(raw_cx) let mut object_ctor = UndefinedValue());
-    if global.get().is_null()
-        || !JS_GetProperty(
-            &mut cx,
-            global.handle(),
-            c"Object".as_ptr(),
-            object_ctor.handle_mut(),
-        )
-        || !object_ctor.get().is_object()
-    {
-        return env_ref.set_error(napi_generic_failure, "Missing global Object");
-    }
-    rooted!(in(raw_cx) let ctor_obj = object_ctor.get().to_object());
-    rooted!(in(raw_cx) let mut keys_fn = UndefinedValue());
-    if !JS_GetProperty(
-        &mut cx,
-        ctor_obj.handle(),
-        c"keys".as_ptr(),
-        keys_fn.handle_mut(),
-    ) || !keys_fn.get().is_object()
-    {
-        return env_ref.set_error(napi_generic_failure, "Missing Object.keys");
-    }
-    let args_arr = [obj_val];
-    let args = jsapi::HandleValueArray {
-        length_: 1,
-        elements_: args_arr.as_ptr() as *mut JSVal,
-    };
-    rooted!(in(raw_cx) let mut rval = UndefinedValue());
-    if !Call(
-        &mut cx,
-        object_ctor.handle(),
-        keys_fn.handle(),
-        &args,
-        rval.handle_mut(),
-    ) {
+    rooted!(in(raw_cx) let obj_root = obj_ptr);
+    let mut ids = IdVector::new(&mut cx);
+    // Enumerable non-symbol own + prototype property names (matching Node's napi_get_property_names)
+    // without touching user-mutable globalThis.Object.keys.
+    if !GetPropertyKeys(&mut cx, obj_root.handle(), 0, ids.handle_mut()) {
         if JS_IsExceptionPending(&cx) {
             return (*env).set_error(napi_pending_exception, "Exception is pending");
         }
-        return env_ref.set_error(napi_generic_failure, "Object.keys failed");
+        return env_ref.set_error(napi_generic_failure, "Failed to enumerate properties");
     }
-    *result = env_ref.alloc_value(rval.get());
+    let len = ids.len();
+    let arr = NewArrayObject1(&mut cx, len);
+    if arr.is_null() {
+        return env_ref.set_error(
+            napi_generic_failure,
+            "Failed to allocate property names array",
+        );
+    }
+    rooted!(in(raw_cx) let arr_root = arr);
+    for idx in 0..len {
+        let raw_id = ids[idx];
+        rooted!(in(raw_cx) let mut key_val = UndefinedValue());
+        if !JS_IdToValue(&cx, raw_id, key_val.handle_mut()) {
+            if JS_IsExceptionPending(&cx) {
+                return (*env).set_error(napi_pending_exception, "Exception is pending");
+            }
+            return env_ref.set_error(napi_generic_failure, "Failed to convert property key");
+        }
+        if !key_val.get().is_string() {
+            let s = jsapi::ToStringSlow(raw_cx, key_val.handle().into());
+            if s.is_null() {
+                if JS_IsExceptionPending(&cx) {
+                    return (*env).set_error(napi_pending_exception, "Exception is pending");
+                }
+                return env_ref.set_error(napi_generic_failure, "Failed to stringify property key");
+            }
+            key_val.set(mozjs::jsval::StringValue(&*s));
+        }
+        if !JS_SetElement(&mut cx, arr_root.handle(), idx as u32, key_val.handle()) {
+            if JS_IsExceptionPending(&cx) {
+                return (*env).set_error(napi_pending_exception, "Exception is pending");
+            }
+            return env_ref.set_error(
+                napi_generic_failure,
+                "Failed to populate property names array",
+            );
+        }
+    }
+    *result = env_ref.alloc_value(ObjectValue(arr_root.get()));
     env_ref.clear_error()
 }
 
@@ -5353,6 +5360,68 @@ mod tests {
                 napi_ok
             );
             assert_eq!(napi_delete_async_work(env, w), napi_ok);
+        });
+    }
+
+    #[test]
+    fn get_property_names_ignores_overridden_global_object_keys() {
+        run_with_napi_env(|env, cx, global| unsafe {
+            let raw_cx = cx.raw_cx();
+            let script = r#"
+                const proto = { inherited: 1 };
+                const target = Object.create(proto);
+                target[0] = 'zero';
+                target.a = 1;
+                target[Symbol('sym')] = 2;
+                Object.defineProperty(target, 'hidden', { value: 3, enumerable: false });
+                globalThis.__propTarget = target;
+                globalThis.Object = { keys: () => ['tampered'] };
+            "#;
+            rooted!(in(raw_cx) let mut rval = UndefinedValue());
+            let opts = CompileOptionsWrapper::new(cx, CString::new("prop_names.js").unwrap(), 1);
+            assert!(evaluate_script(cx, global, script, rval.handle_mut(), opts).is_ok());
+
+            let mut global_napi: napi_value = ptr::null_mut();
+            assert_eq!(napi_get_global(env, &mut global_napi), napi_ok);
+            let mut target_napi: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_get_named_property(
+                    env,
+                    global_napi,
+                    c"__propTarget".as_ptr(),
+                    &mut target_napi
+                ),
+                napi_ok
+            );
+
+            let mut names_val: napi_value = ptr::null_mut();
+            assert_eq!(
+                napi_get_property_names(env, target_napi, &mut names_val),
+                napi_ok
+            );
+
+            let mut len = 0u32;
+            assert_eq!(napi_get_array_length(env, names_val, &mut len), napi_ok);
+            let mut collected = Vec::new();
+            for i in 0..len {
+                let mut elem: napi_value = ptr::null_mut();
+                assert_eq!(napi_get_element(env, names_val, i, &mut elem), napi_ok);
+                let mut buf = [0u8; 64];
+                let mut written = 0usize;
+                assert_eq!(
+                    napi_get_value_string_utf8(
+                        env,
+                        elem,
+                        buf.as_mut_ptr() as *mut c_char,
+                        buf.len(),
+                        &mut written,
+                    ),
+                    napi_ok
+                );
+                collected.push(String::from_utf8_lossy(&buf[..written]).into_owned());
+            }
+
+            assert_eq!(collected, vec!["0", "a", "inherited"]);
         });
     }
 }
