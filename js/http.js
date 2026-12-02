@@ -478,6 +478,15 @@ class Server extends EventEmitter {
         res.end('Internal Server Error');
       }
     }
+
+    if (data.no_body) {
+      queueMicrotask(() => {
+        if (!req.aborted && !req.complete) {
+          req.complete = true;
+          req.push(null);
+        }
+      });
+    }
   }
 
   _onRequestFinished() {

@@ -25,6 +25,8 @@ pub enum HttpServerEvent {
         remote_addr: Option<String>,
         remote_port: Option<u16>,
         remote_family: Option<String>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_body: bool,
     },
     BodyChunk {
         id: u64,
@@ -110,6 +112,7 @@ pub fn start_listener(port: u16, host: &str) -> Result<u64, String> {
         bound,
         true,
         move |mut socket, addr| {
+            let _ = socket.set_nodelay(true);
             tokio::spawn(async move {
                 handle_connection(runtime_id, server_id, &mut socket, Some(addr)).await;
             });
@@ -145,6 +148,7 @@ pub fn start_https_listener(
         bound,
         true,
         move |tcp_stream, addr| {
+            let _ = tcp_stream.set_nodelay(true);
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
                 match acceptor.accept(tcp_stream).await {
@@ -239,6 +243,7 @@ async fn send_http_error<S: AsyncWriteExt + Unpin>(socket: &mut S, status: u16, 
 }
 
 const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_KEEP_ALIVE_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_CLIENT_RESPONSE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
@@ -279,6 +284,14 @@ async fn handle_connection_with_limit<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     .await;
 }
 
+fn compact_buffer(buf: &mut [u8], len: &mut usize, consumed: usize) {
+    let rem = len.saturating_sub(consumed);
+    if rem > 0 {
+        buf.copy_within(consumed..*len, 0);
+    }
+    *len = rem;
+}
+
 async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     runtime_id: crate::runtime_state::RuntimeId,
     server_id: u64,
@@ -288,313 +301,317 @@ async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     header_timeout: Duration,
 ) {
     let tuner = crate::runtime_state::runtime_tuner(runtime_id);
-    tuner.supervisor.record_request_start();
-    let _guard = RequestGuard(Arc::clone(&tuner));
-
-    // Check load shedder against this runtime's moving-average lag when auto-tuner is enabled
-    if tuner.enabled {
-        let metrics = tuner.supervisor.metrics();
-        if tuner
-            .load_shedder
-            .should_shed(Duration::from_secs_f64(metrics.event_loop_lag_ms / 1000.0))
-        {
-            tuner.supervisor.record_request_shed();
-            let body = "Service Overloaded (KodKodJS Load Shedding)\n";
-            let wire = format!(
-                "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            let _ = socket.write_all(wire.as_bytes()).await;
-            let _ = socket.flush().await;
-            return;
-        }
-    }
-
     let mut buf = vec![0u8; 8192];
-    let mut total_read = 0;
-    let mut header_end = None;
+    let mut buffered_len = 0usize;
 
-    let header_read_res = tokio::time::timeout(header_timeout, async {
-        while total_read < buf.len() {
-            match socket.read(&mut buf[total_read..]).await {
-                Ok(0) => return Ok(false),
-                Ok(n) => {
-                    total_read += n;
-                    if let Some(pos) = find_header_end(&buf[..total_read]) {
-                        header_end = Some(pos);
-                        return Ok(true);
+    for req_index in 0u64.. {
+        let mut header_end = find_header_end(&buf[..buffered_len]);
+        if header_end.is_none() {
+            let idle_timeout = if req_index == 0 || buffered_len > 0 {
+                header_timeout
+            } else {
+                DEFAULT_KEEP_ALIVE_TIMEOUT
+            };
+            let header_read_res = tokio::time::timeout(idle_timeout, async {
+                while buffered_len < buf.len() {
+                    match socket.read(&mut buf[buffered_len..]).await {
+                        Ok(0) => return Ok(false),
+                        Ok(n) => {
+                            buffered_len += n;
+                            if let Some(pos) = find_header_end(&buf[..buffered_len]) {
+                                header_end = Some(pos);
+                                return Ok(true);
+                            }
+                        }
+                        Err(_) => return Ok(false),
                     }
                 }
-                Err(_) => return Ok(false),
-            }
-        }
-        Ok::<bool, ()>(true)
-    })
-    .await;
+                Ok::<bool, ()>(true)
+            })
+            .await;
 
-    match header_read_res {
-        Err(_elapsed) => {
-            send_http_error(socket, 408, "Request Timeout").await;
-            return;
-        }
-        Ok(Ok(false)) => return,
-        Ok(Ok(true)) => {}
-        Ok(Err(_)) => return,
-    }
-
-    let (header_bytes_len, body_start_offset) = match header_end {
-        Some(pair) => pair,
-        None => {
-            if total_read >= buf.len() {
-                send_http_error(socket, 431, "Request Header Fields Too Large").await;
-            }
-            return;
-        }
-    };
-
-    let header_str = match std::str::from_utf8(&buf[..header_bytes_len]) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-
-    let mut lines = header_str.lines();
-    let req_line = match lines.next() {
-        Some(l) => l,
-        None => return,
-    };
-
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_string();
-    let url = parts.next().unwrap_or("/").to_string();
-
-    let mut headers: Vec<(String, String)> = Vec::new();
-    let mut seen_content_length: Option<usize> = None;
-    let mut is_chunked = false;
-
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_lowercase();
-            let val = v.trim().to_string();
-            if key == "content-length" {
-                if seen_content_length.is_some() {
-                    send_http_error(socket, 400, "Bad Request").await;
+            match header_read_res {
+                Err(_elapsed) => {
+                    if buffered_len > 0 || req_index == 0 {
+                        send_http_error(socket, 408, "Request Timeout").await;
+                    } else {
+                        let _ = socket.shutdown().await;
+                    }
                     return;
                 }
-                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
-                    send_http_error(socket, 400, "Bad Request").await;
+                Ok(Ok(false)) => {
+                    let _ = socket.shutdown().await;
                     return;
                 }
-                let Ok(len) = val.parse::<usize>() else {
-                    send_http_error(socket, 413, "Payload Too Large").await;
-                    return;
-                };
-                if len > max_body_bytes {
-                    send_http_error(socket, 413, "Payload Too Large").await;
-                    return;
-                }
-                seen_content_length = Some(len);
-            } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked") {
-                is_chunked = true;
+                Ok(Ok(true)) => {}
+                Ok(Err(_)) => return,
             }
-            headers.push((key, val));
         }
-    }
 
-    if is_chunked && seen_content_length.is_some() {
-        send_http_error(socket, 400, "Bad Request").await;
-        return;
-    }
+        tuner.supervisor.record_request_start();
+        let _guard = RequestGuard(Arc::clone(&tuner));
 
-    let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::SeqCst);
-    let (tx, rx) = oneshot::channel();
-    PENDING_RESPONSES.lock().unwrap().insert(req_id, tx);
-    let abort_notify = std::sync::Arc::new(tokio::sync::Notify::new());
-    PENDING_SOCKETS
-        .lock()
-        .unwrap()
-        .insert(req_id, std::sync::Arc::clone(&abort_notify));
-
-    let remote_addr = peer_addr.map(|a| a.ip().to_string());
-    let remote_port = peer_addr.map(|a| a.port());
-    let remote_family = peer_addr.map(|a| {
-        if a.is_ipv6() {
-            "IPv6".to_string()
-        } else {
-            "IPv4".to_string()
+        // Check load shedder against this runtime's moving-average lag when auto-tuner is enabled
+        if tuner.enabled {
+            let metrics = tuner.supervisor.metrics();
+            if tuner
+                .load_shedder
+                .should_shed(Duration::from_secs_f64(metrics.event_loop_lag_ms / 1000.0))
+            {
+                tuner.supervisor.record_request_shed();
+                let body = "Service Overloaded (KodKodJS Load Shedding)\n";
+                let wire = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(wire.as_bytes()).await;
+                let _ = socket.flush().await;
+                let _ = socket.shutdown().await;
+                return;
+            }
         }
-    });
 
-    INCOMING_REQUESTS.push(
-        runtime_id,
-        HttpServerEvent::Request {
-            id: req_id,
-            server_id,
-            method,
-            url,
-            headers,
-            remote_addr,
-            remote_port,
-            remote_family,
-        },
-    );
+        let (header_bytes_len, body_start_offset) = match header_end {
+            Some(pair) => pair,
+            None => {
+                if buffered_len >= buf.len() {
+                    send_http_error(socket, 431, "Request Header Fields Too Large").await;
+                }
+                return;
+            }
+        };
 
-    let push_body_chunk = |bytes: Vec<u8>| {
-        if bytes.is_empty() {
+        let header_str = match std::str::from_utf8(&buf[..header_bytes_len]) {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+
+        let mut lines = header_str.lines();
+        let req_line = match lines.next() {
+            Some(l) => l,
+            None => return,
+        };
+
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET").to_string();
+        let url = parts.next().unwrap_or("/").to_string();
+        let http_version = parts.next().unwrap_or("HTTP/1.1");
+        let is_http_1_0 = http_version.eq_ignore_ascii_case("HTTP/1.0");
+
+        let mut headers: Vec<(String, String)> = Vec::with_capacity(8);
+        let mut seen_content_length: Option<usize> = None;
+        let mut is_chunked = false;
+        let mut conn_close = false;
+        let mut conn_keep_alive = false;
+
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_lowercase();
+                let val = v.trim().to_string();
+                if key == "content-length" {
+                    if seen_content_length.is_some() {
+                        send_http_error(socket, 400, "Bad Request").await;
+                        return;
+                    }
+                    if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                        send_http_error(socket, 400, "Bad Request").await;
+                        return;
+                    }
+                    let Ok(len) = val.parse::<usize>() else {
+                        send_http_error(socket, 413, "Payload Too Large").await;
+                        return;
+                    };
+                    if len > max_body_bytes {
+                        send_http_error(socket, 413, "Payload Too Large").await;
+                        return;
+                    }
+                    seen_content_length = Some(len);
+                } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                } else if key == "connection" {
+                    let lower_conn = val.to_ascii_lowercase();
+                    if lower_conn.contains("close") {
+                        conn_close = true;
+                    } else if lower_conn.contains("keep-alive") {
+                        conn_keep_alive = true;
+                    }
+                }
+                headers.push((key, val));
+            }
+        }
+
+        if is_chunked && seen_content_length.is_some() {
+            send_http_error(socket, 400, "Bad Request").await;
             return;
         }
-        let chunk_id = store_body_chunk(bytes);
+
+        let client_wants_close = conn_close || (is_http_1_0 && !conn_keep_alive);
+        let content_length = seen_content_length.unwrap_or(0);
+        let empty_body = !is_chunked && content_length == 0;
+
+        let req_id = NEXT_REQ_ID.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = oneshot::channel();
+        PENDING_RESPONSES.lock().unwrap().insert(req_id, tx);
+        let abort_notify = std::sync::Arc::new(tokio::sync::Notify::new());
+        PENDING_SOCKETS
+            .lock()
+            .unwrap()
+            .insert(req_id, std::sync::Arc::clone(&abort_notify));
+
+        let remote_addr = peer_addr.map(|a| a.ip().to_string());
+        let remote_port = peer_addr.map(|a| a.port());
+        let remote_family = peer_addr.map(|a| {
+            if a.is_ipv6() {
+                "IPv6".to_string()
+            } else {
+                "IPv4".to_string()
+            }
+        });
+
         INCOMING_REQUESTS.push(
             runtime_id,
-            HttpServerEvent::BodyChunk {
+            HttpServerEvent::Request {
                 id: req_id,
-                chunk_id,
+                server_id,
+                method,
+                url,
+                headers,
+                remote_addr,
+                remote_port,
+                remote_family,
+                no_body: empty_body,
             },
         );
-    };
 
-    let initial_slice = &buf[body_start_offset..total_read];
-    let mut body_ok = true;
-    if is_chunked {
-        let mut pending_raw = initial_slice.to_vec();
-        let mut total_decoded = 0usize;
-        let stream_res = tokio::time::timeout(DEFAULT_BODY_READ_TIMEOUT, async {
-            loop {
-                // Find chunk-size line CRLF
-                let line_end = loop {
-                    if let Some(pos) = pending_raw.windows(2).position(|w| w == b"\r\n") {
-                        break pos;
-                    }
-                    if pending_raw.len() > 4096 {
+        let push_body_chunk = |bytes: Vec<u8>| {
+            if bytes.is_empty() {
+                return;
+            }
+            let chunk_id = store_body_chunk(bytes);
+            INCOMING_REQUESTS.push(
+                runtime_id,
+                HttpServerEvent::BodyChunk {
+                    id: req_id,
+                    chunk_id,
+                },
+            );
+        };
+
+        let mut body_ok = true;
+        if empty_body {
+            compact_buffer(&mut buf, &mut buffered_len, body_start_offset);
+        } else if is_chunked {
+            let mut pending_raw = buf[body_start_offset..buffered_len].to_vec();
+            buffered_len = 0;
+            let mut total_decoded = 0usize;
+            let stream_res = tokio::time::timeout(DEFAULT_BODY_READ_TIMEOUT, async {
+                loop {
+                    // Find chunk-size line CRLF
+                    let line_end = loop {
+                        if let Some(pos) = pending_raw.windows(2).position(|w| w == b"\r\n") {
+                            break pos;
+                        }
+                        if pending_raw.len() > 4096 {
+                            return Err((400u16, "Bad Request"));
+                        }
+                        let mut tmp = [0u8; 4096];
+                        tokio::select! {
+                            _ = abort_notify.notified() => return Err((0u16, "Aborted")),
+                            res = socket.read(&mut tmp) => match res {
+                                Ok(0) | Err(_) => return Err((400u16, "Bad Request")),
+                                Ok(n) => pending_raw.extend_from_slice(&tmp[..n]),
+                            }
+                        }
+                    };
+                    let size_str = std::str::from_utf8(&pending_raw[..line_end])
+                        .map_err(|_| (400u16, "Bad Request"))?;
+                    let size_hex = size_str.split(';').next().unwrap_or("").trim();
+                    if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
                         return Err((400u16, "Bad Request"));
                     }
-                    let mut tmp = [0u8; 4096];
-                    tokio::select! {
-                        _ = abort_notify.notified() => return Err((0u16, "Aborted")),
-                        res = socket.read(&mut tmp) => match res {
-                            Ok(0) | Err(_) => return Err((400u16, "Bad Request")),
-                            Ok(n) => pending_raw.extend_from_slice(&tmp[..n]),
+                    let chunk_len = usize::from_str_radix(size_hex, 16)
+                        .map_err(|_| (413u16, "Payload Too Large"))?;
+                    let next_total = total_decoded
+                        .checked_add(chunk_len)
+                        .ok_or((413u16, "Payload Too Large"))?;
+                    if next_total > max_body_bytes {
+                        return Err((413u16, "Payload Too Large"));
+                    }
+                    pending_raw.drain(..line_end + 2);
+                    if chunk_len == 0 {
+                        while pending_raw.len() < 2 {
+                            let mut tmp = [0u8; 1024];
+                            tokio::select! {
+                                _ = abort_notify.notified() => return Err((0u16, "Aborted")),
+                                res = socket.read(&mut tmp) => match res {
+                                    Ok(0) => break,
+                                    Ok(n) => pending_raw.extend_from_slice(&tmp[..n]),
+                                    Err(_) => break,
+                                }
+                            }
+                        }
+                        if pending_raw.starts_with(b"\r\n") {
+                            pending_raw.drain(..2);
+                        }
+                        return Ok(());
+                    }
+                    total_decoded = next_total;
+                    let mut rem = chunk_len;
+                    while rem > 0 {
+                        if !pending_raw.is_empty() {
+                            let take = rem.min(pending_raw.len());
+                            let out: Vec<u8> = pending_raw.drain(..take).collect();
+                            push_body_chunk(out);
+                            rem -= take;
+                        } else {
+                            let mut tmp = [0u8; 8192];
+                            tokio::select! {
+                                _ = abort_notify.notified() => return Err((0u16, "Aborted")),
+                                res = socket.read(&mut tmp) => match res {
+                                    Ok(0) | Err(_) => return Err((400u16, "Bad Request")),
+                                    Ok(n) => {
+                                        let take = rem.min(n);
+                                        push_body_chunk(tmp[..take].to_vec());
+                                        if n > take {
+                                            pending_raw.extend_from_slice(&tmp[take..n]);
+                                        }
+                                        rem -= take;
+                                    }
+                                }
+                            }
                         }
                     }
-                };
-                let size_str = std::str::from_utf8(&pending_raw[..line_end])
-                    .map_err(|_| (400u16, "Bad Request"))?;
-                let size_hex = size_str.split(';').next().unwrap_or("").trim();
-                if size_hex.is_empty() || !size_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    return Err((400u16, "Bad Request"));
-                }
-                let chunk_len = usize::from_str_radix(size_hex, 16)
-                    .map_err(|_| (413u16, "Payload Too Large"))?;
-                let next_total = total_decoded
-                    .checked_add(chunk_len)
-                    .ok_or((413u16, "Payload Too Large"))?;
-                if next_total > max_body_bytes {
-                    return Err((413u16, "Payload Too Large"));
-                }
-                pending_raw.drain(..line_end + 2);
-                if chunk_len == 0 {
-                    // Consume trailing CRLF (or trailers ending in CRLFCRLF) if buffered
                     while pending_raw.len() < 2 {
                         let mut tmp = [0u8; 1024];
                         tokio::select! {
                             _ = abort_notify.notified() => return Err((0u16, "Aborted")),
                             res = socket.read(&mut tmp) => match res {
-                                Ok(0) => break,
-                                Ok(n) => pending_raw.extend_from_slice(&tmp[..n]),
-                                Err(_) => break,
-                            }
-                        }
-                    }
-                    return Ok(());
-                }
-                total_decoded = next_total;
-                let mut rem = chunk_len;
-                while rem > 0 {
-                    if !pending_raw.is_empty() {
-                        let take = rem.min(pending_raw.len());
-                        let out: Vec<u8> = pending_raw.drain(..take).collect();
-                        push_body_chunk(out);
-                        rem -= take;
-                    } else {
-                        let mut tmp = [0u8; 8192];
-                        tokio::select! {
-                            _ = abort_notify.notified() => return Err((0u16, "Aborted")),
-                            res = socket.read(&mut tmp) => match res {
                                 Ok(0) | Err(_) => return Err((400u16, "Bad Request")),
-                                Ok(n) => {
-                                    let take = rem.min(n);
-                                    push_body_chunk(tmp[..take].to_vec());
-                                    if n > take {
-                                        pending_raw.extend_from_slice(&tmp[take..n]);
-                                    }
-                                    rem -= take;
-                                }
+                                Ok(n) => pending_raw.extend_from_slice(&tmp[..n]),
                             }
                         }
                     }
-                }
-                while pending_raw.len() < 2 {
-                    let mut tmp = [0u8; 1024];
-                    tokio::select! {
-                        _ = abort_notify.notified() => return Err((0u16, "Aborted")),
-                        res = socket.read(&mut tmp) => match res {
-                            Ok(0) | Err(_) => return Err((400u16, "Bad Request")),
-                            Ok(n) => pending_raw.extend_from_slice(&tmp[..n]),
-                        }
+                    if &pending_raw[..2] != b"\r\n" {
+                        return Err((400u16, "Bad Request"));
                     }
+                    pending_raw.drain(..2);
                 }
-                if &pending_raw[..2] != b"\r\n" {
-                    return Err((400u16, "Bad Request"));
-                }
-                pending_raw.drain(..2);
-            }
-        })
-        .await;
-        match stream_res {
-            Ok(Ok(())) => {}
-            Ok(Err((0, _))) => {
-                body_ok = false;
-            }
-            Ok(Err((code, reason))) => {
-                send_http_error(socket, code, reason).await;
-                body_ok = false;
-            }
-            Err(_) => {
-                send_http_error(socket, 408, "Request Timeout").await;
-                body_ok = false;
-            }
-        }
-    } else {
-        let content_length = seen_content_length.unwrap_or(0);
-        let mut streamed = 0usize;
-        if content_length > 0 && !initial_slice.is_empty() {
-            let take = content_length.min(initial_slice.len());
-            push_body_chunk(initial_slice[..take].to_vec());
-            streamed = take;
-        }
-        if streamed < content_length {
-            let body_read_res = tokio::time::timeout(DEFAULT_BODY_READ_TIMEOUT, async {
-                while streamed < content_length {
-                    let remaining = content_length - streamed;
-                    let mut chunk = [0u8; 8192];
-                    let to_read = remaining.min(chunk.len());
-                    tokio::select! {
-                        _ = abort_notify.notified() => return false,
-                        res = socket.read(&mut chunk[..to_read]) => match res {
-                            Ok(0) | Err(_) => return false,
-                            Ok(n) => {
-                                streamed += n;
-                                push_body_chunk(chunk[..n].to_vec());
-                            }
-                        }
-                    }
-                }
-                true
             })
             .await;
-            match body_read_res {
-                Ok(true) => {}
-                Ok(false) => {
+            match stream_res {
+                Ok(Ok(())) => {
+                    if !pending_raw.is_empty() && pending_raw.len() <= buf.len() {
+                        buffered_len = pending_raw.len();
+                        buf[..buffered_len].copy_from_slice(&pending_raw);
+                    }
+                }
+                Ok(Err((0, _))) => {
+                    body_ok = false;
+                }
+                Ok(Err((code, reason))) => {
+                    send_http_error(socket, code, reason).await;
                     body_ok = false;
                 }
                 Err(_) => {
@@ -602,34 +619,78 @@ async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
                     body_ok = false;
                 }
             }
+        } else {
+            let available = buffered_len.saturating_sub(body_start_offset);
+            let take = content_length.min(available);
+            if take > 0 {
+                push_body_chunk(buf[body_start_offset..body_start_offset + take].to_vec());
+            }
+            compact_buffer(&mut buf, &mut buffered_len, body_start_offset + take);
+            let mut streamed = take;
+            if streamed < content_length {
+                let body_read_res = tokio::time::timeout(DEFAULT_BODY_READ_TIMEOUT, async {
+                    while streamed < content_length {
+                        let remaining = content_length - streamed;
+                        let mut chunk = [0u8; 8192];
+                        let to_read = remaining.min(chunk.len());
+                        tokio::select! {
+                            _ = abort_notify.notified() => return false,
+                            res = socket.read(&mut chunk[..to_read]) => match res {
+                                Ok(0) | Err(_) => return false,
+                                Ok(n) => {
+                                    streamed += n;
+                                    push_body_chunk(chunk[..n].to_vec());
+                                }
+                            }
+                        }
+                    }
+                    true
+                })
+                .await;
+                match body_read_res {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        body_ok = false;
+                    }
+                    Err(_) => {
+                        send_http_error(socket, 408, "Request Timeout").await;
+                        body_ok = false;
+                    }
+                }
+            }
         }
-    }
 
-    if !body_ok {
-        PENDING_RESPONSES.lock().unwrap().remove(&req_id);
+        if !body_ok {
+            PENDING_RESPONSES.lock().unwrap().remove(&req_id);
+            PENDING_SOCKETS.lock().unwrap().remove(&req_id);
+            INCOMING_REQUESTS.push(runtime_id, HttpServerEvent::Aborted { id: req_id });
+            let _ = socket.shutdown().await;
+            return;
+        }
+
+        if !empty_body {
+            INCOMING_REQUESTS.push(runtime_id, HttpServerEvent::BodyEnd { id: req_id });
+        }
+
+        let resp_opt = tokio::select! {
+            _ = abort_notify.notified() => None,
+            res = rx => res.ok(),
+        };
         PENDING_SOCKETS.lock().unwrap().remove(&req_id);
-        INCOMING_REQUESTS.push(runtime_id, HttpServerEvent::Aborted { id: req_id });
-        let _ = socket.shutdown().await;
-        return;
-    }
 
-    INCOMING_REQUESTS.push(runtime_id, HttpServerEvent::BodyEnd { id: req_id });
+        let Some(resp) = resp_opt else {
+            let _ = socket.shutdown().await;
+            return;
+        };
 
-    let resp_opt = tokio::select! {
-        _ = abort_notify.notified() => None,
-        res = rx => res.ok(),
-    };
-    PENDING_SOCKETS.lock().unwrap().remove(&req_id);
-
-    if let Some(resp) = resp_opt {
         let reason = ::http::StatusCode::from_u16(resp.status)
             .ok()
             .and_then(|s| s.canonical_reason())
             .unwrap_or("Unknown");
 
-        let mut wire = format!("HTTP/1.1 {} {}\r\n", resp.status, reason);
         let mut has_content_length = false;
         let mut has_connection = false;
+        let mut server_wants_close = false;
 
         for (k, v) in &resp.headers {
             if !is_valid_http_token(k) || !is_valid_http_header_value(v) {
@@ -638,28 +699,44 @@ async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             }
             if k.eq_ignore_ascii_case("content-length") {
                 has_content_length = true;
-            }
-            if k.eq_ignore_ascii_case("connection") {
+            } else if k.eq_ignore_ascii_case("connection") {
                 has_connection = true;
+                if v.to_ascii_lowercase().contains("close") {
+                    server_wants_close = true;
+                }
             }
-            wire.push_str(&format!("{}: {}\r\n", k, v));
         }
 
-        if !has_content_length {
-            wire.push_str(&format!("Content-Length: {}\r\n", resp.body.len()));
-        }
-        if !has_connection {
-            wire.push_str("Connection: close\r\n");
-        }
-        wire.push_str("\r\n");
+        let server_active = SERVER_SHUTDOWNS.lock().unwrap().contains_key(&server_id);
+        let keep_alive = !client_wants_close && !server_wants_close && server_active;
 
-        let mut out = wire.into_bytes();
-        out.extend_from_slice(&resp.body);
-        let _ = socket.write_all(&out).await;
-        let _ = socket.flush().await;
-        let _ = socket.shutdown().await;
-    } else {
-        let _ = socket.shutdown().await;
+        let mut out = Vec::with_capacity(256 + resp.body.len());
+        {
+            use std::io::Write;
+            let _ = write!(&mut out, "HTTP/1.1 {} {}\r\n", resp.status, reason);
+            for (k, v) in &resp.headers {
+                let _ = write!(&mut out, "{}: {}\r\n", k, v);
+            }
+            if !has_content_length {
+                let _ = write!(&mut out, "Content-Length: {}\r\n", resp.body.len());
+            }
+            if !has_connection {
+                let conn_val = if keep_alive { "keep-alive" } else { "close" };
+                let _ = write!(&mut out, "Connection: {}\r\n", conn_val);
+            }
+            out.extend_from_slice(b"\r\n");
+            out.extend_from_slice(&resp.body);
+        }
+
+        if socket.write_all(&out).await.is_err() || socket.flush().await.is_err() {
+            let _ = socket.shutdown().await;
+            return;
+        }
+
+        if !keep_alive {
+            let _ = socket.shutdown().await;
+            return;
+        }
     }
 }
 
