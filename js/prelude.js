@@ -515,7 +515,9 @@
           for (const ev of workerEvents) {
             const w = globalThis.__active_workers.get(ev.id);
             if (!w) continue;
-            if (ev.type === 'message') {
+            if (ev.type === 'online') {
+              w.emit('online');
+            } else if (ev.type === 'message') {
               let parsed = null;
               try {
                 parsed = JSON.parse(ev.data_json);
@@ -527,8 +529,14 @@
               w.emit('error', new Error(ev.error));
             } else if (ev.type === 'exit') {
               w._exited = true;
+              w._exitCode = ev.code;
               globalThis.__active_workers.delete(ev.id);
               w.emit('exit', ev.code);
+              if (Array.isArray(w._exitResolvers)) {
+                while (w._exitResolvers.length > 0) {
+                  w._exitResolvers.shift()(ev.code);
+                }
+              }
             }
           }
         } catch (e) {

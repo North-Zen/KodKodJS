@@ -866,6 +866,8 @@ impl Runtime {
             rooted!(in(raw_cx) let mut rval = UndefinedValue());
             rooted!(in(raw_cx) let mut esm_eval_promise_root = ptr::null_mut::<jsapi::JSObject>());
 
+            worker::notify_online();
+
             let is_esm = Self::eval_entry_script(
                 cx,
                 global.handle(),
@@ -922,6 +924,10 @@ impl Runtime {
                 1,
             );
             if evaluate_script(cx, global, script, rval.handle_mut(), opts).is_err() {
+                if worker::is_worker_terminated() {
+                    jsapi::JS_ClearPendingException(raw_cx);
+                    return Err(CoreError::ExecutionFailed("Worker terminated".to_string()));
+                }
                 let detail = take_and_format_pending_exception(cx, global)
                     .unwrap_or_else(|| "Runtime prelude evaluation failed".to_string());
                 eprintln!("{}", detail);

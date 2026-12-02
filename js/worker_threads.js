@@ -90,6 +90,8 @@ class Worker extends EventEmitter {
     super();
     this._ref = true;
     this._exited = false;
+    this._exitCode = null;
+    this._exitResolvers = [];
     this._terminated = false;
 
     let script = String(filenameOrCode);
@@ -122,11 +124,16 @@ class Worker extends EventEmitter {
   }
 
   terminate() {
-    if (!this._terminated && !this._exited) {
+    if (this._exited) {
+      return Promise.resolve(this._exitCode ?? 0);
+    }
+    if (!this._terminated) {
       this._terminated = true;
       __kod_worker_terminate(this.threadId);
     }
-    return Promise.resolve(0);
+    return new Promise((resolve) => {
+      this._exitResolvers.push(resolve);
+    });
   }
 
   ref() {

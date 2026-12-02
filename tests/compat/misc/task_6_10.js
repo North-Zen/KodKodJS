@@ -52,9 +52,11 @@ async function main() {
   const termExitCode = await new Promise((resolve) => {
     const w = new Worker('while (true) {}', { eval: true });
     w.on('exit', (code) => resolve(code));
-    setTimeout(() => {
-      w.terminate();
-    }, 30);
+    w.once('online', () => {
+      setTimeout(() => {
+        w.terminate();
+      }, 15);
+    });
   });
   assert.equal(termExitCode, 1);
 

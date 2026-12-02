@@ -10,6 +10,8 @@ use crate::runtime_state::{current_runtime_id, RuntimeId, ScopedEventQueue};
 #[derive(serde::Serialize, Clone, Debug)]
 #[serde(tag = "type")]
 pub enum WorkerEvent {
+    #[serde(rename = "online")]
+    Online { id: u64 },
     #[serde(rename = "message")]
     Message { id: u64, data_json: String },
     #[serde(rename = "error")]
@@ -206,6 +208,16 @@ pub fn post_to_worker(worker_id: u64, msg_json: &str) -> bool {
         crate::runtime_state::notify_runtime(rt_id);
     }
     true
+}
+
+/// Notifies the parent runtime that a worker thread finished runtime init and is entering user code.
+pub fn notify_online() {
+    WORKER_CONTEXT.with(|ctx| {
+        let c = ctx.borrow();
+        if !c.is_main_thread {
+            push_parent_event(c.parent_runtime_id, WorkerEvent::Online { id: c.thread_id });
+        }
+    });
 }
 
 /// Sends a JSON-serialized message from a worker thread to its parent's event queue.
