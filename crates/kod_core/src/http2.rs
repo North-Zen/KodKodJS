@@ -7,15 +7,14 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use bytes::Bytes;
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-use crate::http::{bind_reuseport_listener, get_runtime};
+use crate::http::get_runtime;
 use crate::tls::{build_client_config_alpn, build_server_config_alpn, parse_server_name};
 
 #[derive(serde::Serialize, Clone, Debug)]
@@ -281,16 +280,6 @@ pub fn start_server(
     cert_pem: &str,
     key_pem: &str,
 ) -> Result<(u64, u16), String> {
-    let bind_host = if host.is_empty() || host == "localhost" {
-        "127.0.0.1"
-    } else {
-        host
-    };
-    let addr_str = format!("{}:{}", bind_host, port);
-    let socket_addr: SocketAddr = addr_str
-        .parse()
-        .map_err(|e| format!("Invalid address {}: {}", addr_str, e))?;
-
     let is_secure = !cert_pem.trim().is_empty() && !key_pem.trim().is_empty();
     let tls_acceptor = if is_secure {
         let cfg = build_server_config_alpn(
@@ -303,62 +292,36 @@ pub fn start_server(
         None
     };
 
-    let std_listener = bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
-    let actual_port = std_listener.local_addr().map(|a| a.port()).unwrap_or(port);
-
     let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::SeqCst);
+    let bound = crate::net_common::prepare_tcp_server(port, host, server_id, &H2_SERVER_SHUTDOWNS)?;
+    let actual_port = bound.bound_addr.port();
     ACTIVE_H2_SERVERS.fetch_add(1, Ordering::SeqCst);
 
-    let (shutdown_tx, mut shutdown_rx) = broadcast::channel(1);
-    H2_SERVER_SHUTDOWNS
-        .lock()
-        .unwrap()
-        .insert(server_id, shutdown_tx);
-
-    get_runtime().spawn(async move {
-        let listener = match TcpListener::from_std(std_listener) {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!("h2 TcpListener::from_std error: {}", e);
-                ACTIVE_H2_SERVERS.fetch_sub(1, Ordering::SeqCst);
-                return;
-            }
-        };
-
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.recv() => {
-                    break;
-                }
-                accept_res = listener.accept() => {
-                    match accept_res {
-                        Ok((stream, _peer)) => {
-                            let _ = stream.set_nodelay(true);
-                            if let Some(ref acceptor) = tls_acceptor {
-                                let acceptor = acceptor.clone();
-                                tokio::spawn(async move {
-                                    match acceptor.accept(stream).await {
-                                        Ok(tls_stream) => {
-                                            handle_h2_server_conn(tls_stream, server_id, true).await;
-                                        }
-                                        Err(e) => {
-                                            tracing::debug!("h2 TLS accept error: {}", e);
-                                        }
-                                    }
-                                });
-                            } else {
-                                tokio::spawn(handle_h2_server_conn(stream, server_id, false));
-                            }
+    crate::net_common::spawn_tcp_accept_loop(
+        get_runtime(),
+        "h2",
+        bound,
+        true,
+        move |stream, _peer| {
+            let _ = stream.set_nodelay(true);
+            if let Some(ref acceptor) = tls_acceptor {
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    match acceptor.accept(stream).await {
+                        Ok(tls_stream) => {
+                            handle_h2_server_conn(tls_stream, server_id, true).await;
                         }
                         Err(e) => {
-                            tracing::debug!("h2 listener accept error: {}", e);
-                            break;
+                            tracing::debug!("h2 TLS accept error: {}", e);
                         }
                     }
-                }
+                });
+            } else {
+                tokio::spawn(handle_h2_server_conn(stream, server_id, false));
             }
-        }
-    });
+        },
+        || {},
+    );
 
     Ok((server_id, actual_port))
 }
@@ -397,8 +360,7 @@ pub fn send_response(
 }
 
 pub fn close_server(server_id: u64) -> bool {
-    if let Some(tx) = H2_SERVER_SHUTDOWNS.lock().unwrap().remove(&server_id) {
-        let _ = tx.send(());
+    if crate::net_common::shutdown_server(&H2_SERVER_SHUTDOWNS, server_id) {
         ACTIVE_H2_SERVERS.fetch_sub(1, Ordering::SeqCst);
         true
     } else {

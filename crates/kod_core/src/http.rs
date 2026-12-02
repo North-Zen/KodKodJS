@@ -4,64 +4,15 @@
 //! response dispatching for `node:http`, and outbound client HTTP requests (`fetch`).
 
 use kod_tuner::{ConcurrencySupervisor, HeapGovernor, LoadShedder};
-use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 
-pub fn bind_reuseport_listener(addr: SocketAddr) -> std::io::Result<std::net::TcpListener> {
-    let domain = if addr.is_ipv6() {
-        Domain::IPV6
-    } else {
-        Domain::IPV4
-    };
-    let socket = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
-    #[cfg(unix)]
-    {
-        socket.set_reuse_address(true)?;
-        let _ = socket.set_reuse_port(true);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawSocket;
-        const SOL_SOCKET: i32 = 0xffff;
-        const SO_EXCLUSIVEADDRUSE: i32 = !0x0004;
-        #[link(name = "ws2_32")]
-        extern "system" {
-            fn setsockopt(
-                s: usize,
-                level: i32,
-                optname: i32,
-                optval: *const std::ffi::c_char,
-                optlen: i32,
-            ) -> i32;
-        }
-        let val: i32 = 1;
-        // SAFETY: `socket.as_raw_socket()` is a live WinSock2 SOCKET owned by `socket`,
-        // and `val` points to a valid initialized 4-byte `i32` for the duration of the call.
-        let rc = unsafe {
-            setsockopt(
-                socket.as_raw_socket() as usize,
-                SOL_SOCKET,
-                SO_EXCLUSIVEADDRUSE,
-                (&val as *const i32).cast::<std::ffi::c_char>(),
-                std::mem::size_of::<i32>() as i32,
-            )
-        };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-    }
-    socket.set_nonblocking(true)?;
-    socket.bind(&socket2::SockAddr::from(addr))?;
-    socket.listen(1024)?;
-    Ok(socket.into())
-}
+pub use crate::net_common::bind_reuseport_listener;
 
 #[derive(serde::Serialize, Clone, Debug)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -157,59 +108,26 @@ pub fn get_runtime() -> &'static tokio::runtime::Runtime {
 }
 
 pub fn start_listener(port: u16, host: &str) -> Result<u64, String> {
-    let bind_host = if host.is_empty() || host == "localhost" {
-        "127.0.0.1"
-    } else {
-        host
-    };
-    let addr_str = format!("{}:{}", bind_host, port);
-    let socket_addr: SocketAddr = addr_str
-        .parse()
-        .map_err(|e| format!("Invalid address {}: {}", addr_str, e))?;
-
-    let std_listener = bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
-    let bound_addr = std_listener.local_addr().map_err(|e| e.to_string())?;
-
     let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::SeqCst);
+    let bound = crate::net_common::prepare_tcp_server(port, host, server_id, &SERVER_SHUTDOWNS)?;
     ACTIVE_SERVERS.fetch_add(1, Ordering::SeqCst);
-    SERVER_ADDRS.lock().unwrap().insert(server_id, bound_addr);
-
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel(1);
-    SERVER_SHUTDOWNS
+    SERVER_ADDRS
         .lock()
         .unwrap()
-        .insert(server_id, shutdown_tx);
+        .insert(server_id, bound.bound_addr);
 
-    get_runtime().spawn(async move {
-        let listener = match TcpListener::from_std(std_listener) {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!("Failed to convert std listener to tokio: {}", e);
-                return;
-            }
-        };
-
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.recv() => {
-                    break;
-                }
-                res = listener.accept() => {
-                    match res {
-                        Ok((mut socket, addr)) => {
-                            tokio::spawn(async move {
-                                handle_connection(server_id, &mut socket, Some(addr)).await;
-                            });
-                        }
-                        Err(e) => {
-                            tracing::error!("HTTP listener accept error: {}", e);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    });
+    crate::net_common::spawn_tcp_accept_loop(
+        get_runtime(),
+        "HTTP",
+        bound,
+        true,
+        move |mut socket, addr| {
+            tokio::spawn(async move {
+                handle_connection(server_id, &mut socket, Some(addr)).await;
+            });
+        },
+        || {},
+    );
 
     Ok(server_id)
 }
@@ -223,68 +141,34 @@ pub fn start_https_listener(
     let server_config = crate::tls::build_server_config(cert_pem, key_pem)?;
     let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
 
-    let bind_host = if host.is_empty() || host == "localhost" {
-        "127.0.0.1"
-    } else {
-        host
-    };
-    let addr_str = format!("{}:{}", bind_host, port);
-    let socket_addr: SocketAddr = addr_str
-        .parse()
-        .map_err(|e| format!("Invalid address {}: {}", addr_str, e))?;
-
-    let std_listener = bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
-    let bound_addr = std_listener.local_addr().map_err(|e| e.to_string())?;
-
     let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::SeqCst);
+    let bound = crate::net_common::prepare_tcp_server(port, host, server_id, &SERVER_SHUTDOWNS)?;
     ACTIVE_SERVERS.fetch_add(1, Ordering::SeqCst);
-    SERVER_ADDRS.lock().unwrap().insert(server_id, bound_addr);
-
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel(1);
-    SERVER_SHUTDOWNS
+    SERVER_ADDRS
         .lock()
         .unwrap()
-        .insert(server_id, shutdown_tx);
+        .insert(server_id, bound.bound_addr);
 
-    get_runtime().spawn(async move {
-        let listener = match TcpListener::from_std(std_listener) {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!("Failed to convert std listener to tokio: {}", e);
-                return;
-            }
-        };
-
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.recv() => {
-                    break;
-                }
-                res = listener.accept() => {
-                    match res {
-                        Ok((tcp_stream, addr)) => {
-                            let acceptor = acceptor.clone();
-                            tokio::spawn(async move {
-                                match acceptor.accept(tcp_stream).await {
-                                    Ok(mut tls_stream) => {
-                                        handle_connection(server_id, &mut tls_stream, Some(addr))
-                                            .await;
-                                    }
-                                    Err(e) => {
-                                        tracing::debug!("HTTPS handshake failed: {}", e);
-                                    }
-                                }
-                            });
-                        }
-                        Err(e) => {
-                            tracing::error!("HTTPS listener accept error: {}", e);
-                            break;
-                        }
+    crate::net_common::spawn_tcp_accept_loop(
+        get_runtime(),
+        "HTTPS",
+        bound,
+        true,
+        move |tcp_stream, addr| {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                match acceptor.accept(tcp_stream).await {
+                    Ok(mut tls_stream) => {
+                        handle_connection(server_id, &mut tls_stream, Some(addr)).await;
+                    }
+                    Err(e) => {
+                        tracing::debug!("HTTPS handshake failed: {}", e);
                     }
                 }
-            }
-        }
-    });
+            });
+        },
+        || {},
+    );
 
     Ok(server_id)
 }
@@ -846,8 +730,7 @@ pub fn get_server_addr(server_id: u64) -> Option<SocketAddr> {
 
 pub fn stop_server(server_id: u64) {
     SERVER_ADDRS.lock().unwrap().remove(&server_id);
-    if let Some(tx) = SERVER_SHUTDOWNS.lock().unwrap().remove(&server_id) {
-        let _ = tx.send(());
+    if crate::net_common::shutdown_server(&SERVER_SHUTDOWNS, server_id) {
         ACTIVE_SERVERS.fetch_sub(1, Ordering::SeqCst);
     }
 }

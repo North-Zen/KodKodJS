@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 pub(crate) const SOCKET_HIGH_WATER_MARK_BYTES: usize = 16 * 1024;
@@ -154,66 +154,31 @@ pub fn has_active_net_work() -> bool {
 }
 
 pub fn start_net_server(port: u16, host: &str) -> Result<u64, String> {
-    let bind_host = if host.is_empty() || host == "localhost" {
-        "127.0.0.1"
-    } else {
-        host
-    };
-    let addr_str = format!("{}:{}", bind_host, port);
-    let socket_addr: std::net::SocketAddr = addr_str
-        .parse()
-        .map_err(|e| format!("Invalid address {}: {}", addr_str, e))?;
-    let std_listener =
-        crate::http::bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
-
     let server_id = NEXT_NET_SERVER_ID.fetch_add(1, Ordering::SeqCst);
+    let bound =
+        crate::net_common::prepare_tcp_server(port, host, server_id, &NET_SERVER_SHUTDOWNS)?;
     ACTIVE_NET_SERVERS.fetch_add(1, Ordering::SeqCst);
 
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel(1);
-    NET_SERVER_SHUTDOWNS
-        .lock()
-        .unwrap()
-        .insert(server_id, shutdown_tx);
+    crate::net_common::spawn_tcp_accept_loop(
+        crate::http::get_runtime(),
+        "Net",
+        bound,
+        true,
+        move |socket, peer_addr| {
+            let socket_id = NEXT_SOCKET_ID.fetch_add(1, Ordering::SeqCst);
+            ACTIVE_NET_SOCKETS.fetch_add(1, Ordering::SeqCst);
 
-    let rt = crate::http::get_runtime();
-    rt.spawn(async move {
-        let listener = match TcpListener::from_std(std_listener) {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!("Failed to convert std listener to tokio: {}", e);
-                return;
-            }
-        };
+            push_event(NetEvent::Connection {
+                server_id,
+                socket_id,
+                remote_addr: peer_addr.ip().to_string(),
+                remote_port: peer_addr.port(),
+            });
 
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.recv() => {
-                    break;
-                }
-                res = listener.accept() => {
-                    match res {
-                        Ok((socket, peer_addr)) => {
-                            let socket_id = NEXT_SOCKET_ID.fetch_add(1, Ordering::SeqCst);
-                            ACTIVE_NET_SOCKETS.fetch_add(1, Ordering::SeqCst);
-
-                            push_event(NetEvent::Connection {
-                                server_id,
-                                socket_id,
-                                remote_addr: peer_addr.ip().to_string(),
-                                remote_port: peer_addr.port(),
-                            });
-
-                            spawn_socket_handlers(socket_id, socket);
-                        }
-                        Err(e) => {
-                            tracing::error!("Net listener accept error: {}", e);
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-    });
+            spawn_socket_handlers(socket_id, socket);
+        },
+        || {},
+    );
 
     Ok(server_id)
 }
@@ -306,8 +271,7 @@ pub fn close_net_socket(socket_id: u64) {
 }
 
 pub fn close_net_server(server_id: u64) {
-    if let Some(tx) = NET_SERVER_SHUTDOWNS.lock().unwrap().remove(&server_id) {
-        let _ = tx.send(());
+    if crate::net_common::shutdown_server(&NET_SERVER_SHUTDOWNS, server_id) {
         ACTIVE_NET_SERVERS.fetch_sub(1, Ordering::SeqCst);
     }
 }
@@ -315,6 +279,7 @@ pub fn close_net_server(server_id: u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
 
     #[test]
     fn write_net_socket_queues_all_data_and_reports_backpressure_and_drain() {

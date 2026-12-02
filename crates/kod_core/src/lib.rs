@@ -45,6 +45,7 @@ pub mod http;
 pub mod http2;
 pub mod napi;
 pub mod net;
+pub(crate) mod net_common;
 pub mod pkg;
 pub mod resolver;
 pub mod sqlite;

@@ -8,7 +8,7 @@ use std::io::BufReader;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once};
 use tokio::io::AsyncReadExt;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 static CRYPTO_INIT: Once = Once::new();
@@ -235,76 +235,41 @@ pub fn start_tls_server(
     let server_config = build_server_config(cert_pem, key_pem)?;
     let acceptor = TlsAcceptor::from(server_config);
 
-    let bind_host = if host.is_empty() || host == "localhost" {
-        "127.0.0.1"
-    } else {
-        host
-    };
-    let addr_str = format!("{}:{}", bind_host, port);
-    let socket_addr: std::net::SocketAddr = addr_str
-        .parse()
-        .map_err(|e| format!("Invalid address {}: {}", addr_str, e))?;
-    let std_listener =
-        crate::http::bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
-
     let server_id = NEXT_TLS_SERVER_ID.fetch_add(1, Ordering::SeqCst);
+    let bound =
+        crate::net_common::prepare_tcp_server(port, host, server_id, &TLS_SERVER_SHUTDOWNS)?;
     ACTIVE_TLS_SERVERS.fetch_add(1, Ordering::SeqCst);
 
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel(1);
-    TLS_SERVER_SHUTDOWNS
-        .lock()
-        .unwrap()
-        .insert(server_id, shutdown_tx);
+    crate::net_common::spawn_tcp_accept_loop(
+        crate::http::get_runtime(),
+        "TLS",
+        bound,
+        true,
+        move |tcp_stream, peer_addr| {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                match acceptor.accept(tcp_stream).await {
+                    Ok(tls_stream) => {
+                        let socket_id = NEXT_TLS_SOCKET_ID.fetch_add(1, Ordering::SeqCst);
+                        ACTIVE_TLS_SOCKETS.fetch_add(1, Ordering::SeqCst);
 
-    let rt = crate::http::get_runtime();
-    rt.spawn(async move {
-        let listener = match TcpListener::from_std(std_listener) {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!("Failed to convert std listener to tokio: {}", e);
-                return;
-            }
-        };
+                        push_event(TlsEvent::SecureConnection {
+                            server_id,
+                            socket_id,
+                            remote_addr: peer_addr.ip().to_string(),
+                            remote_port: peer_addr.port(),
+                        });
 
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.recv() => {
-                    break;
-                }
-                res = listener.accept() => {
-                    match res {
-                        Ok((tcp_stream, peer_addr)) => {
-                            let acceptor = acceptor.clone();
-                            tokio::spawn(async move {
-                                match acceptor.accept(tcp_stream).await {
-                                    Ok(tls_stream) => {
-                                        let socket_id = NEXT_TLS_SOCKET_ID.fetch_add(1, Ordering::SeqCst);
-                                        ACTIVE_TLS_SOCKETS.fetch_add(1, Ordering::SeqCst);
-
-                                        push_event(TlsEvent::SecureConnection {
-                                            server_id,
-                                            socket_id,
-                                            remote_addr: peer_addr.ip().to_string(),
-                                            remote_port: peer_addr.port(),
-                                        });
-
-                                        spawn_tls_socket_handlers(socket_id, tls_stream);
-                                    }
-                                    Err(e) => {
-                                        tracing::debug!("TLS server handshake failed: {}", e);
-                                    }
-                                }
-                            });
-                        }
-                        Err(e) => {
-                            tracing::error!("TLS listener accept error: {}", e);
-                            break;
-                        }
+                        spawn_tls_socket_handlers(socket_id, tls_stream);
+                    }
+                    Err(e) => {
+                        tracing::debug!("TLS server handshake failed: {}", e);
                     }
                 }
-            }
-        }
-    });
+            });
+        },
+        || {},
+    );
 
     Ok(server_id)
 }
@@ -451,8 +416,7 @@ pub fn close_tls_socket(socket_id: u64) {
 }
 
 pub fn close_tls_server(server_id: u64) {
-    if let Some(tx) = TLS_SERVER_SHUTDOWNS.lock().unwrap().remove(&server_id) {
-        let _ = tx.send(());
+    if crate::net_common::shutdown_server(&TLS_SERVER_SHUTDOWNS, server_id) {
         ACTIVE_TLS_SERVERS.fetch_sub(1, Ordering::SeqCst);
     }
 }

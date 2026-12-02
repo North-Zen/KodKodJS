@@ -4,7 +4,6 @@ use futures_util::{SinkExt, StreamExt};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
-use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -234,80 +233,48 @@ pub fn ws_close(id: u64, code: Option<u16>, reason: &str) {
 }
 
 pub fn ws_server_start(port: u16, host: &str) -> Result<(u64, u16), String> {
-    let bind_host = if host.is_empty() || host == "localhost" {
-        "127.0.0.1"
-    } else {
-        host
-    };
-    let addr_str = format!("{}:{}", bind_host, port);
-    let socket_addr: std::net::SocketAddr = addr_str
-        .parse()
-        .map_err(|e| format!("Invalid address {}: {}", addr_str, e))?;
-    let std_listener =
-        crate::http::bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
-    let bound_port = std_listener.local_addr().map_err(|e| e.to_string())?.port();
-
     let server_id = NEXT_WS_SERVER_ID.fetch_add(1, Ordering::SeqCst);
+    let bound = crate::net_common::prepare_tcp_server(port, host, server_id, &WS_SERVER_SHUTDOWNS)?;
+    let bound_port = bound.bound_addr.port();
     ACTIVE_WS_SERVERS.fetch_add(1, Ordering::SeqCst);
 
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::broadcast::channel(1);
-    WS_SERVER_SHUTDOWNS
-        .lock()
-        .unwrap()
-        .insert(server_id, shutdown_tx);
+    crate::net_common::spawn_tcp_accept_loop(
+        crate::http::get_runtime(),
+        "WS",
+        bound,
+        false,
+        move |stream, peer_addr| {
+            let socket_id = NEXT_WS_ID.fetch_add(1, Ordering::SeqCst);
+            ACTIVE_WS_SOCKETS.fetch_add(1, Ordering::SeqCst);
+            let (tx, rx) = mpsc::channel::<WsOutgoing>(256);
+            WS_WRITERS.lock().unwrap().insert(socket_id, tx.clone());
 
-    let rt = crate::http::get_runtime();
-    rt.spawn(async move {
-        let listener = match TcpListener::from_std(std_listener) {
-            Ok(l) => l,
-            Err(e) => {
-                tracing::error!("Failed to convert WS std listener to tokio: {}", e);
-                ACTIVE_WS_SERVERS.fetch_sub(1, Ordering::SeqCst);
-                return;
-            }
-        };
-
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.recv() => {
-                    break;
-                }
-                res = listener.accept() => {
-                    if let Ok((stream, peer_addr)) = res {
-                        let socket_id = NEXT_WS_ID.fetch_add(1, Ordering::SeqCst);
-                        ACTIVE_WS_SOCKETS.fetch_add(1, Ordering::SeqCst);
-                        let (tx, rx) = mpsc::channel::<WsOutgoing>(256);
-                        WS_WRITERS.lock().unwrap().insert(socket_id, tx.clone());
-
-                        tokio::spawn(async move {
-                            match tokio_tungstenite::accept_async(stream).await {
-                                Ok(ws_stream) => {
-                                    push_event(WsEvent::ServerConnection {
-                                        server_id,
-                                        socket_id,
-                                        remote_addr: peer_addr.to_string(),
-                                    });
-                                    run_ws_stream(socket_id, ws_stream, tx, rx).await;
-                                }
-                                Err(e) => {
-                                    WS_WRITERS.lock().unwrap().remove(&socket_id);
-                                    ACTIVE_WS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
-                                    tracing::warn!("WebSocket handshake failed: {}", e);
-                                }
-                            }
+            tokio::spawn(async move {
+                match tokio_tungstenite::accept_async(stream).await {
+                    Ok(ws_stream) => {
+                        push_event(WsEvent::ServerConnection {
+                            server_id,
+                            socket_id,
+                            remote_addr: peer_addr.to_string(),
                         });
+                        run_ws_stream(socket_id, ws_stream, tx, rx).await;
+                    }
+                    Err(e) => {
+                        WS_WRITERS.lock().unwrap().remove(&socket_id);
+                        ACTIVE_WS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
+                        tracing::warn!("WebSocket handshake failed: {}", e);
                     }
                 }
-            }
-        }
-        ACTIVE_WS_SERVERS.fetch_sub(1, Ordering::SeqCst);
-    });
+            });
+        },
+        || {
+            ACTIVE_WS_SERVERS.fetch_sub(1, Ordering::SeqCst);
+        },
+    );
 
     Ok((server_id, bound_port))
 }
 
 pub fn ws_server_close(server_id: u64) {
-    if let Some(tx) = WS_SERVER_SHUTDOWNS.lock().unwrap().remove(&server_id) {
-        let _ = tx.send(());
-    }
+    let _ = crate::net_common::shutdown_server(&WS_SERVER_SHUTDOWNS, server_id);
 }
