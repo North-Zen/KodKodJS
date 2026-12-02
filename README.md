@@ -64,7 +64,7 @@ EOF
 - **Web APIs:** `fetch`, `Headers`/`Request`/`Response`, `AbortController`, `FormData`, `Blob`/`File`, WHATWG Streams, and a `crypto.subtle` subset.
 - **Built-in tooling:** `kod test`, `kod build` (bundler), `kod install` / `kod add` (package manager), and embedded SQLite.
 - **Concurrency:** multi-worker clustering with `SO_REUSEPORT` (`--workers [N|auto]`), `worker_threads`, and event-loop-lag load shedding.
-- **Tuning:** `--workers [N|auto]` sets the number of worker processes (default: one), `--tune on|off` toggles the self-tuning controller (default `on`), and `--stats` prints live tuning metrics. With tuning on, the detected cgroup memory limit (minus headroom) is applied to the GC heap, Tokio worker threads are sized from the available CPUs or cgroup quota, and HTTP/1 requests are shed with a 503 when event-loop scheduling delay stays high. Pool sizes are chosen at startup, not resized at runtime.
+- **Tuning:** `--workers [N|auto]` sets the number of worker processes (default: one), `--tune on|off` toggles the self-tuning controller (default `on`), and `--stats` prints live tuning metrics. With tuning on, the detected cgroup memory limit (minus headroom) is applied to the GC heap, garbage collection is triggered earlier by malloc-backed memory (`KOD_GC_MALLOC_THRESHOLD_MB` overrides the 4 MiB default), Tokio worker threads are sized from the available CPUs or cgroup quota, and HTTP/1 requests are shed with a 503 when event-loop scheduling delay stays high. Pool sizes are chosen at startup, not resized at runtime.
 - **Native extensions:** Node-API (`.node`) addon loading through `process.dlopen`.
 
 ---
