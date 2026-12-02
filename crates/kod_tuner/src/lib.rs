@@ -56,4 +56,53 @@ mod tests {
 
         let _gov = HeapGovernor::detect();
     }
+
+    #[test]
+    fn heap_governor_detects_cgroup_limits_and_resolves_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "kod_tuner_cgroup_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp cgroup dir");
+        let v2 = dir.join("memory.max");
+        let v1 = dir.join("memory.limit_in_bytes");
+
+        // cgroup v2 explicit limit wins and reserves 25% headroom
+        std::fs::write(&v2, "536870912\n").expect("write v2 limit");
+        std::fs::write(&v1, "1073741824\n").expect("write v1 limit");
+        let gov_v2 = HeapGovernor::detect_from_paths(&v2, &v1);
+        assert_eq!(gov_v2.container_limit_bytes, Some(536_870_912));
+        assert_eq!(gov_v2.recommended_max_old_space(), 402_653_184);
+        assert_eq!(
+            gov_v2.effective_max_heap_bytes(None, true),
+            Some(402_653_184)
+        );
+        assert_eq!(gov_v2.effective_max_heap_bytes(None, false), None);
+
+        // cgroup v2 "max" falls back to v1 limit
+        std::fs::write(&v2, "max\n").expect("write v2 max");
+        let gov_v1 = HeapGovernor::detect_from_paths(&v2, &v1);
+        assert_eq!(gov_v1.container_limit_bytes, Some(1_073_741_824));
+        assert_eq!(gov_v1.recommended_max_old_space(), 805_306_368);
+
+        // Explicit override wins over both cgroup limit and tuner=false, clamped to [1 MiB, u32::MAX]
+        assert_eq!(
+            gov_v1.effective_max_heap_bytes(Some(64 * 1024 * 1024), false),
+            Some(64 * 1024 * 1024)
+        );
+        assert_eq!(
+            gov_v1.effective_max_heap_bytes(Some(1024), true),
+            Some(1024 * 1024)
+        );
+        assert_eq!(
+            gov_v1.effective_max_heap_bytes(Some(usize::MAX), true),
+            Some(u32::MAX)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

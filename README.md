@@ -16,7 +16,7 @@ KodKodJS is an **experimental, pre-1.0** JavaScript runtime. It is not a drop-in
 - **Compatibility**: Implements a partial subset of Node.js built-in APIs (`node:*`) and an experimental subset of Node-API (N-API).
 - **Concurrency & Scheduling** (experimental):
   - Multi-worker distribution (`SO_REUSEPORT` / IOCP).
-  - cgroup v1/v2 memory detection (reported via `--stats`; not yet applied as a heap limit).
+  - cgroup v1/v2 memory detection applied to SpiderMonkey GC heap limit (`JSGC_MAX_BYTES`) and reported via `--stats`.
   - Event loop lag measurement and HTTP/1 load shedding.
   - Adaptive pool sizing is not implemented yet.
 - **Binary**: Standalone executable `kod` (`kod <file.js>`).
@@ -148,7 +148,7 @@ Status legend: `stable` = backed by passing differential tests against Node.js; 
 | `node:assert` | `stub` | `deepStrictEqual` currently uses `JSON.stringify` (unreliable for Map/Set/NaN/prototypes) |
 | N-API (`process.dlopen`) | `partial` | Core N-API v8 surface (90 functions) hardened with GC finalizers, weak refs, out-of-line views, per-TSFN queues, and bounded async pool; 56 Node v24 functions not yet implemented (see [Node-API Coverage](#node-api-n-api-coverage)) |
 | Package manager (`kod install` / `add`) | `experimental` | Integrity verification (`shasum`/`sha512`) and conflict resolution incomplete |
-| Auto-tuner (`kod_tuner`) | `stub` | Currently telemetry-only (`--stats`); heap limit and adaptive pool resizing not yet applied |
+| Auto-tuner (`kod_tuner`) | `experimental` | cgroup/config heap limit applied (`JSGC_MAX_BYTES`) and telemetry reported (`--stats`); adaptive pool resizing not yet applied |
 | Windows support | `experimental` | Path handling, `.cmd` spawning, and socket options need hardening |
 
 ### Node-API (N-API) Coverage

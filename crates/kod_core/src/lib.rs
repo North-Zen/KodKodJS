@@ -18,7 +18,8 @@ use mozjs::realm::AutoRealm;
 use mozjs::rooted;
 use mozjs::rust::wrappers2::{
     Call, HasAnyMicroTasks, JS_DequeueNextMicroTask, JS_GetPendingException, JS_IsExceptionPending,
-    JobQueueIsEmpty, NewFunctionWithReserved, RunJSMicroTask, RunJobs, SetJobQueue, ToStringSlow,
+    JS_SetGCParameter, JobQueueIsEmpty, NewFunctionWithReserved, RunJSMicroTask, RunJobs,
+    SetJobQueue, ToStringSlow,
 };
 use mozjs::rust::{
     evaluate_script, CompileOptionsWrapper, JSEngine, RealmOptions, Runtime as MozRuntime,
@@ -705,7 +706,24 @@ impl Runtime {
         tracing::debug!("Initializing SpiderMonkey JSEngine");
         let engine = get_shared_engine()?;
 
-        let moz_runtime = MozRuntime::new(engine.0.handle());
+        let mut moz_runtime = MozRuntime::new(engine.0.handle());
+        let effective_heap_limit = kod_tuner::HeapGovernor::detect()
+            .effective_max_heap_bytes(config.max_heap_bytes, config.enable_tuner);
+        if let Some(limit_bytes) = effective_heap_limit {
+            unsafe {
+                JS_SetGCParameter(
+                    moz_runtime.cx(),
+                    jsapi::JSGCParamKey::JSGC_MAX_BYTES,
+                    limit_bytes,
+                );
+            }
+            tracing::debug!(
+                max_heap_bytes = limit_bytes,
+                configured_max_heap_bytes = ?config.max_heap_bytes,
+                enable_tuner = config.enable_tuner,
+                "Applied SpiderMonkey JSGC_MAX_BYTES"
+            );
+        }
         let traps = JobQueueTraps {
             getHostDefinedData: Some(jq_get_host_defined_data),
             getHostDefinedGlobal: Some(jq_get_host_defined_global),
@@ -1403,5 +1421,38 @@ mod tests {
         }
 
         assert_eq!(JS_ENGINE_INIT_COUNT.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn heap_governor_and_runtime_config_apply_jsgc_max_bytes() {
+        use mozjs::rust::wrappers2::JS_GetGCParameter;
+
+        let explicit_limit = 64 * 1024 * 1024usize;
+        let mut rt_explicit = Runtime::new(RuntimeConfig {
+            max_heap_bytes: Some(explicit_limit),
+            enable_tuner: false,
+            ..RuntimeConfig::default()
+        })
+        .expect("Runtime::new with explicit max_heap_bytes");
+        let got_explicit = unsafe {
+            JS_GetGCParameter(
+                rt_explicit.moz_runtime.cx(),
+                jsapi::JSGCParamKey::JSGC_MAX_BYTES,
+            )
+        };
+        assert_eq!(got_explicit, explicit_limit as u32);
+        drop(rt_explicit);
+
+        let mut rt_tuned = Runtime::new(RuntimeConfig::default()).expect("Runtime::new tuned");
+        let got_tuned = unsafe {
+            JS_GetGCParameter(
+                rt_tuned.moz_runtime.cx(),
+                jsapi::JSGCParamKey::JSGC_MAX_BYTES,
+            )
+        };
+        let expected_tuned = kod_tuner::HeapGovernor::detect()
+            .effective_max_heap_bytes(None, true)
+            .expect("tuned runtime must compute JSGC_MAX_BYTES");
+        assert_eq!(got_tuned, expected_tuned);
     }
 }
