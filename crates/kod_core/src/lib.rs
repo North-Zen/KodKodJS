@@ -29,7 +29,8 @@ use std::ffi::CString;
 use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::ptr::{self, NonNull};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::OnceLock;
 use std::time::Instant;
 use thiserror::Error;
 
@@ -328,27 +329,29 @@ pub struct Runtime {
     runtime_id: runtime_state::RuntimeId,
     moz_runtime: ManuallyDrop<MozRuntime>,
     job_queue: *mut RustJobQueue,
-    _engine: Arc<SyncJsEngine>,
+    _engine: &'static SyncJsEngine,
     config: RuntimeConfig,
 }
 
 struct SyncJsEngine(JSEngine);
+// SAFETY: `JSEngine` is initialized once for the process lifetime inside `SHARED_JS_ENGINE`;
+// per-runtime `MozRuntime` instances are constructed from `engine.0.handle()` cleanly across threads.
 unsafe impl Send for SyncJsEngine {}
 unsafe impl Sync for SyncJsEngine {}
 
-static SHARED_JS_ENGINE: Mutex<Option<Arc<SyncJsEngine>>> = Mutex::new(None);
+static JS_ENGINE_INIT_COUNT: AtomicUsize = AtomicUsize::new(0);
+static SHARED_JS_ENGINE: OnceLock<Result<SyncJsEngine, String>> = OnceLock::new();
 
-fn get_shared_engine() -> Result<Arc<SyncJsEngine>, CoreError> {
-    let mut guard = SHARED_JS_ENGINE.lock().unwrap();
-    if let Some(arc) = guard.as_ref() {
-        return Ok(Arc::clone(arc));
+fn get_shared_engine() -> Result<&'static SyncJsEngine, CoreError> {
+    match SHARED_JS_ENGINE.get_or_init(|| {
+        JS_ENGINE_INIT_COUNT.fetch_add(1, Ordering::SeqCst);
+        JSEngine::init()
+            .map(SyncJsEngine)
+            .map_err(|_| "Failed to initialize SpiderMonkey JSEngine".to_string())
+    }) {
+        Ok(engine) => Ok(engine),
+        Err(msg) => Err(CoreError::EngineInit(msg.clone())),
     }
-    let engine = JSEngine::init().map_err(|_| {
-        CoreError::EngineInit("Failed to initialize SpiderMonkey JSEngine".to_string())
-    })?;
-    let arc = Arc::new(SyncJsEngine(engine));
-    *guard = Some(Arc::clone(&arc));
-    Ok(arc)
 }
 
 impl Drop for Runtime {
@@ -1370,5 +1373,35 @@ mod tests {
         assert!(matches!(res, JsResult::Other | JsResult::Undefined));
         // Total duration ~120ms; without 5ms polling, tick count stays small instead of ~24+ timer polls.
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
+    }
+
+    #[test]
+    fn js_engine_is_initialized_once_across_runtime_drop_and_parallel_creation() {
+        for i in 0..3 {
+            let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new sequential");
+            let res = rt
+                .execute_script(&format!("module.exports = 10 + {};", i), "seq_engine.js")
+                .expect("sequential runtime runs");
+            assert!(matches!(res, JsResult::Int32(n) if n == 10 + i));
+            drop(rt);
+        }
+
+        let handles: Vec<_> = (0..4)
+            .map(|i| {
+                std::thread::spawn(move || {
+                    let mut rt =
+                        Runtime::new(RuntimeConfig::default()).expect("Runtime::new parallel");
+                    let res = rt
+                        .execute_script(&format!("module.exports = 20 + {};", i), "par_engine.js")
+                        .expect("parallel runtime runs");
+                    assert!(matches!(res, JsResult::Int32(n) if n == 20 + i));
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("parallel runtime thread joined");
+        }
+
+        assert_eq!(JS_ENGINE_INIT_COUNT.load(Ordering::SeqCst), 1);
     }
 }

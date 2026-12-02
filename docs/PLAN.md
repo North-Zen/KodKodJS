@@ -165,7 +165,7 @@ Setiap task disertai test differential (Fase 4).
 - [x] **7.3 Abstraksi listener/accept/shutdown bersama** untuk http/net/tls/ws (A11).
 - [x] **7.4 State global per-isolate** — antrean event di `http.rs:72-73, 692`, `net.rs`, `tls.rs`, `child_process.rs`, `ws.rs` adalah static global yang dikuras oleh runtime mana pun yang poll duluan; worker (`worker.rs:119`) punya runtime sendiri → hasil I/O bisa nyasar *(unverified end-to-end)*. Jadikan state per-runtime. Tulis ADR di `docs/adr/` dulu.
 - [x] **7.5 Event loop berbasis reactor** — `lib.rs:3472-3507`: ganti polling + sleep 1–50 ms + serialisasi JSON per tick dengan wakeup (channel/`Notify`). Tulis ADR dulu.
-- [ ] **7.6 Lifecycle engine** *(unverified)* — `lib.rs:276-279`: `JSEngine` di-init ulang setelah semua `Runtime` di-drop; pastikan engine tidak pernah di-init dua kali (simpan seumur proses).
+- [x] **7.6 Lifecycle engine** *(unverified)* — `lib.rs:276-279`: `JSEngine` di-init ulang setelah semua `Runtime` di-drop; pastikan engine tidak pernah di-init dua kali (simpan seumur proses).
 
 ### Fase 8 — Tuner yang Jujur
 
