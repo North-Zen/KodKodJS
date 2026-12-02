@@ -68,6 +68,7 @@ const BUILTIN_SOURCES: &[(&str, &str)] = &[
         "worker_threads",
         include_str!("../../../../js/worker_threads.js"),
     ),
+    #[cfg(feature = "sqlite")]
     ("sqlite", include_str!("../../../../js/sqlite.js")),
     ("perf_hooks", include_str!("../../../../js/perf_hooks.js")),
     ("readline", include_str!("../../../../js/readline.js")),

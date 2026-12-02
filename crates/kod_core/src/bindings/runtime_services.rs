@@ -9,7 +9,9 @@ use mozjs::conversions::jsstr_to_string;
 use mozjs::jsapi::{self, JS_CallArgsFromVp};
 use mozjs::jsval::{BooleanValue, DoubleValue, Int32Value, JSVal, NullValue, UndefinedValue};
 
-use crate::{child_process, napi, sqlite, ts, worker};
+#[cfg(feature = "sqlite")]
+use crate::sqlite;
+use crate::{child_process, napi, ts, worker};
 
 use super::{get_string_arg, get_u64_arg, set_string_rval, NativeBinding};
 
@@ -52,11 +54,17 @@ pub(super) fn native_bindings() -> Vec<NativeBinding> {
         ("__kod_worker_poll_inbox", native_worker_poll_inbox, 0),
         ("__kod_worker_terminate", native_worker_terminate, 1),
         ("__kod_worker_is_terminated", native_worker_is_terminated, 0),
+        #[cfg(feature = "sqlite")]
         ("__kod_sqlite_open", native_sqlite_open, 1),
+        #[cfg(feature = "sqlite")]
         ("__kod_sqlite_close", native_sqlite_close, 1),
+        #[cfg(feature = "sqlite")]
         ("__kod_sqlite_exec", native_sqlite_exec, 2),
+        #[cfg(feature = "sqlite")]
         ("__kod_sqlite_run", native_sqlite_run, 3),
+        #[cfg(feature = "sqlite")]
         ("__kod_sqlite_get", native_sqlite_get, 3),
+        #[cfg(feature = "sqlite")]
         ("__kod_sqlite_all", native_sqlite_all, 3),
     ]
 }
@@ -373,6 +381,7 @@ unsafe extern "C" fn native_worker_is_terminated(
     true
 }
 
+#[cfg(feature = "sqlite")]
 unsafe extern "C" fn native_sqlite_open(
     cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,
@@ -388,6 +397,7 @@ unsafe extern "C" fn native_sqlite_open(
     true
 }
 
+#[cfg(feature = "sqlite")]
 unsafe extern "C" fn native_sqlite_close(
     _cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,
@@ -399,6 +409,7 @@ unsafe extern "C" fn native_sqlite_close(
     true
 }
 
+#[cfg(feature = "sqlite")]
 unsafe extern "C" fn native_sqlite_exec(
     cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,
@@ -415,6 +426,7 @@ unsafe extern "C" fn native_sqlite_exec(
     true
 }
 
+#[cfg(feature = "sqlite")]
 unsafe extern "C" fn native_sqlite_run(
     cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,
@@ -432,6 +444,7 @@ unsafe extern "C" fn native_sqlite_run(
     true
 }
 
+#[cfg(feature = "sqlite")]
 unsafe extern "C" fn native_sqlite_get(
     cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,
@@ -449,6 +462,7 @@ unsafe extern "C" fn native_sqlite_get(
     true
 }
 
+#[cfg(feature = "sqlite")]
 unsafe extern "C" fn native_sqlite_all(
     cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,

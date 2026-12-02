@@ -8,7 +8,9 @@ description.workspace = true
 repository.workspace = true
 
 [features]
+default = ["sqlite"]
 bench = ["kod_core/bench"]
+sqlite = ["kod_core/sqlite"]
 
 [[bin]]
 name = "kod"

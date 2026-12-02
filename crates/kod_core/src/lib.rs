@@ -51,6 +51,7 @@ pub(crate) mod net_common;
 pub mod pkg;
 pub mod resolver;
 pub(crate) mod runtime_state;
+#[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod tls;
 pub mod ts;
@@ -1135,10 +1136,23 @@ mod tests {
         let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
         let res = rt
             .execute_script(
-                "import { Database } from 'node:sqlite'; const db = new Database(':memory:'); db.exec('CREATE TABLE t (x INT);'); db.prepare('INSERT INTO t VALUES (?)').run(42); const row = db.prepare('SELECT x FROM t').get(); if (row.x !== 42) throw new Error('sqlite fail'); db.close();",
+                "import path from 'node:path'; if (path.join('a', 'b') !== 'a/b') throw new Error('esm fail');",
                 "test_esm.mjs",
             )
             .expect("ESM script should execute");
+        assert!(matches!(res, JsResult::Other | JsResult::Undefined));
+    }
+
+    #[cfg(feature = "sqlite")]
+    #[test]
+    fn runtime_executes_sqlite_esm_script() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let res = rt
+            .execute_script(
+                "import { Database } from 'node:sqlite'; const db = new Database(':memory:'); db.exec('CREATE TABLE t (x INT);'); db.prepare('INSERT INTO t VALUES (?)').run(42); const row = db.prepare('SELECT x FROM t').get(); if (row.x !== 42) throw new Error('sqlite fail'); db.close();",
+                "test_sqlite.mjs",
+            )
+            .expect("sqlite ESM script should execute");
         assert!(matches!(res, JsResult::Other | JsResult::Undefined));
     }
 

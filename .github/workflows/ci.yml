@@ -49,5 +49,8 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Run Clippy without optional features
+        run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+
       - name: Run workspace tests
         run: cargo test --workspace

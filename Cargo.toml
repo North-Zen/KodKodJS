@@ -15,7 +15,7 @@ description = "A JavaScript runtime built in Rust using SpiderMonkey (Firefox)"
 repository = "https://github.com/North-Zen/KodKodJS"
 
 [workspace.dependencies]
-kod_core = { path = "crates/kod_core" }
+kod_core = { path = "crates/kod_core", default-features = false }
 kod_tuner = { path = "crates/kod_tuner" }
 
 mozjs = "0.28.0"
