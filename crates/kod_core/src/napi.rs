@@ -1661,6 +1661,21 @@ pub unsafe extern "C" fn napi_typeof(
     (*env).clear_error()
 }
 
+fn ecma_to_uint32(n: f64) -> u32 {
+    if !n.is_finite() || n == 0.0 {
+        return 0;
+    }
+    let two32 = 4_294_967_296.0_f64;
+    let mut rem = n.trunc() % two32;
+    if rem < 0.0 {
+        rem += two32;
+    }
+    if rem >= two32 {
+        rem = 0.0;
+    }
+    rem as u32
+}
+
 /// # Safety
 /// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
@@ -1679,7 +1694,7 @@ pub unsafe extern "C" fn napi_get_value_int32(
     *result = if val.is_int32() {
         val.to_int32()
     } else {
-        val.to_number() as i32
+        ecma_to_uint32(val.to_number()) as i32
     };
     (*env).clear_error()
 }
@@ -1702,7 +1717,7 @@ pub unsafe extern "C" fn napi_get_value_uint32(
     *result = if val.is_int32() {
         val.to_int32() as u32
     } else {
-        val.to_number() as u32
+        ecma_to_uint32(val.to_number())
     };
     (*env).clear_error()
 }
@@ -5181,6 +5196,33 @@ mod tests {
             )
             .is_ok());
             assert_eq!(rval.get().to_int32(), 30);
+        });
+    }
+
+    #[test]
+    fn numeric_conversions_wrap_modulo_2_pow_32_like_node() {
+        run_with_napi_env(|env, _cx, _global| unsafe {
+            let check_int32 = |input: f64, expected_i32: i32, expected_u32: u32| {
+                let mut v: napi_value = ptr::null_mut();
+                assert_eq!(napi_create_double(env, input, &mut v), napi_ok);
+                let mut i_out = 0i32;
+                let mut u_out = 0u32;
+                assert_eq!(napi_get_value_int32(env, v, &mut i_out), napi_ok);
+                assert_eq!(napi_get_value_uint32(env, v, &mut u_out), napi_ok);
+                assert_eq!(i_out, expected_i32, "int32 mismatch for {input}");
+                assert_eq!(u_out, expected_u32, "uint32 mismatch for {input}");
+            };
+
+            check_int32(2_147_483_648.0, i32::MIN, 2_147_483_648);
+            check_int32(4_294_967_296.0, 0, 0);
+            check_int32(4_294_967_297.0, 1, 1);
+            check_int32(-1.0, -1, u32::MAX);
+            check_int32(-1.9, -1, u32::MAX);
+            check_int32(-2_147_483_649.0, i32::MAX, 2_147_483_647);
+            check_int32(f64::NAN, 0, 0);
+            check_int32(f64::INFINITY, 0, 0);
+            check_int32(f64::NEG_INFINITY, 0, 0);
+            check_int32(-0.5, 0, 0);
         });
     }
 }
