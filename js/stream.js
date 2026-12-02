@@ -62,16 +62,25 @@ class Stream extends EventEmitter {
   }
 }
 
+function chunkByteSize(chunk, objectMode) {
+  if (objectMode) return 1;
+  if (chunk && typeof chunk.byteLength === 'number') return chunk.byteLength;
+  if (typeof chunk === 'string') return chunk.length;
+  return 0;
+}
+
 class Readable extends Stream {
   constructor(options = {}) {
     super();
     this.readable = true;
     this.readableEnded = false;
     this.readableFlowing = null;
-    this.readableHighWaterMark = options.highWaterMark || 16384;
-    this._encoding = options.encoding || null;
     this._objectMode = !!options.objectMode;
+    this.readableHighWaterMark =
+      options.highWaterMark !== undefined ? options.highWaterMark : (this._objectMode ? 16 : 16384);
+    this._encoding = options.encoding || null;
     this._readableBuffer = [];
+    this._readableLength = 0;
     this._reading = false;
     this._destroyed = false;
 
@@ -128,6 +137,7 @@ class Readable extends Stream {
     }
 
     this._readableBuffer.push(formatted);
+    this._readableLength += chunkByteSize(formatted, this._objectMode);
 
     if (this.readableFlowing) {
       this._flushBuffer();
@@ -136,7 +146,7 @@ class Readable extends Stream {
       this._flushBuffer();
     }
 
-    return this._readableBuffer.length < this.readableHighWaterMark;
+    return this._readableLength < this.readableHighWaterMark;
   }
 
   _flushBuffer() {
@@ -146,6 +156,7 @@ class Readable extends Stream {
     try {
       while (this.readableFlowing && this._readableBuffer.length > 0) {
         const chunk = this._readableBuffer.shift();
+        this._readableLength = Math.max(0, this._readableLength - chunkByteSize(chunk, this._objectMode));
         let out = chunk;
         if (this._encoding && Buffer.isBuffer(chunk)) {
           out = chunk.toString(this._encoding);
@@ -168,6 +179,7 @@ class Readable extends Stream {
       return null;
     }
     const chunk = this._readableBuffer.shift();
+    this._readableLength = Math.max(0, this._readableLength - chunkByteSize(chunk, this._objectMode));
     if (this.readableEnded && this._readableBuffer.length === 0) {
       this.emit('end');
       this.emit('close');
@@ -220,26 +232,37 @@ class Readable extends Stream {
   }
 }
 
+function initWritableState(stream, options = {}) {
+  stream.writable = true;
+  stream.writableEnded = false;
+  stream.writableFinished = false;
+  stream._objectMode = !!options.objectMode;
+  stream.writableHighWaterMark =
+    options.highWaterMark !== undefined ? options.highWaterMark : (stream._objectMode ? 16 : 16384);
+  stream._defaultEncoding = options.defaultEncoding || 'utf8';
+  stream._writableBuffer = [];
+  stream._writableLength = 0;
+  stream.writableNeedDrain = false;
+  stream._writing = false;
+  stream._corked = 0;
+
+  if (typeof options.write === 'function') {
+    stream._write = options.write;
+  }
+  if (typeof options.final === 'function') {
+    stream._final = options.final;
+  }
+}
+
 class Writable extends Stream {
   constructor(options = {}) {
     super();
-    this.writable = true;
-    this.writableEnded = false;
-    this.writableFinished = false;
-    this.writableHighWaterMark = options.highWaterMark || 16384;
-    this._defaultEncoding = options.defaultEncoding || 'utf8';
-    this._objectMode = !!options.objectMode;
-    this._writableBuffer = [];
-    this._writing = false;
-    this._corked = 0;
     this._destroyed = false;
+    initWritableState(this, options);
+  }
 
-    if (typeof options.write === 'function') {
-      this._write = options.write;
-    }
-    if (typeof options.final === 'function') {
-      this._final = options.final;
-    }
+  get writableLength() {
+    return this._writableLength;
   }
 
   _write(chunk, encoding, callback) {
@@ -269,48 +292,80 @@ class Writable extends Stream {
       formatted = Buffer.from(chunk, encoding);
     }
 
+    const size = chunkByteSize(formatted, this._objectMode);
+    this._writableLength += size;
+
     if (this._corked > 0 || this._writing) {
-      this._writableBuffer.push({ chunk: formatted, encoding, callback });
-      return false;
+      this._writableBuffer.push({ chunk: formatted, encoding, callback, size });
+      const ok = this._writableLength < this.writableHighWaterMark;
+      if (!ok) this.writableNeedDrain = true;
+      return ok;
     }
 
+    let syncCompleted = false;
+    let inWriteCall = true;
     this._writing = true;
     this._write(formatted, encoding, (err) => {
       this._writing = false;
+      this._writableLength = Math.max(0, this._writableLength - size);
       if (err) {
         if (typeof callback === 'function') callback(err);
         this.emit('error', err);
         return;
       }
       if (typeof callback === 'function') callback(null);
+      if (inWriteCall) {
+        syncCompleted = true;
+        return;
+      }
       this._drain();
     });
+    inWriteCall = false;
 
-    return true;
+    if (syncCompleted && this._writableBuffer.length > 0 && this._corked === 0) {
+      this._drain();
+    }
+
+    const ok = this._writableLength < this.writableHighWaterMark;
+    if (!ok) this.writableNeedDrain = true;
+    return ok;
   }
 
   _drain() {
     if (this._corked > 0 || this._writing) return;
 
-    if (this._writableBuffer.length > 0) {
+    while (this._writableBuffer.length > 0 && !this._writing && this._corked === 0) {
       const next = this._writableBuffer.shift();
+      let syncCompleted = false;
+      let inWriteCall = true;
       this._writing = true;
       this._write(next.chunk, next.encoding, (err) => {
         this._writing = false;
+        this._writableLength = Math.max(0, this._writableLength - next.size);
         if (err) {
           if (typeof next.callback === 'function') next.callback(err);
           this.emit('error', err);
           return;
         }
         if (typeof next.callback === 'function') next.callback(null);
+        if (inWriteCall) {
+          syncCompleted = true;
+          return;
+        }
         this._drain();
       });
-      return;
+      inWriteCall = false;
+      if (!syncCompleted) {
+        return;
+      }
     }
 
-    this.emit('drain');
+    if (this._writableBuffer.length === 0 && !this._writing && this.writableNeedDrain && !this._destroyed && !this.writableEnded) {
+      this.writableNeedDrain = false;
+      this.emit('drain');
+    }
 
-    if (this.writableEnded && !this.writableFinished) {
+    if (this.writableEnded && !this.writableFinished && this._writableBuffer.length === 0 && !this._writing) {
       this._completeEnd();
     }
   }
@@ -393,23 +448,16 @@ class Writable extends Stream {
 class Duplex extends Readable {
   constructor(options = {}) {
     super(options);
-    this.writable = true;
-    this.writableEnded = false;
-    this.writableFinished = false;
-    this.writableHighWaterMark = options.highWaterMark || 16384;
-    this._defaultEncoding = options.defaultEncoding || 'utf8';
-    this._writableBuffer = [];
-    this._writing = false;
-    this._corked = 0;
-
-    if (typeof options.write === 'function') {
-      this._write = options.write;
-    }
-    if (typeof options.final === 'function') {
-      this._final = options.final;
-    }
+    initWritableState(this, options);
   }
 }
+
+Object.defineProperty(Duplex.prototype, 'writableLength', {
+  get() {
+    return this._writableLength;
+  },
+  configurable: true
+});
 
 for (const key of Object.getOwnPropertyNames(Writable.prototype)) {
   if (key !== 'constructor') {
