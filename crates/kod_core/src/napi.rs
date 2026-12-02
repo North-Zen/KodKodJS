@@ -190,6 +190,9 @@ impl WeakRefRegistry {
     }
 }
 
+/// # Safety
+/// Invoked by SpiderMonkey GC during weak pointer tracing with a valid `JSTracer` and the
+/// boxed `WeakRefRegistry` registered on `NapiEnvImpl` (removed on `NapiEnvImpl::drop`).
 unsafe extern "C" fn napi_weak_pointer_zones_cb(trc: *mut jsapi::JSTracer, data: *mut c_void) {
     if data.is_null() || trc.is_null() {
         return;
@@ -297,6 +300,9 @@ struct NapiWrapRecord {
     finalized: Cell<bool>,
 }
 
+/// # Safety
+/// Invoked as a SpiderMonkey foreground GC finalizer (`JSCLASS_FOREGROUND_FINALIZE`) for wrap
+/// sentinel objects; reserved slot 0 holds a leaked `Rc<NapiWrapRecord>` created by `set_wrap_record`.
 unsafe extern "C" fn napi_wrap_sentinel_finalize(
     _gcx: *mut jsapi::JS::GCContext,
     sentinel: *mut jsapi::JSObject,
@@ -347,6 +353,8 @@ static NAPI_WRAP_SENTINEL_CLASS: jsapi::JSClass = jsapi::JSClass {
 
 #[derive(Copy, Clone)]
 struct SendPtr<T>(*mut T);
+// SAFETY: Used solely to pass opaque N-API handle/context pointers across threads; points to
+// objects synchronized on the owning JS thread or protected by an external mutex.
 unsafe impl<T> Send for SendPtr<T> {}
 
 #[derive(Default)]
@@ -670,6 +678,8 @@ impl Drop for NapiEnvImpl {
         for rec in records {
             if !rec.finalized.replace(true) {
                 if let Some(cb) = rec.finalize_cb {
+                    // SAFETY: Invokes registered C finalizer while `self_ptr` and `rec.native_object`
+                    // remain valid during `NapiEnvImpl` teardown.
                     unsafe {
                         cb(self_ptr, rec.native_object, rec.finalize_hint);
                     }
@@ -705,6 +715,7 @@ impl Drop for NapiEnvImpl {
             tsfn.condvar.notify_all();
         }
         if self.weak_registry.get_mut().registered {
+            // SAFETY: Unregisters the weak pointer zone callback before dropping `weak_registry`.
             unsafe {
                 jsapi::JS_RemoveWeakPointerZonesCallback(self.cx, Some(napi_weak_pointer_zones_cb));
             }
@@ -736,6 +747,8 @@ impl NapiEnvImpl {
         }
     }
 
+    /// # Safety
+    /// Must be called on the active JS thread with a non-null `JSObject` belonging to `self.cx`.
     unsafe fn register_weak_object(&self, obj: *mut jsapi::JSObject) -> Rc<WeakRefBox> {
         let reg = &mut **self.weak_registry.get();
         if !reg.registered {
@@ -756,6 +769,8 @@ impl NapiEnvImpl {
         slot
     }
 
+    /// # Safety
+    /// Must be called on the active JS thread while `self.cx` is inside a valid realm.
     unsafe fn ensure_wrap_map(&self) -> Result<*mut jsapi::JSObject, napi_status> {
         if let Some(ref wm) = *self.wrap_map.borrow() {
             return Ok(wm.get());
@@ -768,6 +783,8 @@ impl NapiEnvImpl {
         Ok(wm)
     }
 
+    /// # Safety
+    /// Must be called on the active JS thread with a valid `JSObject` pointer.
     unsafe fn get_wrap_id(&self, obj: *mut jsapi::JSObject) -> Result<Option<u64>, napi_status> {
         let Some(wm_ptr) = self.wrap_map.borrow().as_ref().map(|w| w.get()) else {
             return Ok(None);
@@ -807,6 +824,8 @@ impl NapiEnvImpl {
         Ok(None)
     }
 
+    /// # Safety
+    /// Must be called on the active JS thread with a valid `JSObject` pointer.
     unsafe fn set_wrap_record(
         &self,
         obj: *mut jsapi::JSObject,
@@ -911,6 +930,8 @@ impl NapiEnvImpl {
         napi_ok
     }
 
+    /// # Safety
+    /// Must be called on the active JS thread while `self.cx` is valid.
     unsafe fn alloc_value(&self, val: JSVal) -> napi_value {
         let boxed = Box::new(NapiValueBox {
             rooted: RootedTraceableBox::from_box(Heap::boxed(val)),
@@ -929,6 +950,8 @@ impl NapiEnvImpl {
         raw
     }
 
+    /// # Safety
+    /// `escapee` must be a non-null `napi_value` allocated in `self.cx` and still alive in `scope`.
     unsafe fn escape_handle(
         &self,
         scope: napi_escapable_handle_scope,
@@ -963,10 +986,14 @@ impl NapiEnvImpl {
         Ok(raw)
     }
 
+    /// # Safety
+    /// `self.cx` must be non-null and invoked exclusively on the owning JS thread.
     unsafe fn js_cx(&self) -> JSContext {
         JSContext::from_ptr(NonNull::new_unchecked(self.cx))
     }
 
+    /// # Safety
+    /// `self.cx` must be non-null and invoked exclusively on the owning JS thread.
     unsafe fn check_pending_exception(&self) -> Result<(), napi_status> {
         let cx = self.js_cx();
         if JS_IsExceptionPending(&cx) {
@@ -1007,6 +1034,8 @@ fn get_or_create_env(cx: *mut jsapi::JSContext) -> napi_env {
     })
 }
 
+/// # Safety
+/// `v` must be null or a valid live `napi_value` box from the active `NapiEnvImpl`.
 unsafe fn unwrap_val(v: napi_value) -> Option<JSVal> {
     if v.is_null() {
         None
@@ -1015,6 +1044,8 @@ unsafe fn unwrap_val(v: napi_value) -> Option<JSVal> {
     }
 }
 
+/// # Safety
+/// `env` must be active on the JS thread; `msg` and `code` must be null or valid NUL-terminated C strings.
 unsafe fn make_js_error(
     env: &NapiEnvImpl,
     ctor_name: &[u8],
@@ -1093,6 +1124,8 @@ static NAPI_INSTANCE_CLASS: jsapi::JSClass = jsapi::JSClass {
     oOps: ptr::null(),
 };
 
+/// # Safety
+/// SpiderMonkey `JSNative` entrypoint: `raw_cx` and `vp` must point to an active SM call frame.
 unsafe extern "C" fn napi_js_trampoline(
     raw_cx: *mut jsapi::JSContext,
     argc: c_uint,
@@ -3111,6 +3144,8 @@ pub unsafe extern "C" fn napi_is_buffer(
     env_ref.clear_error()
 }
 
+/// # Safety
+/// Must be called on the active JS thread while `env_ref.cx` is inside a valid realm.
 unsafe fn create_buffer_object(
     env_ref: &NapiEnvImpl,
     length: usize,
@@ -3170,6 +3205,8 @@ unsafe fn create_buffer_object(
     Ok(ta)
 }
 
+/// # Safety
+/// `view_obj` must be a non-null ArrayBufferView object owned by `env_ref.cx`.
 unsafe fn get_out_of_line_view_data(
     env_ref: &NapiEnvImpl,
     view_obj: *mut jsapi::JSObject,
@@ -3192,6 +3229,8 @@ unsafe fn get_out_of_line_view_data(
     Ok((byte_len, data_ptr as *mut c_void))
 }
 
+/// # Safety
+/// `ab_obj` must be a non-null ArrayBuffer object owned by `env_ref.cx`.
 unsafe fn get_out_of_line_arraybuffer_data(
     env_ref: &NapiEnvImpl,
     ab_obj: *mut jsapi::JSObject,
@@ -4143,6 +4182,7 @@ pub unsafe extern "C" fn napi_remove_wrap(
 
 #[derive(Copy, Clone)]
 struct SyncPtr(#[allow(dead_code)] *const ());
+// SAFETY: `NAPI_EXPORT_KEEPALIVE` only stores immutable function code pointers in static storage.
 unsafe impl Sync for SyncPtr {}
 
 /// Keeps all N-API symbols referenced so the linker preserves them in `.dynsym`
