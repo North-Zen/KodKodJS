@@ -82,53 +82,83 @@
   const __alsBind = (fn) =>
     typeof globalThis.__kod_als_wrap === 'function' ? globalThis.__kod_als_wrap(fn) : fn;
 
-  globalThis.setTimeout = (callback, delay = 0, ...args) => {
-    const id = ++__timer_counter;
-    const targetTime = __kod_now() + Math.max(0, Number(delay) || 0);
-    __active_timers.set(id, { callback: __alsBind(() => callback(...args)), targetTime });
-    return id;
+  const __resolveTimerId = (handle) =>
+    handle && typeof handle === 'object' && handle._id !== undefined ? handle._id : handle;
+
+  const __makeTimerHandle = (id, entry) => ({
+    _id: id,
+    ref() {
+      entry.refed = true;
+      return this;
+    },
+    unref() {
+      entry.refed = false;
+      return this;
+    },
+    hasRef() {
+      return entry.refed !== false;
+    },
+    [Symbol.toPrimitive]() {
+      return this._id;
+    },
+  });
+
+  const __clearTimer = (handle) => {
+    const id = __resolveTimerId(handle);
+    const entry = __active_timers.get(id);
+    if (entry) {
+      entry.cleared = true;
+      __active_timers.delete(id);
+    }
   };
 
-  globalThis.clearTimeout = (id) => {
-    __active_timers.delete(id);
+  globalThis.setTimeout = (callback, delay = 0, ...args) => {
+    const id = ++__timer_counter;
+    const ms = Math.max(0, Number(delay) || 0);
+    const targetTime = __kod_now() + ms;
+    const entry = {
+      callback: __alsBind(() => callback(...args)),
+      targetTime,
+      interval: null,
+      refed: true,
+      cleared: false,
+    };
+    __active_timers.set(id, entry);
+    return __makeTimerHandle(id, entry);
   };
+
+  globalThis.clearTimeout = __clearTimer;
 
   globalThis.setImmediate = (callback, ...args) => {
     const id = ++__timer_counter;
-    __active_timers.set(id, { callback: __alsBind(() => callback(...args)), targetTime: 0 });
-    return id;
+    const entry = {
+      callback: __alsBind(() => callback(...args)),
+      targetTime: 0,
+      interval: null,
+      refed: true,
+      cleared: false,
+    };
+    __active_timers.set(id, entry);
+    return __makeTimerHandle(id, entry);
   };
 
-  globalThis.clearImmediate = (id) => {
-    __active_timers.delete(id);
-  };
+  globalThis.clearImmediate = __clearTimer;
 
   globalThis.setInterval = (callback, delay = 0, ...args) => {
     const id = ++__timer_counter;
     const interval = Math.max(1, Number(delay) || 0);
-    const boundCb = __alsBind(() => callback(...args));
-    const runner = () => {
-      try {
-        boundCb();
-      } finally {
-        if (__active_timers.has(id)) {
-          __active_timers.set(id, {
-            callback: runner,
-            targetTime: __kod_now() + interval,
-          });
-        }
-      }
-    };
-    __active_timers.set(id, {
-      callback: runner,
+    const entry = {
+      callback: __alsBind(() => callback(...args)),
       targetTime: __kod_now() + interval,
-    });
-    return id;
+      interval,
+      refed: true,
+      cleared: false,
+    };
+    __active_timers.set(id, entry);
+    return __makeTimerHandle(id, entry);
   };
 
-  globalThis.clearInterval = (id) => {
-    __active_timers.delete(id);
-  };
+  globalThis.clearInterval = __clearTimer;
 
   globalThis.__kod_step_event_loop = () => {
     const dispatchUncaught = (err) => {
@@ -145,17 +175,26 @@
 
     const now = __kod_now();
     const ready = [];
-    for (const [id, timer] of __active_timers.entries()) {
-      if (now >= timer.targetTime) {
-        ready.push([id, timer.callback]);
+    for (const [id, entry] of __active_timers.entries()) {
+      if (now >= entry.targetTime) {
+        ready.push([id, entry]);
       }
     }
-    for (const [id, cb] of ready) {
-      __active_timers.delete(id);
+    for (const [id, entry] of ready) {
+      if (entry.cleared || __active_timers.get(id) !== entry) {
+        continue;
+      }
+      if (entry.interval === null) {
+        entry.cleared = true;
+        __active_timers.delete(id);
+      }
       try {
-        cb();
+        entry.callback();
       } catch (err) {
         dispatchUncaught(err);
+      }
+      if (entry.interval !== null && !entry.cleared && __active_timers.get(id) === entry) {
+        entry.targetTime = __kod_now() + entry.interval;
       }
     }
 
@@ -572,20 +611,30 @@
     return globalThis.__kod_next_delay_ms();
   };
 
+  function __hasRefedTimers() {
+    for (const timer of __active_timers.values()) {
+      if (timer.refed !== false) return true;
+    }
+    return false;
+  }
+
   globalThis.__kod_next_delay_ms = () => {
     const now = __kod_now();
     const hasWork = __kod_has_async_work();
     const hasTimers = __active_timers.size > 0;
+    const hasRefTimers = __hasRefedTimers();
     const hasDgram = Boolean(globalThis.__active_dgram_sockets && globalThis.__active_dgram_sockets.size > 0);
 
-    if (!hasTimers && !hasWork) return -1;
+    if (!hasRefTimers && !hasWork) return -1;
     if (!hasTimers && hasWork) return hasDgram ? 2 : 5000;
 
     let minDelay = Infinity;
     for (const timer of __active_timers.values()) {
+      if (!hasWork && timer.refed === false) continue;
       const d = timer.targetTime - now;
       if (d < minDelay) minDelay = d;
     }
+    if (minDelay === Infinity) return hasWork ? (hasDgram ? 2 : 5000) : -1;
     const cappedDelay = hasDgram ? Math.min(minDelay, 2) : minDelay;
     return Math.max(0, cappedDelay);
   };
@@ -682,7 +731,7 @@
   globalThis.__kod_has_pending_work = () =>
     !(typeof __kod_worker_is_terminated === 'function' && __kod_worker_is_terminated()) &&
     ((typeof __kod_has_pending_next_ticks === 'function' && __kod_has_pending_next_ticks()) ||
-      __active_timers.size > 0 ||
+      __hasRefedTimers() ||
       __kod_has_async_work());
 
   if (typeof __kod_get_builtin_source === 'function') {
