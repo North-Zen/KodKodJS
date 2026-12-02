@@ -1,63 +1,118 @@
 #!/usr/bin/env python3
 """
-KodKodJS vs Node.js Startup and Memory Benchmark
-Evaluates startup time and peak RSS memory across multiple runs.
+KodKodJS vs Node.js Startup Latency & Per-Process Peak RSS Benchmark.
+
+Measures cold process startup wall-clock latency and per-process peak RSS
+using os.wait4(pid, 0) (never cumulative RUSAGE_CHILDREN.ru_maxrss).
 """
 
+import math
 import os
-import subprocess
-import time
+import platform
+import shutil
 import statistics
+import subprocess
+import sys
 import tempfile
-import resource
+import time
 
 RUNS = 50
-KOD_BIN = os.path.abspath(os.path.join(os.path.dirname(__file__), "../target/release/kod"))
-NODE_BIN = "/home/msone-dev/.local/bin/node"
+WARMUP = 3
+KOD_BIN = os.path.abspath(
+    os.path.join(os.path.dirname(__file__), "../target/release/kod")
+)
+NODE_BIN = shutil.which("node")
 
-def measure_runs(cmd, runs=RUNS):
-    durations = []
-    max_rss_list = []
 
-    for _ in range(runs):
-        rusage_start = resource.getrusage(resource.RUSAGE_CHILDREN)
-        t0 = time.perf_counter()
-        proc = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True
-        )
-        t1 = time.perf_counter()
-        rusage_end = resource.getrusage(resource.RUSAGE_CHILDREN)
+def rusage_maxrss_to_mib(raw_maxrss: int) -> float:
+    # Darwin reports ru_maxrss in bytes; Linux reports KiB.
+    if sys.platform == "darwin":
+        return raw_maxrss / (1024.0 * 1024.0)
+    return raw_maxrss / 1024.0
 
-        durations.append((t1 - t0) * 1000.0) # in ms
-        # ru_maxrss on Linux is in kilobytes
-        max_rss_list.append(rusage_end.ru_maxrss / 1024.0) # in MB
 
-    durations.sort()
-    p50 = statistics.median(durations)
-    p95 = durations[int(runs * 0.95)]
-    p99 = durations[int(runs * 0.99)]
-    mean_val = statistics.mean(durations)
-    std_val = statistics.stdev(durations) if len(durations) > 1 else 0.0
-    mean_rss = statistics.mean(max_rss_list) if max_rss_list else 0.0
+def run_single(cmd):
+    t0 = time.perf_counter()
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    _, status, rusage = os.wait4(proc.pid, 0)
+    t1 = time.perf_counter()
+    exit_code = os.waitstatus_to_exitcode(status)
+    if exit_code != 0:
+        raise RuntimeError(f"Command {cmd} failed with exit code {exit_code}")
+    return (t1 - t0) * 1000.0, rusage_maxrss_to_mib(rusage.ru_maxrss)
 
+
+def summarize(values):
+    ordered = sorted(values)
+    n = len(ordered)
+    mean_val = statistics.mean(ordered)
+    std_val = statistics.stdev(ordered) if n > 1 else 0.0
+    ci95 = 1.96 * std_val / math.sqrt(n) if n > 1 else 0.0
     return {
+        "n": n,
         "mean": mean_val,
         "std": std_val,
-        "min": durations[0],
-        "max": durations[-1],
-        "p50": p50,
-        "p95": p95,
-        "p99": p99,
-        "rss_mb": mean_rss
+        "ci95": ci95,
+        "min": ordered[0],
+        "max": ordered[-1],
+        "p50": statistics.median(ordered),
+        "p95": ordered[min(n - 1, int(n * 0.95))],
+        "p99": ordered[min(n - 1, int(n * 0.99))],
     }
 
+
+def measure_runs(cmd, runs=RUNS, warmup=WARMUP):
+    for _ in range(warmup):
+        run_single(cmd)
+
+    durations = []
+    rss_list = []
+    for _ in range(runs):
+        dur_ms, rss_mib = run_single(cmd)
+        durations.append(dur_ms)
+        rss_list.append(rss_mib)
+
+    return {
+        "latency": summarize(durations),
+        "rss": summarize(rss_list),
+    }
+
+
+def get_system_info():
+    node_ver = subprocess.check_output([NODE_BIN, "-v"], text=True).strip()
+    kod_ver = subprocess.check_output([KOD_BIN, "--version"], text=True).strip()
+    cpu_model = platform.processor() or "unknown"
+    if sys.platform == "darwin":
+        try:
+            cpu_model = subprocess.check_output(
+                ["sysctl", "-n", "machdep.cpu.brand_string"], text=True
+            ).strip()
+        except Exception:
+            pass
+    return {
+        "os": f"{platform.system()} {platform.release()} ({platform.machine()})",
+        "cpu": f"{cpu_model} ({os.cpu_count()} logical CPUs)",
+        "node": node_ver,
+        "kod": kod_ver,
+    }
+
+
 def main():
-    print("=" * 60)
-    print(f"  KodKodJS vs Node.js Startup Benchmark ({RUNS} iterations)")
-    print("=" * 60)
+    if not NODE_BIN:
+        raise SystemExit("node binary not found in PATH")
+    if not os.path.exists(KOD_BIN):
+        raise SystemExit(f"release binary not found at {KOD_BIN}; run `cargo build --release`")
+
+    info = get_system_info()
+    print("=" * 96)
+    print(f"  KodKodJS vs Node.js Cold Startup & Per-Process Peak RSS ({RUNS} measured runs, {WARMUP} warmup)")
+    print(f"  OS: {info['os']} | CPU: {info['cpu']}")
+    print(f"  Runtimes: {info['kod']} | Node {info['node']} | Build: cargo build --release")
+    print("=" * 96)
 
     with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as empty_file:
         empty_file.write("")
@@ -68,38 +123,40 @@ def main():
         hello_path = hello_file.name
 
     try:
-        print("\n[1/4] Benchmarking Node.js (empty script)...")
-        node_empty = measure_runs([NODE_BIN, empty_path])
+        scenarios = [
+            ("Node.js (empty)", [NODE_BIN, empty_path]),
+            ("KodKodJS (empty)", [KOD_BIN, empty_path]),
+            ("Node.js (hello.js)", [NODE_BIN, hello_path]),
+            ("KodKodJS (hello.js)", [KOD_BIN, hello_path]),
+        ]
 
-        print("[2/4] Benchmarking KodKodJS (empty script)...")
-        kod_empty = measure_runs([KOD_BIN, empty_path])
+        results = []
+        for idx, (label, cmd) in enumerate(scenarios, start=1):
+            print(f"[{idx}/{len(scenarios)}] Benchmarking {label}...")
+            results.append((label, measure_runs(cmd)))
 
-        print("[3/4] Benchmarking Node.js (console.log hello)...")
-        node_hello = measure_runs([NODE_BIN, hello_path])
-
-        print("[4/4] Benchmarking KodKodJS (console.log hello)...")
-        kod_hello = measure_runs([KOD_BIN, hello_path])
-
-        print("\n" + "=" * 80)
-        print("  SUMMARY RESULTS")
-        print("=" * 80)
-        header = f"{'Runtime & Scenario':<26} | {'Mean (ms)':<10} | {'p50 (ms)':<9} | {'p95 (ms)':<9} | {'p99 (ms)':<9} | {'Peak RSS (MB)':<12}"
+        print("\n" + "=" * 116)
+        header = (
+            f"{'Runtime & Scenario':<22} | {'Mean +- 95% CI (ms)':<21} | {'Stdev':<7} | "
+            f"{'p50':<7} | {'p95':<7} | {'p99':<7} | {'Min/Max (ms)':<15} | {'Peak RSS +- 95% CI (MiB)':<24}"
+        )
         print(header)
         print("-" * len(header))
 
-        rows = [
-            ("Node.js (empty)", node_empty),
-            ("KodKodJS (empty)", kod_empty),
-            ("Node.js (hello.js)", node_hello),
-            ("KodKodJS (hello.js)", kod_hello),
-        ]
-
-        for label, data in rows:
-            print(f"{label:<26} | {data['mean']:<10.2f} | {data['p50']:<9.2f} | {data['p95']:<9.2f} | {data['p99']:<9.2f} | {data['rss_mb']:<12.2f}")
-
+        for label, data in results:
+            lat = data["latency"]
+            rss = data["rss"]
+            lat_ci = f"{lat['mean']:.2f} +- {lat['ci95']:.2f}"
+            minmax = f"{lat['min']:.1f} / {lat['max']:.1f}"
+            rss_ci = f"{rss['mean']:.2f} +- {rss['ci95']:.2f}"
+            print(
+                f"{label:<22} | {lat_ci:<21} | {lat['std']:<7.2f} | "
+                f"{lat['p50']:<7.2f} | {lat['p95']:<7.2f} | {lat['p99']:<7.2f} | {minmax:<15} | {rss_ci:<24}"
+            )
     finally:
         os.remove(empty_path)
         os.remove(hello_path)
+
 
 if __name__ == "__main__":
     main()

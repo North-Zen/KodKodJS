@@ -172,7 +172,7 @@ Setiap task disertai test differential (Fase 4).
 - [x] **8.1 Heap governor diterapkan** — deteksi cgroup sudah benar, tapi angkanya hanya ditampilkan di `--stats` (`http.rs:76-78`). Terapkan ke parameter GC SpiderMonkey (`JSGC_MAX_BYTES`), dan gunakan `RuntimeConfig.max_heap_bytes` (`lib.rs:120-131`).
 - [x] **8.2 Lag event loop sebenarnya** — metrik sekarang adalah durasi step JS, bukan keterlambatan penjadwalan (`lib.rs:3477-3481`); metrik worker tercampur ke `SUPERVISOR` global (`worker.rs:119`). Ukur scheduling delay per runtime; tambahkan hysteresis pada load shedder.
 - [x] **8.3 Adaptive pool** — `kod_tuner/src/pools.rs` tidak pernah resize; tokio di-hard-code `worker_threads(4)` (`http.rs` ±90). Implementasikan, atau hapus klaim dari README.
-- [ ] **8.4 Benchmark valid** — perbaiki pengukuran RSS (`startup_bench.py:23-36`: ukur per-proses), tulis metodologi (hardware, OS, flag build, N run, varians/CI), publikasikan hasil S1.
+- [x] **8.4 Benchmark valid** — perbaiki pengukuran RSS (`startup_bench.py:23-36`: ukur per-proses), tulis metodologi (hardware, OS, flag build, N run, varians/CI), publikasikan hasil S1.
 
 ### Fase 9 — Setelah semua di atas
 
