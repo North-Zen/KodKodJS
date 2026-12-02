@@ -549,7 +549,11 @@
     }
   }
   if (typeof __kod_builtin_fs === 'string') {
-    defineBuiltin('fs', __kod_builtin_fs);
+    const fsMod = defineBuiltin('fs', __kod_builtin_fs);
+    if (fsMod && fsMod.promises) {
+      builtins.set('fs/promises', fsMod.promises);
+      builtins.set('node:fs/promises', fsMod.promises);
+    }
   }
   if (typeof __kod_builtin_buffer === 'string') {
     const bufferMod = defineBuiltin('buffer', __kod_builtin_buffer);

@@ -27,6 +27,7 @@ const BUILTIN_MODULES: &[&str] = &[
     "path",
     "events",
     "fs",
+    "fs/promises",
     "buffer",
     "util",
     "os",

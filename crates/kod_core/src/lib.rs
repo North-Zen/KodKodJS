@@ -48,6 +48,7 @@ pub mod crypto;
 pub mod dgram;
 pub mod dns;
 pub mod esm;
+pub mod fs;
 pub mod http;
 pub mod http2;
 pub mod napi;
@@ -604,6 +605,91 @@ unsafe fn set_string_rval(cx: *mut jsapi::JSContext, vp: *mut JSVal, s: &str) {
     }
 }
 
+unsafe fn js_val_to_bytes(cx: *mut jsapi::JSContext, val: JSVal) -> Vec<u8> {
+    if val.is_string() {
+        if let (Some(cx_non_null), Some(nn)) = (NonNull::new(cx), NonNull::new(val.to_string())) {
+            let cx_wrapped = JSContext::from_ptr(cx_non_null);
+            return jsstr_to_string(&cx_wrapped, nn).into_bytes();
+        }
+        return Vec::new();
+    }
+    if val.is_object() {
+        let obj = val.to_object();
+        if jsapi::JS_IsArrayBufferViewObject(obj)
+            && jsapi::JS::EnsureNonInlineArrayBufferOrView(cx, obj)
+        {
+            let mut len = 0usize;
+            let mut is_shared = false;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            jsapi::js::GetArrayBufferViewLengthAndData(obj, &mut len, &mut is_shared, &mut ptr);
+            if !ptr.is_null() && len > 0 {
+                return std::slice::from_raw_parts(ptr, len).to_vec();
+            }
+            return Vec::new();
+        }
+        if jsapi::JS::IsArrayBufferObject(obj)
+            && jsapi::JS::EnsureNonInlineArrayBufferOrView(cx, obj)
+        {
+            let mut len = 0usize;
+            let mut is_shared = false;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            jsapi::JS::GetArrayBufferLengthAndData(obj, &mut len, &mut is_shared, &mut ptr);
+            if !ptr.is_null() && len > 0 {
+                return std::slice::from_raw_parts(ptr, len).to_vec();
+            }
+            return Vec::new();
+        }
+    }
+    if val.is_int32() {
+        return format!("{}", val.to_int32()).into_bytes();
+    }
+    Vec::new()
+}
+
+unsafe fn bytes_to_uint8array(cx: *mut jsapi::JSContext, bytes: &[u8]) -> Option<JSVal> {
+    let ta = jsapi::JS_NewUint8Array(cx, bytes.len());
+    if ta.is_null() {
+        return None;
+    }
+    if !bytes.is_empty() {
+        if !jsapi::JS::EnsureNonInlineArrayBufferOrView(cx, ta) {
+            return None;
+        }
+        let mut len = 0usize;
+        let mut is_shared = false;
+        let mut dst: *mut u8 = std::ptr::null_mut();
+        jsapi::js::GetArrayBufferViewLengthAndData(ta, &mut len, &mut is_shared, &mut dst);
+        if !dst.is_null() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len().min(len));
+        }
+    }
+    Some(ObjectValue(ta))
+}
+
+unsafe fn js_arg_string(cx: *mut jsapi::JSContext, val: JSVal) -> Option<String> {
+    if !val.is_string() {
+        return None;
+    }
+    let cx_non_null = NonNull::new(cx)?;
+    let nn = NonNull::new(val.to_string())?;
+    let cx_wrapped = JSContext::from_ptr(cx_non_null);
+    Some(jsstr_to_string(&cx_wrapped, nn))
+}
+
+unsafe fn js_arg_opt_u64(val: JSVal) -> Option<u64> {
+    if val.is_null_or_undefined() {
+        None
+    } else if val.is_int32() {
+        let i = val.to_int32();
+        (i >= 0).then_some(i as u64)
+    } else if val.is_double() {
+        let d = val.to_double();
+        (d.is_finite() && d >= 0.0).then_some(d as u64)
+    } else {
+        None
+    }
+}
+
 unsafe extern "C" fn native_read_file_sync(
     cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,
@@ -619,44 +705,18 @@ unsafe extern "C" fn native_read_file_sync(
             false
         };
 
-        if arg.is_string() {
-            let jsstr = arg.to_string();
-            if let Some(non_null) = NonNull::new(jsstr) {
-                if let Some(cx_non_null) = NonNull::new(cx) {
-                    let cx_wrapped = JSContext::from_ptr(cx_non_null);
-                    let path = jsstr_to_string(&cx_wrapped, non_null);
-                    if is_binary {
-                        match std::fs::read(&path) {
-                            Ok(bytes) => {
-                                let hex = crate::zlib::bytes_to_hex(&bytes);
-                                set_string_rval(cx, vp, &hex);
-                                return true;
-                            }
-                            Err(_) => {
-                                *vp = NullValue();
-                                return true;
-                            }
-                        }
-                    } else {
-                        match std::fs::read_to_string(&path) {
-                            Ok(content) => {
-                                set_string_rval(cx, vp, &content);
-                                return true;
-                            }
-                            Err(_) => match std::fs::read(&path) {
-                                Ok(bytes) => {
-                                    let hex = crate::zlib::bytes_to_hex(&bytes);
-                                    set_string_rval(cx, vp, &hex);
-                                    return true;
-                                }
-                                Err(_) => {
-                                    *vp = NullValue();
-                                    return true;
-                                }
-                            },
-                        }
+        if let Some(path) = js_arg_string(cx, arg) {
+            if is_binary {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    if let Some(jsval) = bytes_to_uint8array(cx, &bytes) {
+                        *vp = jsval;
+                        return true;
                     }
                 }
+            } else if let Ok(bytes) = std::fs::read(&path) {
+                let text = String::from_utf8_lossy(&bytes);
+                set_string_rval(cx, vp, &text);
+                return true;
             }
         }
     }
@@ -673,54 +733,10 @@ unsafe extern "C" fn native_write_file_sync(
     if args.argc_ >= 2 {
         let path_arg = *args.argv_.add(0);
         let data_arg = *args.argv_.add(1);
-        let is_hex = if args.argc_ >= 3 {
-            let h_arg = *args.argv_.add(2);
-            h_arg.is_boolean() && h_arg.to_boolean()
-        } else {
-            false
-        };
-
-        if path_arg.is_string() {
-            if let Some(cx_non_null) = NonNull::new(cx) {
-                let cx_wrapped = JSContext::from_ptr(cx_non_null);
-                let path =
-                    jsstr_to_string(&cx_wrapped, NonNull::new(path_arg.to_string()).unwrap());
-
-                if is_hex && data_arg.is_string() {
-                    let hex =
-                        jsstr_to_string(&cx_wrapped, NonNull::new(data_arg.to_string()).unwrap());
-                    if let Some(bytes) = crate::zlib::hex_to_bytes(&hex) {
-                        match std::fs::write(&path, &bytes) {
-                            Ok(_) => {
-                                *vp = BooleanValue(true);
-                                return true;
-                            }
-                            Err(_) => {
-                                *vp = BooleanValue(false);
-                                return true;
-                            }
-                        }
-                    }
-                }
-
-                let data = if data_arg.is_string() {
-                    jsstr_to_string(&cx_wrapped, NonNull::new(data_arg.to_string()).unwrap())
-                } else if data_arg.is_int32() {
-                    format!("{}", data_arg.to_int32())
-                } else {
-                    String::new()
-                };
-                match std::fs::write(&path, data) {
-                    Ok(_) => {
-                        *vp = BooleanValue(true);
-                        return true;
-                    }
-                    Err(_) => {
-                        *vp = BooleanValue(false);
-                        return true;
-                    }
-                }
-            }
+        if let Some(path) = js_arg_string(cx, path_arg) {
+            let bytes = js_val_to_bytes(cx, data_arg);
+            *vp = BooleanValue(std::fs::write(&path, &bytes).is_ok());
+            return true;
         }
     }
     *vp = BooleanValue(false);
@@ -863,6 +879,346 @@ unsafe extern "C" fn native_rm_sync(
         }
     }
     *vp = BooleanValue(false);
+    true
+}
+
+fn fs_err_json(err: std::io::Error) -> String {
+    let code = if err.to_string().starts_with("EBADF") {
+        "EBADF"
+    } else {
+        fs::io_error_to_code(&err)
+    };
+    serde_json::json!({
+        "ok": false,
+        "errCode": code,
+        "errMessage": err.to_string(),
+    })
+    .to_string()
+}
+
+unsafe extern "C" fn native_fs_sync(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let op = if args.argc_ >= 1 {
+        js_arg_string(cx, *args.argv_.add(0)).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let a1 = if args.argc_ >= 2 {
+        *args.argv_.add(1)
+    } else {
+        UndefinedValue()
+    };
+    let a2 = if args.argc_ >= 3 {
+        *args.argv_.add(2)
+    } else {
+        UndefinedValue()
+    };
+    let a3 = if args.argc_ >= 4 {
+        *args.argv_.add(3)
+    } else {
+        UndefinedValue()
+    };
+
+    let json = match op.as_str() {
+        "appendFile" => {
+            let path = js_arg_string(cx, a1).unwrap_or_default();
+            let bytes = js_val_to_bytes(cx, a2);
+            match fs::append_file_sync(&path, &bytes) {
+                Ok(()) => r#"{"ok":true}"#.to_string(),
+                Err(e) => fs_err_json(e),
+            }
+        }
+        "writeFile" => {
+            let path = js_arg_string(cx, a1).unwrap_or_default();
+            let bytes = js_val_to_bytes(cx, a2);
+            match std::fs::write(&path, &bytes) {
+                Ok(()) => r#"{"ok":true}"#.to_string(),
+                Err(e) => fs_err_json(e),
+            }
+        }
+        "readdir" => {
+            let path = js_arg_string(cx, a1).unwrap_or_default();
+            match fs::readdir_sync(&path) {
+                Ok(entries) => serde_json::json!({ "ok": true, "entries": entries }).to_string(),
+                Err(e) => fs_err_json(e),
+            }
+        }
+        "unlink" => {
+            let path = js_arg_string(cx, a1).unwrap_or_default();
+            match std::fs::remove_file(&path) {
+                Ok(()) => r#"{"ok":true}"#.to_string(),
+                Err(e) => fs_err_json(e),
+            }
+        }
+        "rmdir" => {
+            let path = js_arg_string(cx, a1).unwrap_or_default();
+            match std::fs::remove_dir(&path) {
+                Ok(()) => r#"{"ok":true}"#.to_string(),
+                Err(e) => fs_err_json(e),
+            }
+        }
+        "rename" => {
+            let old_p = js_arg_string(cx, a1).unwrap_or_default();
+            let new_p = js_arg_string(cx, a2).unwrap_or_default();
+            match std::fs::rename(&old_p, &new_p) {
+                Ok(()) => r#"{"ok":true}"#.to_string(),
+                Err(e) => fs_err_json(e),
+            }
+        }
+        "stat" | "lstat" => {
+            let path = js_arg_string(cx, a1).unwrap_or_default();
+            match fs::stat_sync(&path, op == "stat") {
+                Ok(st) => serde_json::json!({ "ok": true, "stat": st }).to_string(),
+                Err(e) => fs_err_json(e),
+            }
+        }
+        "mkdir" => {
+            let path = js_arg_string(cx, a1).unwrap_or_default();
+            let recursive = a2.is_boolean() && a2.to_boolean();
+            let res = if recursive {
+                std::fs::create_dir_all(&path)
+            } else {
+                std::fs::create_dir(&path)
+            };
+            match res {
+                Ok(()) => r#"{"ok":true}"#.to_string(),
+                Err(e) => fs_err_json(e),
+            }
+        }
+        "rm" => {
+            let path = js_arg_string(cx, a1).unwrap_or_default();
+            let recursive = a2.is_boolean() && a2.to_boolean();
+            let force = a3.is_boolean() && a3.to_boolean();
+            match fs::rm_sync(&path, recursive, force) {
+                Ok(()) => r#"{"ok":true}"#.to_string(),
+                Err(e) => fs_err_json(e),
+            }
+        }
+        "open" => {
+            let path = js_arg_string(cx, a1).unwrap_or_default();
+            let flags = js_arg_string(cx, a2).unwrap_or_else(|| "r".to_string());
+            match fs::open_sync(&path, &flags) {
+                Ok(fd) => serde_json::json!({ "ok": true, "fd": fd }).to_string(),
+                Err(e) => fs_err_json(e),
+            }
+        }
+        "close" => {
+            let fd = if a1.is_int32() { a1.to_int32() } else { -1 };
+            match fs::close_sync(fd) {
+                Ok(()) => r#"{"ok":true}"#.to_string(),
+                Err(e) => fs_err_json(e),
+            }
+        }
+        "fstat" => {
+            let fd = if a1.is_int32() { a1.to_int32() } else { -1 };
+            match fs::fstat_sync(fd) {
+                Ok(st) => serde_json::json!({ "ok": true, "stat": st }).to_string(),
+                Err(e) => fs_err_json(e),
+            }
+        }
+        "write_fd" => {
+            let fd = if a1.is_int32() { a1.to_int32() } else { -1 };
+            let bytes = js_val_to_bytes(cx, a2);
+            let pos = js_arg_opt_u64(a3);
+            match fs::write_fd_sync(fd, &bytes, pos) {
+                Ok(n) => serde_json::json!({ "ok": true, "bytesCount": n }).to_string(),
+                Err(e) => fs_err_json(e),
+            }
+        }
+        _ => serde_json::json!({
+            "ok": false,
+            "errCode": "EINVAL",
+            "errMessage": format!("Unsupported fs sync op: {op}"),
+        })
+        .to_string(),
+    };
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_fs_read_fd_sync(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let fd = if args.argc_ >= 1 && (*args.argv_.add(0)).is_int32() {
+        (*args.argv_.add(0)).to_int32()
+    } else {
+        -1
+    };
+    let len = if args.argc_ >= 2 {
+        js_arg_opt_u64(*args.argv_.add(1)).unwrap_or(0) as usize
+    } else {
+        0
+    };
+    let pos = if args.argc_ >= 3 {
+        js_arg_opt_u64(*args.argv_.add(2))
+    } else {
+        None
+    };
+    match fs::read_fd_sync(fd, len, pos) {
+        Ok(bytes) => {
+            if let Some(jsval) = bytes_to_uint8array(cx, &bytes) {
+                *vp = jsval;
+                return true;
+            }
+            set_string_rval(
+                cx,
+                vp,
+                r#"{"ok":false,"errCode":"ENOMEM","errMessage":"Allocation failed"}"#,
+            );
+        }
+        Err(e) => {
+            set_string_rval(cx, vp, &fs_err_json(e));
+        }
+    }
+    true
+}
+
+unsafe extern "C" fn native_fs_async(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let op_name = if args.argc_ >= 1 {
+        js_arg_string(cx, *args.argv_.add(0)).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let a1 = if args.argc_ >= 2 {
+        *args.argv_.add(1)
+    } else {
+        UndefinedValue()
+    };
+    let a2 = if args.argc_ >= 3 {
+        *args.argv_.add(2)
+    } else {
+        UndefinedValue()
+    };
+    let a3 = if args.argc_ >= 4 {
+        *args.argv_.add(3)
+    } else {
+        UndefinedValue()
+    };
+
+    let fs_op = match op_name.as_str() {
+        "readFile" => fs::FsOp::ReadFile {
+            path: js_arg_string(cx, a1).unwrap_or_default(),
+            utf8: a2.is_boolean() && a2.to_boolean(),
+        },
+        "writeFile" => fs::FsOp::WriteFile {
+            path: js_arg_string(cx, a1).unwrap_or_default(),
+            bytes: js_val_to_bytes(cx, a2),
+        },
+        "appendFile" => fs::FsOp::AppendFile {
+            path: js_arg_string(cx, a1).unwrap_or_default(),
+            bytes: js_val_to_bytes(cx, a2),
+        },
+        "stat" => fs::FsOp::Stat {
+            path: js_arg_string(cx, a1).unwrap_or_default(),
+            follow_symlinks: true,
+        },
+        "lstat" => fs::FsOp::Stat {
+            path: js_arg_string(cx, a1).unwrap_or_default(),
+            follow_symlinks: false,
+        },
+        "fstat" => fs::FsOp::Fstat {
+            fd: if a1.is_int32() { a1.to_int32() } else { -1 },
+        },
+        "readdir" => fs::FsOp::Readdir {
+            path: js_arg_string(cx, a1).unwrap_or_default(),
+        },
+        "mkdir" => fs::FsOp::Mkdir {
+            path: js_arg_string(cx, a1).unwrap_or_default(),
+            recursive: a2.is_boolean() && a2.to_boolean(),
+        },
+        "rm" => fs::FsOp::Rm {
+            path: js_arg_string(cx, a1).unwrap_or_default(),
+            recursive: a2.is_boolean() && a2.to_boolean(),
+            force: a3.is_boolean() && a3.to_boolean(),
+        },
+        "rmdir" => fs::FsOp::Rmdir {
+            path: js_arg_string(cx, a1).unwrap_or_default(),
+        },
+        "unlink" => fs::FsOp::Unlink {
+            path: js_arg_string(cx, a1).unwrap_or_default(),
+        },
+        "rename" => fs::FsOp::Rename {
+            old_path: js_arg_string(cx, a1).unwrap_or_default(),
+            new_path: js_arg_string(cx, a2).unwrap_or_default(),
+        },
+        "open" => fs::FsOp::Open {
+            path: js_arg_string(cx, a1).unwrap_or_default(),
+            flags: js_arg_string(cx, a2).unwrap_or_else(|| "r".to_string()),
+        },
+        "close" => fs::FsOp::Close {
+            fd: if a1.is_int32() { a1.to_int32() } else { -1 },
+        },
+        "read_fd" => fs::FsOp::ReadFd {
+            fd: if a1.is_int32() { a1.to_int32() } else { -1 },
+            len: js_arg_opt_u64(a2).unwrap_or(0) as usize,
+            position: js_arg_opt_u64(a3),
+        },
+        "write_fd" => fs::FsOp::WriteFd {
+            fd: if a1.is_int32() { a1.to_int32() } else { -1 },
+            bytes: js_val_to_bytes(cx, a2),
+            position: js_arg_opt_u64(a3),
+        },
+        _ => {
+            *vp = DoubleValue(0.0);
+            return true;
+        }
+    };
+
+    let req_id = fs::enqueue_op(cx as usize, fs_op);
+    *vp = DoubleValue(req_id as f64);
+    true
+}
+
+unsafe extern "C" fn native_fs_poll_events(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let events = fs::poll_events_for_cx(cx as usize);
+    let json = serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_string());
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_fs_take_bytes(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let req_id = if args.argc_ >= 1 {
+        js_arg_opt_u64(*args.argv_.add(0)).unwrap_or(0)
+    } else {
+        0
+    };
+    if let Some(bytes) = fs::take_bytes(req_id) {
+        if let Some(jsval) = bytes_to_uint8array(cx, &bytes) {
+            *vp = jsval;
+            return true;
+        }
+    }
+    *vp = NullValue();
+    true
+}
+
+unsafe extern "C" fn native_fs_has_pending(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    *vp = BooleanValue(fs::has_pending_for_cx(cx as usize));
     true
 }
 
@@ -3299,6 +3655,12 @@ impl Runtime {
                     ("__kod_stat_sync", native_stat_sync, 1),
                     ("__kod_mkdir_sync", native_mkdir_sync, 2),
                     ("__kod_rm_sync", native_rm_sync, 3),
+                    ("__kod_fs_sync", native_fs_sync, 4),
+                    ("__kod_fs_read_fd_sync", native_fs_read_fd_sync, 3),
+                    ("__kod_fs_async", native_fs_async, 4),
+                    ("__kod_fs_poll_events", native_fs_poll_events, 0),
+                    ("__kod_fs_take_bytes", native_fs_take_bytes, 1),
+                    ("__kod_fs_has_pending", native_fs_has_pending, 0),
                     ("__kod_cwd", native_cwd, 0),
                     ("__kod_pid", native_pid, 0),
                     ("__kod_read_line", native_read_line, 0),
@@ -3562,6 +3924,24 @@ impl Runtime {
                             __kod_napi_poll_async_work();
                         }} catch (err) {{
                             dispatchUncaught(err);
+                        }}
+                    }}
+
+                    if (typeof __kod_fs_poll_events === 'function' && globalThis.__kod_fs_callbacks && globalThis.__kod_fs_callbacks.size > 0) {{
+                        const rawFs = __kod_fs_poll_events();
+                        if (rawFs && rawFs !== '[]') {{
+                            const fsEvents = JSON.parse(rawFs);
+                            for (const ev of fsEvents) {{
+                                const cb = globalThis.__kod_fs_callbacks.get(ev.id);
+                                globalThis.__kod_fs_callbacks.delete(ev.id);
+                                if (cb) {{
+                                    try {{
+                                        cb(ev);
+                                    }} catch (err) {{
+                                        dispatchUncaught(err);
+                                    }}
+                                }}
+                            }}
                         }}
                     }}
 
@@ -3938,7 +4318,8 @@ impl Runtime {
                         }}
                     }}
                     const hasNapiAsync = typeof __kod_napi_has_async_work === 'function' && __kod_napi_has_async_work();
-                    return hasServers || hasClients || hasH2Servers || hasH2Sessions || hasNetServers || hasNetSockets || hasDgramSockets || hasTlsServers || hasTlsSockets || hasWsSockets || hasWsServers || hasChildren || hasWorkers || hasParentPort || hasNapiAsync;
+                    const hasFsAsync = (globalThis.__kod_fs_callbacks && globalThis.__kod_fs_callbacks.size > 0) || (typeof __kod_fs_has_pending === 'function' && __kod_fs_has_pending());
+                    return hasServers || hasClients || hasH2Servers || hasH2Sessions || hasNetServers || hasNetSockets || hasDgramSockets || hasTlsServers || hasTlsSockets || hasWsSockets || hasWsServers || hasChildren || hasWorkers || hasParentPort || hasNapiAsync || hasFsAsync;
                 }}
 
                 globalThis.__kod_has_pending_work = () => !(typeof __kod_worker_is_terminated === 'function' && __kod_worker_is_terminated()) && (__active_timers.size > 0 || __kod_has_async_work());
