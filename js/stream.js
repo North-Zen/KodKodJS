@@ -83,6 +83,8 @@ class Readable extends Stream {
     this._readableLength = 0;
     this._reading = false;
     this._destroyed = false;
+    this._endEmitted = false;
+    this._flushScheduled = false;
 
     if (typeof options.read === 'function') {
       this._read = options.read;
@@ -105,9 +107,27 @@ class Readable extends Stream {
     if (this.readableFlowing !== true) {
       this.readableFlowing = true;
       this.emit('resume');
-      this._flushBuffer();
+      // Like Node, start flowing on a later tick so that listeners attached right after
+      // `on('data')` (for example 'end') are registered before anything is emitted.
+      this._scheduleFlush();
     }
     return this;
+  }
+
+  _scheduleFlush() {
+    if (this._flushScheduled) return;
+    this._flushScheduled = true;
+    queueMicrotask(() => {
+      this._flushScheduled = false;
+      this._flushBuffer();
+    });
+  }
+
+  _emitEnd() {
+    if (this._endEmitted) return;
+    this._endEmitted = true;
+    this.emit('end');
+    this.emit('close');
   }
 
   isPaused() {
@@ -124,9 +144,9 @@ class Readable extends Stream {
 
     if (chunk === null) {
       this.readableEnded = true;
-      if (this._readableBuffer.length === 0) {
-        this.emit('end');
-        this.emit('close');
+      // 'end' is only emitted once the stream is being consumed (flowing), never before.
+      if (this._readableBuffer.length === 0 && this.readableFlowing === true && !this._flushScheduled) {
+        this._emitEnd();
       }
       return false;
     }
@@ -143,7 +163,7 @@ class Readable extends Stream {
       this._flushBuffer();
     } else if (this.readableFlowing === null && this.listenerCount('data') > 0) {
       this.readableFlowing = true;
-      this._flushBuffer();
+      this._scheduleFlush();
     }
 
     return this._readableLength < this.readableHighWaterMark;
@@ -164,9 +184,8 @@ class Readable extends Stream {
         this.emit('data', out);
       }
 
-      if (this.readableEnded && this._readableBuffer.length === 0) {
-        this.emit('end');
-        this.emit('close');
+      if (this.readableFlowing && this.readableEnded && this._readableBuffer.length === 0) {
+        this._emitEnd();
       }
     } finally {
       this._reading = false;
@@ -176,13 +195,13 @@ class Readable extends Stream {
   read(size) {
     if (this._readableBuffer.length === 0) {
       this._read(size || this.readableHighWaterMark);
+      if (this.readableEnded) this._emitEnd();
       return null;
     }
     const chunk = this._readableBuffer.shift();
     this._readableLength = Math.max(0, this._readableLength - chunkByteSize(chunk, this._objectMode));
     if (this.readableEnded && this._readableBuffer.length === 0) {
-      this.emit('end');
-      this.emit('close');
+      this._emitEnd();
     }
     return chunk;
   }
