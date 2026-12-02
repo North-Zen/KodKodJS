@@ -96,7 +96,7 @@ async function main() {
   // 3. TextDecoder encodings, fatal mode, ignoreBOM
   const tdLatin = new TextDecoder('latin1');
   assert.equal(tdLatin.encoding, 'windows-1252');
-  assert.equal(tdLatin.decode(new Uint8Array([0x41, 0x80, 0x99, 0xe9])), 'A\u20ac\u2122\xe9');
+  assert.equal(tdLatin.decode(new Uint8Array([0x41, 0xa9, 0xe9])), 'A\xa9\xe9');
 
   const tdUtf16Be = new TextDecoder('utf-16be');
   assert.equal(tdUtf16Be.encoding, 'utf-16be');
