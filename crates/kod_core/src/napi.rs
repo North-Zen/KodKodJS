@@ -225,12 +225,38 @@ pub struct NapiDeferredImpl {
     promise: RootedTraceableBox<Heap<*mut jsapi::JSObject>>,
 }
 
-pub struct NapiAsyncWorkImpl {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AsyncWorkPhase {
+    Idle,
+    Queued,
+    Running,
+    Cancelled,
+    Completed,
+}
+
+struct NapiAsyncWorkInner {
+    phase: AsyncWorkPhase,
+    deleted: bool,
+    completion_status: napi_status,
+}
+
+pub struct NapiAsyncWorkState {
     env: napi_env,
     cx_id: usize,
     execute: napi_async_execute_callback,
     complete: napi_async_complete_callback,
     data: *mut c_void,
+    inner: Mutex<NapiAsyncWorkInner>,
+}
+
+// SAFETY: Worker threads only pass `env` and `data` opaquely to the user's `execute` callback
+// per the N-API contract; JS completion runs exclusively on the owning JS thread.
+unsafe impl Send for NapiAsyncWorkState {}
+// SAFETY: Shared via `Arc` between the owning JS thread and the N-API worker pool with `inner` Mutex synchronization.
+unsafe impl Sync for NapiAsyncWorkState {}
+
+pub struct NapiAsyncWorkImpl {
+    state: Arc<NapiAsyncWorkState>,
 }
 
 struct TsfnQueueState {
@@ -325,14 +351,100 @@ unsafe impl<T> Send for SendPtr<T> {}
 #[derive(Default)]
 struct AsyncWorkRegistry {
     in_flight_by_cx: HashMap<usize, usize>,
-    completed: VecDeque<(SendPtr<NapiAsyncWorkImpl>, usize)>,
+    completed: VecDeque<(Arc<NapiAsyncWorkState>, usize)>,
+}
+
+struct NapiAsyncPool {
+    queue: Mutex<VecDeque<Arc<NapiAsyncWorkState>>>,
+    condvar: Condvar,
 }
 
 static NAPI_ASYNC_REGISTRY: OnceLock<Mutex<AsyncWorkRegistry>> = OnceLock::new();
+static NAPI_ASYNC_POOL: OnceLock<NapiAsyncPool> = OnceLock::new();
 static ACTIVE_TSFNS: OnceLock<Mutex<Vec<Arc<NapiThreadsafeFunctionImpl>>>> = OnceLock::new();
 
 fn async_registry() -> &'static Mutex<AsyncWorkRegistry> {
     NAPI_ASYNC_REGISTRY.get_or_init(|| Mutex::new(AsyncWorkRegistry::default()))
+}
+
+fn async_pool_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(2, 8)
+}
+
+fn async_pool() -> &'static NapiAsyncPool {
+    NAPI_ASYNC_POOL.get_or_init(|| {
+        let worker_count = async_pool_worker_count();
+        let pool = NapiAsyncPool {
+            queue: Mutex::new(VecDeque::new()),
+            condvar: Condvar::new(),
+        };
+        for idx in 0..worker_count {
+            let _ = std::thread::Builder::new()
+                .name(format!("kod-napi-async-{idx}"))
+                .spawn(|| loop {
+                    let pool = async_pool();
+                    let work = {
+                        let mut q = pool.queue.lock().unwrap();
+                        loop {
+                            if let Some(item) = q.pop_front() {
+                                break item;
+                            }
+                            q = pool.condvar.wait(q).unwrap();
+                        }
+                    };
+                    let should_run = {
+                        let mut inner = work.inner.lock().unwrap();
+                        if inner.deleted && inner.phase == AsyncWorkPhase::Queued {
+                            inner.phase = AsyncWorkPhase::Completed;
+                            drop(inner);
+                            let mut reg = async_registry().lock().unwrap();
+                            if let Some(in_flight) = reg.in_flight_by_cx.get_mut(&work.cx_id) {
+                                *in_flight = in_flight.saturating_sub(1);
+                                if *in_flight == 0 {
+                                    reg.in_flight_by_cx.remove(&work.cx_id);
+                                }
+                            }
+                            false
+                        } else if inner.phase == AsyncWorkPhase::Queued {
+                            inner.phase = AsyncWorkPhase::Running;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !should_run {
+                        continue;
+                    }
+                    if let Some(exec_fn) = work.execute {
+                        // SAFETY: `work.env` and `work.data` were validated on queue; C addons may
+                        // use `data` on the worker thread and must not touch JS state through `env`.
+                        unsafe { exec_fn(work.env, work.data) };
+                    }
+                    let deleted = {
+                        let mut inner = work.inner.lock().unwrap();
+                        inner.phase = AsyncWorkPhase::Completed;
+                        inner.completion_status = napi_ok;
+                        inner.deleted
+                    };
+                    let mut reg = async_registry().lock().unwrap();
+                    if deleted {
+                        if let Some(in_flight) = reg.in_flight_by_cx.get_mut(&work.cx_id) {
+                            *in_flight = in_flight.saturating_sub(1);
+                            if *in_flight == 0 {
+                                reg.in_flight_by_cx.remove(&work.cx_id);
+                            }
+                        }
+                    } else {
+                        let cx_id = work.cx_id;
+                        reg.completed.push_back((work, cx_id));
+                    }
+                });
+        }
+        pool
+    })
 }
 
 fn active_tsfns() -> &'static Mutex<Vec<Arc<NapiThreadsafeFunctionImpl>>> {
@@ -373,7 +485,7 @@ pub fn has_async_work_for_cx(raw_cx: *mut jsapi::JSContext) -> bool {
 /// Caller must pass a valid SpiderMonkey context and JS object pointers on the active JS thread.
 pub unsafe fn poll_async_work(raw_cx: *mut jsapi::JSContext) -> usize {
     let cx_id = raw_cx as usize;
-    let items: Vec<SendPtr<NapiAsyncWorkImpl>> = {
+    let items: Vec<Arc<NapiAsyncWorkState>> = {
         let mut reg = async_registry().lock().unwrap();
         let mut mine = Vec::new();
         let mut remaining = VecDeque::with_capacity(reg.completed.len());
@@ -396,18 +508,21 @@ pub unsafe fn poll_async_work(raw_cx: *mut jsapi::JSContext) -> usize {
         mine
     };
     let mut count = items.len();
-    for item in items {
-        let work = item.0;
-        if work.is_null() {
+    for work in items {
+        let (deleted, status) = {
+            let inner = work.inner.lock().unwrap();
+            (inner.deleted, inner.completion_status)
+        };
+        if deleted {
             continue;
         }
-        let env = (*work).env;
-        let complete = (*work).complete;
-        let data = (*work).data;
+        let env = work.env;
+        let complete = work.complete;
+        let data = work.data;
         if !env.is_null() {
             let scope = (*env).push_scope(false);
             if let Some(cb) = complete {
-                cb(env, napi_ok, data);
+                cb(env, status, data);
             }
             let _ = (*env).pop_scope(scope);
         }
@@ -3427,11 +3542,18 @@ pub unsafe extern "C" fn napi_create_async_work(
         return napi_invalid_arg;
     }
     let work = Box::new(NapiAsyncWorkImpl {
-        env,
-        cx_id: (*env).cx as usize,
-        execute,
-        complete,
-        data,
+        state: Arc::new(NapiAsyncWorkState {
+            env,
+            cx_id: (*env).cx as usize,
+            execute,
+            complete,
+            data,
+            inner: Mutex::new(NapiAsyncWorkInner {
+                phase: AsyncWorkPhase::Idle,
+                deleted: false,
+                completion_status: napi_ok,
+            }),
+        }),
     });
     *result = Box::into_raw(work);
     (*env).clear_error()
@@ -3447,7 +3569,12 @@ pub unsafe extern "C" fn napi_delete_async_work(
     if env.is_null() || work.is_null() {
         return napi_invalid_arg;
     }
-    drop(Box::from_raw(work));
+    let boxed = Box::from_raw(work);
+    {
+        let mut inner = boxed.state.inner.lock().unwrap();
+        inner.deleted = true;
+    }
+    drop(boxed);
     (*env).clear_error()
 }
 
@@ -3461,25 +3588,64 @@ pub unsafe extern "C" fn napi_queue_async_work(
     if env.is_null() || work.is_null() {
         return napi_invalid_arg;
     }
-    let cx_id = (*work).cx_id;
+    let state = Arc::clone(&(*work).state);
+    {
+        let mut inner = state.inner.lock().unwrap();
+        if inner.deleted
+            || matches!(
+                inner.phase,
+                AsyncWorkPhase::Queued | AsyncWorkPhase::Running
+            )
+        {
+            return (*env).set_error(
+                napi_generic_failure,
+                "Async work is already queued or running",
+            );
+        }
+        inner.phase = AsyncWorkPhase::Queued;
+        inner.completion_status = napi_ok;
+    }
     {
         let mut reg = async_registry().lock().unwrap();
-        *reg.in_flight_by_cx.entry(cx_id).or_insert(0) += 1;
+        *reg.in_flight_by_cx.entry(state.cx_id).or_insert(0) += 1;
     }
-    let send_work = SendPtr(work);
-    let send_env = SendPtr((*work).env);
-    let send_data = SendPtr((*work).data);
-    let execute = (*work).execute;
-    std::thread::spawn(move || {
-        let w = send_work;
-        let e = send_env;
-        let d = send_data;
-        if let Some(exec_fn) = execute {
-            exec_fn(e.0, d.0);
+    let pool = async_pool();
+    {
+        let mut q = pool.queue.lock().unwrap();
+        q.push_back(state);
+    }
+    pool.condvar.notify_one();
+    (*env).clear_error()
+}
+
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
+#[no_mangle]
+pub unsafe extern "C" fn napi_cancel_async_work(
+    env: napi_env,
+    work: napi_async_work,
+) -> napi_status {
+    if env.is_null() || work.is_null() {
+        return napi_invalid_arg;
+    }
+    let state = Arc::clone(&(*work).state);
+    {
+        let mut inner = state.inner.lock().unwrap();
+        if inner.deleted || inner.phase != AsyncWorkPhase::Queued {
+            return (*env).set_error(
+                napi_generic_failure,
+                "Async work is not queued and cannot be cancelled",
+            );
         }
-        let mut reg = async_registry().lock().unwrap();
-        reg.completed.push_back((w, cx_id));
-    });
+        inner.phase = AsyncWorkPhase::Cancelled;
+        inner.completion_status = napi_cancelled;
+    }
+    let cx_id = state.cx_id;
+    async_registry()
+        .lock()
+        .unwrap()
+        .completed
+        .push_back((state, cx_id));
     (*env).clear_error()
 }
 
@@ -3896,7 +4062,7 @@ unsafe impl Sync for SyncPtr {}
 /// Keeps all N-API symbols referenced so the linker preserves them in `.dynsym`
 /// when `-Wl,--export-dynamic` is enabled.
 #[used]
-static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 88] = [
+static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 89] = [
     SyncPtr(napi_module_register as *const ()),
     SyncPtr(napi_open_handle_scope as *const ()),
     SyncPtr(napi_close_handle_scope as *const ()),
@@ -3975,6 +4141,7 @@ static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 88] = [
     SyncPtr(napi_create_async_work as *const ()),
     SyncPtr(napi_delete_async_work as *const ()),
     SyncPtr(napi_queue_async_work as *const ()),
+    SyncPtr(napi_cancel_async_work as *const ()),
     SyncPtr(napi_create_threadsafe_function as *const ()),
     SyncPtr(napi_call_threadsafe_function as *const ()),
     SyncPtr(napi_release_threadsafe_function as *const ()),
@@ -4733,6 +4900,146 @@ mod tests {
             assert_eq!(CALLS.load(Ordering::SeqCst), 1);
             assert_eq!(FINALIZED.load(Ordering::SeqCst), 2);
             assert!(!has_async_work_for_cx(raw_cx));
+        });
+    }
+
+    #[test]
+    fn async_work_bounded_pool_cancel_and_delete_before_complete() {
+        struct SharedGate {
+            state: Mutex<(bool, usize)>,
+            cv: Condvar,
+            ran_cancelled_exec: AtomicBool,
+            results: Mutex<Vec<(usize, napi_status)>>,
+        }
+        struct JobCtx {
+            id: usize,
+            gate: Arc<SharedGate>,
+            is_cancel_target: bool,
+        }
+
+        unsafe extern "C" fn exec_cb(_env: napi_env, data: *mut c_void) {
+            let ctx = &*(data as *const JobCtx);
+            if ctx.is_cancel_target {
+                ctx.gate.ran_cancelled_exec.store(true, Ordering::SeqCst);
+                return;
+            }
+            let mut lock = ctx.gate.state.lock().unwrap();
+            lock.1 += 1;
+            ctx.gate.cv.notify_all();
+            while !lock.0 {
+                lock = ctx.gate.cv.wait(lock).unwrap();
+            }
+        }
+
+        unsafe extern "C" fn complete_cb(_env: napi_env, status: napi_status, data: *mut c_void) {
+            let ctx = &*(data as *const JobCtx);
+            ctx.gate.results.lock().unwrap().push((ctx.id, status));
+        }
+
+        run_with_napi_env(|env, cx, _global| unsafe {
+            let raw_cx = cx.raw_cx();
+            let pool_size = async_pool_worker_count();
+            assert!(pool_size >= 2);
+
+            let gate = Arc::new(SharedGate {
+                state: Mutex::new((false, 0)),
+                cv: Condvar::new(),
+                ran_cancelled_exec: AtomicBool::new(false),
+                results: Mutex::new(Vec::new()),
+            });
+
+            let mut job_boxes: Vec<Box<JobCtx>> = Vec::new();
+            let mut works: Vec<napi_async_work> = Vec::new();
+            for id in 0..pool_size {
+                let mut job = Box::new(JobCtx {
+                    id,
+                    gate: Arc::clone(&gate),
+                    is_cancel_target: false,
+                });
+                let data_ptr: *mut c_void = (&mut *job as *mut JobCtx).cast();
+                job_boxes.push(job);
+                let mut w: napi_async_work = ptr::null_mut();
+                assert_eq!(
+                    napi_create_async_work(
+                        env,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        Some(exec_cb),
+                        Some(complete_cb),
+                        data_ptr,
+                        &mut w,
+                    ),
+                    napi_ok
+                );
+                assert_eq!(napi_queue_async_work(env, w), napi_ok);
+                works.push(w);
+            }
+
+            // Wait until all bounded workers are occupied so an extra job stays Queued.
+            {
+                let mut lock = gate.state.lock().unwrap();
+                while lock.1 < pool_size {
+                    lock = gate.cv.wait(lock).unwrap();
+                }
+            }
+
+            let mut cancel_job = Box::new(JobCtx {
+                id: pool_size,
+                gate: Arc::clone(&gate),
+                is_cancel_target: true,
+            });
+            let mut cancel_work: napi_async_work = ptr::null_mut();
+            assert_eq!(
+                napi_create_async_work(
+                    env,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    Some(exec_cb),
+                    Some(complete_cb),
+                    (&mut *cancel_job as *mut JobCtx).cast(),
+                    &mut cancel_work,
+                ),
+                napi_ok
+            );
+            assert_eq!(napi_queue_async_work(env, cancel_work), napi_ok);
+
+            // Running work cannot be cancelled; queued work can be cancelled cleanly.
+            assert_eq!(napi_cancel_async_work(env, works[0]), napi_generic_failure);
+            assert_eq!(napi_cancel_async_work(env, cancel_work), napi_ok);
+
+            // Deleting running work before completion must not UAF and must skip `complete`.
+            assert_eq!(napi_delete_async_work(env, works[0]), napi_ok);
+
+            // Release all worker threads.
+            {
+                let mut lock = gate.state.lock().unwrap();
+                lock.0 = true;
+                gate.cv.notify_all();
+            }
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while has_async_work_for_cx(raw_cx) && std::time::Instant::now() < deadline {
+                let _ = poll_async_work(raw_cx);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let _ = poll_async_work(raw_cx);
+
+            assert!(!has_async_work_for_cx(raw_cx));
+            assert!(!gate.ran_cancelled_exec.load(Ordering::SeqCst));
+
+            let results = gate.results.lock().unwrap();
+            assert!(!results.iter().any(|(id, _)| *id == 0));
+            assert!(results.contains(&(pool_size, napi_cancelled)));
+            for id in 1..pool_size {
+                assert!(results.contains(&(id, napi_ok)));
+            }
+
+            for w in works.into_iter().skip(1) {
+                assert_eq!(napi_delete_async_work(env, w), napi_ok);
+            }
+            assert_eq!(napi_delete_async_work(env, cancel_work), napi_ok);
+            drop(cancel_job);
+            drop(job_boxes);
         });
     }
 }
