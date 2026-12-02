@@ -137,7 +137,7 @@ Setiap task: test reproduksi dulu, lalu fix.
 - [x] **5.8 Async work** — `napi.rs:2622, 253`: thread pool terbatas (bukan `thread::spawn` per item); implementasi `napi_cancel_async_work`; delete sebelum selesai tidak boleh UAF.
 - [x] **5.9 Aliasing** — `napi.rs:530, 563, 1555, 1575`: jangan pegang `&mut NapiEnvImpl` selama C re-entry.
 - [x] **5.10 Konversi angka** — `napi.rs:1095-1141`: wrap modulo 2^32 seperti Node, bukan saturasi.
-- [ ] **5.11 String & error state** — `napi.rs:1202`: jangan memotong di tengah sekuens UTF-8; `buf` & `result` null → `napi_invalid_arg`. Semua early return memanggil `set_error`; cek pending exception sebelum masuk JS; laporkan exception dari callback complete/call_js (`napi.rs:259, 288`).
+- [x] **5.11 String & error state** — `napi.rs:1202`: jangan memotong di tengah sekuens UTF-8; `buf` & `result` null → `napi_invalid_arg`. Semua early return memanggil `set_error`; cek pending exception sebelum masuk JS; laporkan exception dari callback complete/call_js (`napi.rs:259, 288`).
 - [ ] **5.12 `napi_get_property_names`** — `napi.rs:1952-1990`: jangan memanggil `Object.keys` global (bisa dioverride user).
 - [ ] **5.13 Dokumentasi `// SAFETY:`** untuk setiap blok `unsafe` (A9).
 - [ ] **5.14 `napi_get_version`** + daftar fungsi yang didukung di README; fungsi N-API yang belum ada (~65) didokumentasikan, bukan diklaim "advanced N-API".

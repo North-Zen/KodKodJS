@@ -2373,6 +2373,9 @@ unsafe extern "C" fn native_napi_poll_async_work(
     vp: *mut JSVal,
 ) -> bool {
     let count = napi::poll_async_work(cx);
+    if jsapi::JS_IsExceptionPending(cx) {
+        return false;
+    }
     *vp = Int32Value(count as i32);
     true
 }
@@ -3420,6 +3423,17 @@ impl Runtime {
                 }};
 
                 globalThis.__kod_step_event_loop = () => {{
+                    const dispatchUncaught = (err) => {{
+                        if (
+                            globalThis.process &&
+                            typeof globalThis.process.listenerCount === 'function' &&
+                            globalThis.process.listenerCount('uncaughtException') > 0
+                        ) {{
+                            globalThis.process.emit('uncaughtException', err, 'uncaughtException');
+                        }} else {{
+                            throw err;
+                        }}
+                    }};
                     const now = __kod_now();
                     const ready = [];
                     for (const [id, timer] of __active_timers.entries()) {{
@@ -3432,20 +3446,16 @@ impl Runtime {
                         try {{
                             cb();
                         }} catch (err) {{
-                            if (
-                                globalThis.process &&
-                                typeof globalThis.process.listenerCount === 'function' &&
-                                globalThis.process.listenerCount('uncaughtException') > 0
-                            ) {{
-                                globalThis.process.emit('uncaughtException', err, 'uncaughtException');
-                            }} else {{
-                                throw err;
-                            }}
+                            dispatchUncaught(err);
                         }}
                     }}
 
                     if (typeof __kod_napi_poll_async_work === 'function') {{
-                        __kod_napi_poll_async_work();
+                        try {{
+                            __kod_napi_poll_async_work();
+                        }} catch (err) {{
+                            dispatchUncaught(err);
+                        }}
                     }}
 
                     if (typeof __kod_http_poll_requests === 'function' && globalThis.__kod_active_http_servers.size > 0) {{
