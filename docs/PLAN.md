@@ -133,7 +133,7 @@ Setiap task: test reproduksi dulu, lalu fix.
 - [x] **5.4 Konstruktor class** *(unverified)* — `napi.rs:546-547, 2814-2820`: buat instance via `JS_NewObjectForConstructor` saat dipanggil dengan `new`.
 - [x] **5.5 Pointer data ArrayBuffer/TypedArray** *(unverified)* — `napi.rs:2257-2490`: hapus `AutoRequireNoGC { _address: 0 }` palsu; pastikan data out-of-line/pinned sebelum pointer diserahkan ke C.
 - [x] **5.6 Escapable handle scope** — `napi.rs:723-727`: escape dari scope terluar tidak boleh dangling.
-- [ ] **5.7 Threadsafe function** — `napi.rs:2689-2741, 322`: antrean per-TSFN, mode blocking, abort membersihkan antrean & refcount, cegah underflow `thread_count`, cegah use-after-free setelah finalize.
+- [x] **5.7 Threadsafe function** — `napi.rs:2689-2741, 322`: antrean per-TSFN, mode blocking, abort membersihkan antrean & refcount, cegah underflow `thread_count`, cegah use-after-free setelah finalize.
 - [ ] **5.8 Async work** — `napi.rs:2622, 253`: thread pool terbatas (bukan `thread::spawn` per item); implementasi `napi_cancel_async_work`; delete sebelum selesai tidak boleh UAF.
 - [ ] **5.9 Aliasing** — `napi.rs:530, 563, 1555, 1575`: jangan pegang `&mut NapiEnvImpl` selama C re-entry.
 - [ ] **5.10 Konversi angka** — `napi.rs:1095-1141`: wrap modulo 2^32 seperti Node, bukan saturasi.
@@ -177,6 +177,20 @@ Setiap task disertai test differential (Fase 4).
 ### Fase 9 — Setelah semua di atas
 
 Baru boleh: fitur baru, fungsi N-API yang hilang (~65), dukungan Windows penuh, ESM edge cases, dll. Setiap fitur baru melalui proses yang sama: test differential dulu, commit kecil, tanpa overclaim.
+
+#### Backlog arah produk: fokus memori (dicatat 2026-12-02, belum dikerjakan)
+
+> Positioning: **memori kecil** (target layanan JS/TS ~50 MB, mendekati footprint Go); performa dan p99 lewat kompromi. Ukuran awal kasar (macOS, build debug, idle, 1 sampel): Go ~10 MB, Kod ~23,5 MB, Node ~46 MB. **Belum valid sebagai klaim**, lihat 8.4 dan `docs/NOTES.md`. Semua item di bawah tetap **di bawah feature freeze**: urutan kerja mengikuti Fase 0-8, dan item yang tidak menambah API (9.a-9.c) boleh didahulukan setelah 8.4.
+
+- [ ] **9.a Feature flag Cargo per modul** — `sqlite`, `http2`, `crypto`, `ws`, `child_process`, dll. jadi `[features]` agar modul yang tak dipakai tidak dikompilasi. Ukur RSS idle & ukuran binary sebelum/sesudah.
+- [ ] **9.b Allocator** — coba `mimalloc`/`jemalloc` (tuning pengembalian memori ke OS). Cek dulu apakah SpiderMonkey memakai allocator sendiri. Ukur RSS idle dan setelah beban.
+- [ ] **9.c Profil build kecil** — `opt-level="z"`/`s`, `lto="fat"`, `codegen-units=1`, `panic="abort"`, `strip=true`. Bandingkan ukuran dan RSS dengan profil release sekarang.
+- [ ] **9.d Zero-copy & arena** — `bytes::Bytes` untuk body HTTP, `bumpalo` untuk alokasi per-request. Beririsan dengan 6.6 (body biner, `from_utf8_lossy`).
+- [ ] **9.e Ekstensi native: napi-rs first, N-API tetap didukung** — ekstensi resmi ditulis dengan **napi-rs** (keamanan memori Rust). Target kompatibilitas: addon napi-rs dan addon N-API C/C++ (`.node`) tetap bisa dimuat. Prasyarat: Fase 5 (keamanan memori N-API) selesai, dan tambahkan test yang memuat addon napi-rs sungguhan. Tidak ada ABI ekstensi baru khusus Kod.
+- [ ] **9.f Single binary** — `kod compile app.ts` menghasilkan satu executable (runtime + aplikasi via `include_bytes!`) untuk image container `scratch`.
+- [ ] **9.g Ekosistem crate** — evaluasi `tracing` (telemetri/log terstruktur), `simd-json`, I/O `io_uring` (`monoio`/`tokio-uring`, Linux), `rayon`. Hanya adopsi jika ada ukuran yang membuktikan manfaatnya.
+- [ ] **9.h Benchmark skenario container** — limit memori (mis. 128 MB), laju request tetap 2-5 ribu req/s (`wrk2`/`oha`, hindari coordinated omission), beberapa menit. Catat RSS puncak (VmHWM), p50/p99/p99.9, rasio error/503. Pembanding: Go, Node, Bun, Kod. Perpanjangan dari 8.4.
+- [ ] **9.i Framework Mutant** (paket userland, bukan bagian `kod_core`) — framework ala NestJS langsung di atas `node:http`, tanpa lapisan Express; struktur `http/`, `core/`, `common/`. Prasyarat: 6.6 (http) selesai dan dukungan `emitDecoratorMetadata` di transpiler oxc dicek.
 
 ---
 

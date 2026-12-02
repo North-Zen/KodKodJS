@@ -2378,11 +2378,11 @@ unsafe extern "C" fn native_napi_poll_async_work(
 }
 
 unsafe extern "C" fn native_napi_has_async_work(
-    _cx: *mut jsapi::JSContext,
+    cx: *mut jsapi::JSContext,
     _argc: std::os::raw::c_uint,
     vp: *mut JSVal,
 ) -> bool {
-    *vp = BooleanValue(napi::has_async_work());
+    *vp = BooleanValue(napi::has_async_work_for_cx(cx));
     true
 }
 
