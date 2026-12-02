@@ -2,24 +2,70 @@
   <img src="assets/logo.png" alt="KodKodJS logo" width="560" />
 </p>
 
-# KodKodJS
+<h1 align="center">KodKodJS</h1>
 
-JavaScript Runtime powered by SpiderMonkey and Rust.
+<p align="center">
+  A memory-lean JavaScript and TypeScript runtime, written in Rust on Mozilla's SpiderMonkey engine.
+</p>
+
+<p align="center">
+  <a href="https://github.com/North-Zen/KodKodJS/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/North-Zen/KodKodJS/actions/workflows/ci.yml/badge.svg" /></a>
+  <img alt="Status: experimental, pre-1.0" src="https://img.shields.io/badge/status-experimental%20pre--1.0-orange" />
+  <img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" />
+</p>
 
 ---
 
 ## Overview
 
-KodKodJS is an **experimental, pre-1.0** JavaScript runtime. It is not a drop-in replacement for Node.js or Bun; see [Module Status](#module-status) for what works today.
+KodKodJS (`kod`) is a runtime for JavaScript and TypeScript services, designed around one priority: **a small, predictable memory footprint**, so that many services can share a host or run in tightly limited containers.
 
-- **Engine**: Mozilla SpiderMonkey (via `mozjs`).
-- **Compatibility**: Implements a partial subset of Node.js built-in APIs (`node:*`) and an experimental subset of Node-API (N-API).
-- **Concurrency & Scheduling** (experimental):
-  - Multi-worker distribution (`SO_REUSEPORT` / IOCP).
-  - cgroup v1/v2 memory detection applied to SpiderMonkey GC heap limit (`JSGC_MAX_BYTES`) and reported via `--stats`.
-  - Per-runtime event-loop scheduling delay measurement and HTTP/1 load shedding (with hysteresis).
-  - Container/CPU-aware startup Tokio worker sizing (`kod_tuner`).
-- **Binary**: Standalone executable `kod` (`kod <file.js>`).
+- **Lean by design:** memory footprint is the primary design target. Early, unaudited measurements put an idle HTTP server in the low tens of megabytes; a reproducible benchmark is still pending.
+- **Memory-safe host:** networking, TLS (`rustls`), and cryptography (RustCrypto) build on Rust implementations; `unsafe` code is concentrated at the engine and native-addon boundary.
+- **Independent engine:** runs on SpiderMonkey, a mature, standards-focused engine that rarely appears in server-side runtimes.
+- **Container-aware:** reads cgroup v1/v2 limits and can shed load with HTTP 503 when the event loop falls behind. The detected memory limit is applied to the JavaScript GC heap.
+- **Batteries included:** TypeScript/JSX, bundler, package manager, test runner, SQLite, `fetch`, and WebSocket are built in.
+- **Secure by default:** TLS verification is on, request sizes and headers are bounded, and package tarballs are integrity-checked and extracted safely.
+
+> **Status: experimental, pre-1.0.** KodKodJS implements a partial subset of the `node:*` built-in APIs and an experimental subset of Node-API. It is not a drop-in replacement for any existing runtime. See [Module Status](#module-status) for exactly what works today. Nothing on this page is claimed without a note on how well it is verified.
+
+---
+
+## Quick Start
+
+```bash
+# Build (see "Building from Source" for prerequisites)
+cargo build --release
+
+# Run a script
+./target/release/kod examples/hello.js
+
+# Run TypeScript directly
+./target/release/kod app.ts
+
+# A minimal HTTP service
+cat > server.ts <<'EOF'
+import http from "node:http";
+
+http.createServer((_req, res) => {
+  res.setHeader("content-type", "text/plain");
+  res.end("hello from kod\n");
+}).listen(3000);
+EOF
+./target/release/kod server.ts
+```
+
+---
+
+## Features
+
+- **Language:** CommonJS, ES Modules (`import.meta`, dynamic `import()`, top-level `await`), and TypeScript/JSX transpilation via `oxc`.
+- **Networking:** HTTP/1.1, HTTP/2 (experimental), TLS, WebSocket, TCP, UDP, and DNS.
+- **Web APIs:** `fetch`, `Headers`/`Request`/`Response`, `AbortController`, `FormData`, `Blob`/`File`, WHATWG Streams, and a `crypto.subtle` subset.
+- **Built-in tooling:** `kod test`, `kod build` (bundler), `kod install` / `kod add` (package manager), and embedded SQLite.
+- **Concurrency:** multi-worker clustering with `SO_REUSEPORT` (`--workers [N|auto]`), `worker_threads`, and event-loop-lag load shedding.
+- **Tuning:** `--workers [N|auto]` sets the number of worker processes (default: one), `--tune on|off` toggles the self-tuning controller (default `on`), and `--stats` prints live tuning metrics. With tuning on, the detected cgroup memory limit (minus headroom) is applied to the GC heap, garbage collection is triggered earlier by malloc-backed memory (`KOD_GC_MALLOC_THRESHOLD_MB` overrides the 4 MiB default), Tokio worker threads are sized from the available CPUs or cgroup quota, and HTTP/1 requests are shed with a 503 when event-loop scheduling delay stays high. Pool sizes are chosen at startup, not resized at runtime.
+- **Native extensions:** Node-API (`.node`) addon loading through `process.dlopen`.
 
 ---
 
