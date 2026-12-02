@@ -28,8 +28,8 @@ fn run_with_napi_env<F>(f: F)
 where
     F: FnOnce(napi_env, &mut JSContext, HandleObject),
 {
-    let engine = crate::get_shared_engine().expect("engine init");
-    let mut moz_rt = MozRuntime::new(engine.0.handle());
+    let engine_handle = crate::get_shared_engine_handle().expect("engine init");
+    let mut moz_rt = MozRuntime::new(engine_handle);
     let cx = moz_rt.cx();
     let raw_cx = unsafe { cx.raw_cx() };
     unsafe {
@@ -495,8 +495,8 @@ fn define_properties_supports_getters_setters_and_attributes() {
 
 #[test]
 fn escapable_scope_from_outermost_scope_is_not_dangling_and_survives_gc() {
-    let engine = crate::get_shared_engine().expect("engine init");
-    let mut moz_rt = MozRuntime::new(engine.0.handle());
+    let engine_handle = crate::get_shared_engine_handle().expect("engine init");
+    let mut moz_rt = MozRuntime::new(engine_handle);
     let cx = moz_rt.cx();
     let raw_cx = unsafe { cx.raw_cx() };
     unsafe {

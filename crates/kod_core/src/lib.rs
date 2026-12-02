@@ -22,8 +22,8 @@ use mozjs::rust::wrappers2::{
     SetJobQueue, ToStringSlow,
 };
 use mozjs::rust::{
-    evaluate_script, CompileOptionsWrapper, JSEngine, RealmOptions, Runtime as MozRuntime,
-    SIMPLE_GLOBAL_CLASS,
+    evaluate_script, CompileOptionsWrapper, JSEngine, JSEngineHandle, RealmOptions,
+    Runtime as MozRuntime, SIMPLE_GLOBAL_CLASS,
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::CString;
@@ -31,7 +31,7 @@ use std::mem::ManuallyDrop;
 use std::path::Path;
 use std::ptr::{self, NonNull};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, Once, OnceLock};
 use std::time::Instant;
 use thiserror::Error;
 
@@ -335,29 +335,72 @@ pub struct Runtime {
     runtime_id: runtime_state::RuntimeId,
     moz_runtime: ManuallyDrop<MozRuntime>,
     job_queue: *mut RustJobQueue,
-    _engine: &'static SyncJsEngine,
     config: RuntimeConfig,
 }
 
 struct SyncJsEngine(JSEngine);
-// SAFETY: `JSEngine` is initialized once for the process lifetime inside `SHARED_JS_ENGINE`;
-// per-runtime `MozRuntime` instances are constructed from `engine.0.handle()` cleanly across threads.
+// SAFETY: `JSEngine` is initialized once via `SHARED_JS_ENGINE_INIT` and shut down once via
+// `atexit(shutdown_shared_js_engine)` after all `Runtime`s drop; per-runtime `MozRuntime`
+// instances are constructed from `engine.0.handle()` across threads.
 unsafe impl Send for SyncJsEngine {}
 unsafe impl Sync for SyncJsEngine {}
 
 static JS_ENGINE_INIT_COUNT: AtomicUsize = AtomicUsize::new(0);
-static SHARED_JS_ENGINE: OnceLock<Result<SyncJsEngine, String>> = OnceLock::new();
+static SHARED_JS_ENGINE: Mutex<Option<SyncJsEngine>> = Mutex::new(None);
+static SHARED_JS_ENGINE_ERROR: OnceLock<String> = OnceLock::new();
+static SHARED_JS_ENGINE_INIT: Once = Once::new();
 
-fn get_shared_engine() -> Result<&'static SyncJsEngine, CoreError> {
-    match SHARED_JS_ENGINE.get_or_init(|| {
-        JS_ENGINE_INIT_COUNT.fetch_add(1, Ordering::SeqCst);
-        JSEngine::init()
-            .map(SyncJsEngine)
-            .map_err(|_| "Failed to initialize SpiderMonkey JSEngine".to_string())
-    }) {
-        Ok(engine) => Ok(engine),
-        Err(msg) => Err(CoreError::EngineInit(msg.clone())),
+extern "C" {
+    fn atexit(cb: extern "C" fn()) -> std::os::raw::c_int;
+}
+
+extern "C" fn shutdown_shared_js_engine() {
+    if let Ok(mut guard) = SHARED_JS_ENGINE.lock() {
+        if let Some(engine) = guard.take() {
+            if engine.0.can_shutdown() {
+                drop(engine);
+            } else {
+                // Outstanding MozRuntime handles remain (e.g. abrupt `process.exit`).
+                // Avoid panicking inside an `atexit` handler during `JSEngine::drop`.
+                std::mem::forget(engine);
+            }
+        }
     }
+}
+
+fn get_shared_engine_handle() -> Result<JSEngineHandle, CoreError> {
+    SHARED_JS_ENGINE_INIT.call_once(|| {
+        JS_ENGINE_INIT_COUNT.fetch_add(1, Ordering::SeqCst);
+        match JSEngine::init() {
+            Ok(engine) => {
+                if let Ok(mut guard) = SHARED_JS_ENGINE.lock() {
+                    *guard = Some(SyncJsEngine(engine));
+                }
+                // SAFETY: `shutdown_shared_js_engine` is an `extern "C" fn` that runs at
+                // process exit before C++ static destructors registered earlier, safely calling
+                // `JS_ShutDown()` when all `MozRuntime` instances have been dropped.
+                unsafe {
+                    atexit(shutdown_shared_js_engine);
+                }
+            }
+            Err(_) => {
+                let _ = SHARED_JS_ENGINE_ERROR
+                    .set("Failed to initialize SpiderMonkey JSEngine".to_string());
+            }
+        }
+    });
+
+    if let Some(msg) = SHARED_JS_ENGINE_ERROR.get() {
+        return Err(CoreError::EngineInit(msg.clone()));
+    }
+
+    let guard = SHARED_JS_ENGINE
+        .lock()
+        .map_err(|_| CoreError::EngineInit("SpiderMonkey JSEngine mutex poisoned".to_string()))?;
+    let engine = guard.as_ref().ok_or_else(|| {
+        CoreError::EngineInit("SpiderMonkey JSEngine already shut down".to_string())
+    })?;
+    Ok(engine.0.handle())
 }
 
 impl Drop for Runtime {
@@ -710,9 +753,9 @@ impl Drop for WorkerCxGuard {
 impl Runtime {
     pub fn new(config: RuntimeConfig) -> Result<Self, CoreError> {
         tracing::debug!("Initializing SpiderMonkey JSEngine");
-        let engine = get_shared_engine()?;
+        let engine_handle = get_shared_engine_handle()?;
 
-        let mut moz_runtime = MozRuntime::new(engine.0.handle());
+        let mut moz_runtime = MozRuntime::new(engine_handle);
         let effective_heap_limit = kod_tuner::HeapGovernor::detect()
             .effective_max_heap_bytes(config.max_heap_bytes, config.enable_tuner);
         if let Some(limit_bytes) = effective_heap_limit {
@@ -770,7 +813,6 @@ impl Runtime {
             runtime_id,
             moz_runtime: ManuallyDrop::new(moz_runtime),
             job_queue,
-            _engine: engine,
             config,
         })
     }
