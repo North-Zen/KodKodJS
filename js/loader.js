@@ -651,31 +651,43 @@
   // Setup process.stdout, stderr, stdin as real Streams
   const StreamModule = builtins.get('stream');
   if (StreamModule) {
+    const encodeStdioChunk = (chunk, encoding) => {
+      if (global.Buffer && global.Buffer.isBuffer(chunk)) {
+        return chunk;
+      }
+      if (typeof ArrayBuffer !== 'undefined' && ArrayBuffer.isView(chunk)) {
+        return new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+      }
+      const str = String(chunk);
+      if (
+        global.Buffer &&
+        typeof encoding === 'string' &&
+        encoding !== 'utf8' &&
+        encoding !== 'utf-8' &&
+        encoding !== 'buffer'
+      ) {
+        return global.Buffer.from(str, encoding);
+      }
+      return str;
+    };
+
     const stdoutStream = new StreamModule.Writable({
       write(chunk, encoding, callback) {
-        if (global.Buffer && global.Buffer.isBuffer(chunk)) {
-          print(chunk.toString('utf8'));
-        } else {
-          print(String(chunk));
-        }
+        __kod_stdout_write(encodeStdioChunk(chunk, encoding));
         callback(null);
       }
     });
-    stdoutStream.isTTY = true;
+    stdoutStream.isTTY = typeof __kod_isatty === 'function' && __kod_isatty(1) ? true : undefined;
     stdoutStream.fd = 1;
     stdoutStream._isStdio = true;
 
     const stderrStream = new StreamModule.Writable({
       write(chunk, encoding, callback) {
-        if (global.Buffer && global.Buffer.isBuffer(chunk)) {
-          print(chunk.toString('utf8'));
-        } else {
-          print(String(chunk));
-        }
+        __kod_stderr_write(encodeStdioChunk(chunk, encoding));
         callback(null);
       }
     });
-    stderrStream.isTTY = true;
+    stderrStream.isTTY = typeof __kod_isatty === 'function' && __kod_isatty(2) ? true : undefined;
     stderrStream.fd = 2;
     stderrStream._isStdio = true;
 
@@ -693,7 +705,7 @@
         }
       }
     });
-    stdinStream.isTTY = true;
+    stdinStream.isTTY = typeof __kod_isatty === 'function' && __kod_isatty(0) ? true : undefined;
     stdinStream.fd = 0;
     stdinStream._isStdio = true;
 

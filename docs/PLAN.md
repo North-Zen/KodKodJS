@@ -147,7 +147,7 @@ Setiap task: test reproduksi dulu, lalu fix.
 
 Setiap task disertai test differential (Fase 4).
 
-- [ ] **6.1 stdout/stderr** — `lib.rs:701-736`, `js/loader.js:655-686`: `write` tanpa newline tambahan; stderr ke stderr; `isTTY` dari deteksi nyata (`js/tty.js:11,19`).
+- [x] **6.1 stdout/stderr** — `lib.rs:701-736`, `js/loader.js:655-686`: `write` tanpa newline tambahan; stderr ke stderr; `isTTY` dari deteksi nyata (`js/tty.js:11,19`).
 - [ ] **6.2 Windows path** — `js/fs.js:3-10`, `js/loader.js:269-285`: deteksi absolut Windows; `js/path.js:270` implementasi `path.win32` sebenarnya.
 - [ ] **6.3 fs async sungguhan** — `js/fs.js:92-233`: operasi async di threadpool Rust, bukan sync dalam `setTimeout(0)`; stream benar-benar streaming; lengkapi `readdir`, `unlink`, `rename`, `appendFile`, fd API, registrasi `fs/promises`; hentikan hex sebagai transport biner.
 - [ ] **6.4 Buffer** — `js/buffer.js`: `read/writeUInt*/Int*`, `write`, `copy`, `equals`, `compare`, `indexOf`, encoding `utf16le`/`ucs2`/`base64url`, `toString(start,end)`, `alloc(n, fill)`, decoding UTF-8 invalid → U+FFFD.

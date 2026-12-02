@@ -2,13 +2,16 @@
 const { Readable, Writable } = require('node:stream');
 
 function isatty(fd) {
-  return fd === 0 || fd === 1 || fd === 2;
+  if (typeof __kod_isatty === 'function') {
+    return Boolean(__kod_isatty(fd));
+  }
+  return false;
 }
 
 class ReadStream extends Readable {
   constructor(fd, options) {
     super(options);
-    this.isTTY = true;
+    this.isTTY = isatty(fd);
     this.fd = fd;
   }
 }
@@ -16,7 +19,7 @@ class ReadStream extends Readable {
 class WriteStream extends Writable {
   constructor(fd, options) {
     super(options);
-    this.isTTY = true;
+    this.isTTY = isatty(fd);
     this.fd = fd;
     this.columns = 80;
     this.rows = 24;

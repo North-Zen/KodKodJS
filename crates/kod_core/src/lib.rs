@@ -1061,6 +1061,110 @@ unsafe extern "C" fn native_print(
     true
 }
 
+unsafe fn write_stdio(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+    to_stderr: bool,
+) -> bool {
+    use std::io::Write;
+    let args = JS_CallArgsFromVp(argc, vp);
+    let mut ok = true;
+    if args.argc_ >= 1 {
+        let arg = *args.argv_.add(0);
+        let bytes: Vec<u8> = if arg.is_string() {
+            if let Some(cx_non_null) = NonNull::new(cx) {
+                let cx_wrapped = JSContext::from_ptr(cx_non_null);
+                if let Some(nn) = NonNull::new(arg.to_string()) {
+                    jsstr_to_string(&cx_wrapped, nn).into_bytes()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else if arg.is_object() {
+            let obj = arg.to_object();
+            if jsapi::JS_IsArrayBufferViewObject(obj)
+                && jsapi::JS::EnsureNonInlineArrayBufferOrView(cx, obj)
+            {
+                let mut len = 0usize;
+                let mut is_shared = false;
+                let mut ptr: *mut u8 = std::ptr::null_mut();
+                jsapi::js::GetArrayBufferViewLengthAndData(obj, &mut len, &mut is_shared, &mut ptr);
+                if !ptr.is_null() && len > 0 {
+                    std::slice::from_raw_parts(ptr, len).to_vec()
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        let res = if to_stderr {
+            let mut err = std::io::stderr().lock();
+            err.write_all(&bytes).and_then(|_| err.flush())
+        } else {
+            let mut out = std::io::stdout().lock();
+            out.write_all(&bytes).and_then(|_| out.flush())
+        };
+        ok = res.is_ok();
+    }
+    *vp = BooleanValue(ok);
+    true
+}
+
+unsafe extern "C" fn native_stdout_write(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    write_stdio(cx, argc, vp, false)
+}
+
+unsafe extern "C" fn native_stderr_write(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    write_stdio(cx, argc, vp, true)
+}
+
+unsafe extern "C" fn native_isatty(
+    _cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    use std::io::IsTerminal;
+    let args = JS_CallArgsFromVp(argc, vp);
+    let is_tty = if args.argc_ >= 1 {
+        let fd_val = *args.argv_.add(0);
+        if fd_val.is_int32() {
+            match fd_val.to_int32() {
+                0 => std::io::stdin().is_terminal(),
+                1 => std::io::stdout().is_terminal(),
+                2 => std::io::stderr().is_terminal(),
+                #[cfg(unix)]
+                fd if fd > 2 => {
+                    extern "C" {
+                        fn isatty(fd: std::os::raw::c_int) -> std::os::raw::c_int;
+                    }
+                    isatty(fd) != 0
+                }
+                _ => false,
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    *vp = BooleanValue(is_tty);
+    true
+}
+
 unsafe extern "C" fn native_os_cpus(
     _cx: *mut jsapi::JSContext,
     _argc: std::os::raw::c_uint,
@@ -3181,6 +3285,9 @@ impl Runtime {
                     u32,
                 )] = &[
                     ("print", native_print, 1),
+                    ("__kod_stdout_write", native_stdout_write, 1),
+                    ("__kod_stderr_write", native_stderr_write, 1),
+                    ("__kod_isatty", native_isatty, 1),
                     ("__kod_now", native_now, 0),
                     #[cfg(feature = "bench")]
                     ("__kod_bench_noop", native_bench_noop, 0),
@@ -3342,8 +3449,8 @@ impl Runtime {
                 }};
                 globalThis.console = {{
                     log: (...args) => print(...args.map(formatArg)),
-                    error: (...args) => print('[ERROR]', ...args.map(formatArg)),
-                    warn: (...args) => print('[WARN]', ...args.map(formatArg)),
+                    error: (...args) => __kod_stderr_write(args.map((a) => String(formatArg(a))).join(' ') + '\n'),
+                    warn: (...args) => __kod_stderr_write(args.map((a) => String(formatArg(a))).join(' ') + '\n'),
                     info: (...args) => print(...args.map(formatArg))
                 }};
                 globalThis.performance = {{ now: () => __kod_now() }};
