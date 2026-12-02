@@ -139,6 +139,8 @@ static NET_SERVER_SHUTDOWNS: LazyLock<crate::net_common::ServerShutdownMap> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NET_SERVER_OWNERS: LazyLock<Mutex<HashMap<u64, crate::runtime_state::RuntimeId>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static NET_SERVER_ADDRS: LazyLock<Mutex<HashMap<u64, std::net::SocketAddr>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn push_event(runtime_id: crate::runtime_state::RuntimeId, event: NetEvent) {
     NET_EVENTS_QUEUE.push(runtime_id, event);
@@ -173,6 +175,10 @@ pub fn start_net_server(port: u16, host: &str) -> Result<u64, String> {
     let server_id = NEXT_NET_SERVER_ID.fetch_add(1, Ordering::SeqCst);
     let bound =
         crate::net_common::prepare_tcp_server(port, host, server_id, &NET_SERVER_SHUTDOWNS)?;
+    NET_SERVER_ADDRS
+        .lock()
+        .unwrap()
+        .insert(server_id, bound.bound_addr);
     NET_SERVER_OWNERS
         .lock()
         .unwrap()
@@ -307,7 +313,12 @@ pub fn close_net_socket(socket_id: u64) {
     }
 }
 
+pub fn get_net_server_addr(server_id: u64) -> Option<std::net::SocketAddr> {
+    NET_SERVER_ADDRS.lock().unwrap().get(&server_id).copied()
+}
+
 pub fn close_net_server(server_id: u64) {
+    NET_SERVER_ADDRS.lock().unwrap().remove(&server_id);
     let owner = NET_SERVER_OWNERS.lock().unwrap().remove(&server_id);
     if crate::net_common::shutdown_server(&NET_SERVER_SHUTDOWNS, server_id) {
         if let Some(runtime_id) = owner {

@@ -142,6 +142,9 @@ class Server extends EventEmitter {
 
     this.serverId = sId;
     this.listening = true;
+    this._address = typeof __kod_net_server_address === 'function'
+      ? JSON.parse(__kod_net_server_address(sId) || 'null')
+      : { address: host, family: 'IPv4', port: p };
 
     if (!globalThis.__active_net_servers) globalThis.__active_net_servers = new Map();
     globalThis.__active_net_servers.set(sId, this);
@@ -151,6 +154,10 @@ class Server extends EventEmitter {
     }
     this.emit('listening');
     return this;
+  }
+
+  address() {
+    return this.listening ? (this._address || null) : null;
   }
 
   close(callback) {
@@ -163,6 +170,7 @@ class Server extends EventEmitter {
       }
       this.listening = false;
       this.serverId = null;
+      this._address = null;
 
       if (typeof callback === 'function') {
         setTimeout(callback, 0);

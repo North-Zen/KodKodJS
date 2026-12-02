@@ -51,6 +51,7 @@ pub(super) fn native_bindings() -> Vec<NativeBinding> {
         ("__kod_ws_poll_events", native_ws_poll_events, 0),
         ("__kod_net_server_listen", native_net_server_listen, 2),
         ("__kod_net_server_close", native_net_server_close, 1),
+        ("__kod_net_server_address", native_net_server_address, 1),
         ("__kod_net_connect", native_net_connect, 2),
         ("__kod_net_write", native_net_write, 2),
         ("__kod_net_close", native_net_close, 1),
@@ -672,6 +673,28 @@ unsafe extern "C" fn native_net_server_close(
         net::close_net_server(get_u64_arg(&args, 0));
     }
     *vp = BooleanValue(true);
+    true
+}
+
+unsafe extern "C" fn native_net_server_address(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let id = get_u64_arg(&args, 0);
+    if let Some(addr) = net::get_net_server_addr(id) {
+        let family = if addr.is_ipv6() { "IPv6" } else { "IPv4" };
+        let json = serde_json::json!({
+            "address": addr.ip().to_string(),
+            "family": family,
+            "port": addr.port(),
+        })
+        .to_string();
+        set_string_rval(cx, vp, &json);
+    } else {
+        set_string_rval(cx, vp, "null");
+    }
     true
 }
 
