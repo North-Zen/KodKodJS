@@ -22,6 +22,7 @@ struct WorkerHandle {
     inbox: Arc<Mutex<VecDeque<String>>>,
     terminated: Arc<AtomicBool>,
     cx_ptr: Option<usize>,
+    runtime_id: Option<RuntimeId>,
 }
 
 struct WorkerThreadContext {
@@ -96,6 +97,7 @@ pub fn spawn_worker(script_or_code: &str, options_json: &str) -> Result<u64, Str
                 inbox: Arc::clone(&inbox),
                 terminated: Arc::clone(&terminated),
                 cx_ptr: None,
+                runtime_id: None,
             },
         );
     }
@@ -191,13 +193,19 @@ pub fn spawn_worker(script_or_code: &str, options_json: &str) -> Result<u64, Str
 
 /// Sends a JSON-serialized message from the parent thread to a worker's inbox.
 pub fn post_to_worker(worker_id: u64, msg_json: &str) -> bool {
-    let handles = WORKER_HANDLES.lock().unwrap();
-    if let Some(handle) = handles.get(&worker_id) {
-        handle.inbox.lock().unwrap().push_back(msg_json.to_string());
-        true
-    } else {
-        false
+    let target_rt = {
+        let handles = WORKER_HANDLES.lock().unwrap();
+        if let Some(handle) = handles.get(&worker_id) {
+            handle.inbox.lock().unwrap().push_back(msg_json.to_string());
+            handle.runtime_id
+        } else {
+            return false;
+        }
+    };
+    if let Some(rt_id) = target_rt {
+        crate::runtime_state::notify_runtime(rt_id);
     }
+    true
 }
 
 /// Sends a JSON-serialized message from a worker thread to its parent's event queue.
@@ -245,8 +253,8 @@ pub fn poll_worker_inbox() -> String {
     })
 }
 
-/// Registers the active SpiderMonkey JSContext pointer for the current worker thread.
-pub fn register_worker_cx(raw_cx: *mut mozjs::jsapi::JSContext) {
+/// Registers the active SpiderMonkey JSContext pointer and runtime ID for the current worker thread.
+pub fn register_worker_cx(raw_cx: *mut mozjs::jsapi::JSContext, runtime_id: RuntimeId) {
     let my_id = WORKER_CONTEXT.with(|c| {
         let ctx = c.borrow();
         if ctx.is_main_thread {
@@ -259,6 +267,7 @@ pub fn register_worker_cx(raw_cx: *mut mozjs::jsapi::JSContext) {
         let mut handles = WORKER_HANDLES.lock().unwrap();
         if let Some(handle) = handles.get_mut(&id) {
             handle.cx_ptr = Some(raw_cx as usize);
+            handle.runtime_id = Some(runtime_id);
         }
     }
 }
@@ -277,25 +286,34 @@ pub fn clear_worker_cx() {
         let mut handles = WORKER_HANDLES.lock().unwrap();
         if let Some(handle) = handles.get_mut(&id) {
             handle.cx_ptr = None;
+            handle.runtime_id = None;
         }
     }
 }
 
 /// Signals a worker thread to terminate (and interrupts any busy JS loop via SpiderMonkey interrupt).
 pub fn terminate_worker(worker_id: u64) -> bool {
-    let handles = WORKER_HANDLES.lock().unwrap();
-    if let Some(handle) = handles.get(&worker_id) {
-        handle.terminated.store(true, Ordering::SeqCst);
-        if let Some(ptr_val) = handle.cx_ptr {
-            // SAFETY: `cx_ptr` is cleared under `WORKER_HANDLES` before `MozRuntime` drops.
-            unsafe {
-                mozjs::jsapi::JS_RequestInterruptCallback(ptr_val as *mut mozjs::jsapi::JSContext);
+    let (found, target_rt) = {
+        let handles = WORKER_HANDLES.lock().unwrap();
+        if let Some(handle) = handles.get(&worker_id) {
+            handle.terminated.store(true, Ordering::SeqCst);
+            if let Some(ptr_val) = handle.cx_ptr {
+                // SAFETY: `cx_ptr` is cleared under `WORKER_HANDLES` before `MozRuntime` drops.
+                unsafe {
+                    mozjs::jsapi::JS_RequestInterruptCallback(
+                        ptr_val as *mut mozjs::jsapi::JSContext,
+                    );
+                }
             }
+            (true, handle.runtime_id)
+        } else {
+            (false, None)
         }
-        true
-    } else {
-        false
+    };
+    if let Some(rt_id) = target_rt {
+        crate::runtime_state::notify_runtime(rt_id);
     }
+    found
 }
 
 /// Returns `true` if the current worker thread has been signaled to terminate.

@@ -3,12 +3,77 @@
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 pub type RuntimeId = u64;
 
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_AMBIENT_ID: AtomicU64 = AtomicU64::new(1u64 << 62);
+static REACTOR_WAKEUPS: Mutex<Option<HashMap<RuntimeId, Arc<ReactorWakeup>>>> = Mutex::new(None);
+
+/// Per-runtime condvar wakeup signal for event-driven sleeping without 5ms/50ms polling.
+pub struct ReactorWakeup {
+    signaled: Mutex<bool>,
+    cv: Condvar,
+}
+
+impl ReactorWakeup {
+    pub fn new() -> Self {
+        Self {
+            signaled: Mutex::new(false),
+            cv: Condvar::new(),
+        }
+    }
+
+    pub fn take_pending(&self) {
+        *self.signaled.lock().unwrap() = false;
+    }
+
+    pub fn notify(&self) {
+        *self.signaled.lock().unwrap() = true;
+        self.cv.notify_one();
+    }
+
+    pub fn wait_timeout(&self, timeout: Duration) {
+        let mut guard = self.signaled.lock().unwrap();
+        if *guard {
+            *guard = false;
+            return;
+        }
+        let (mut waited, _) = self
+            .cv
+            .wait_timeout_while(guard, timeout, |signaled| !*signaled)
+            .unwrap();
+        *waited = false;
+    }
+}
+
+pub fn register_wakeup(runtime_id: RuntimeId) -> Arc<ReactorWakeup> {
+    let mut guard = REACTOR_WAKEUPS.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    Arc::clone(
+        map.entry(runtime_id)
+            .or_insert_with(|| Arc::new(ReactorWakeup::new())),
+    )
+}
+
+pub fn notify_runtime(runtime_id: RuntimeId) {
+    let target = {
+        let guard = REACTOR_WAKEUPS.lock().unwrap();
+        guard.as_ref().and_then(|map| map.get(&runtime_id)).cloned()
+    };
+    if let Some(wakeup) = target {
+        wakeup.notify();
+    }
+}
+
+pub fn remove_wakeup(runtime_id: RuntimeId) {
+    let mut guard = REACTOR_WAKEUPS.lock().unwrap();
+    if let Some(map) = guard.as_mut() {
+        map.remove(&runtime_id);
+    }
+}
 
 thread_local! {
     static CURRENT_RUNTIME_ID: Cell<RuntimeId> = const { Cell::new(0) };
@@ -68,9 +133,12 @@ impl<T> ScopedEventQueue<T> {
     }
 
     pub fn push(&self, runtime_id: RuntimeId, item: T) {
-        let mut guard = self.queues.lock().unwrap();
-        let map = guard.get_or_insert_with(HashMap::new);
-        map.entry(runtime_id).or_default().push(item);
+        {
+            let mut guard = self.queues.lock().unwrap();
+            let map = guard.get_or_insert_with(HashMap::new);
+            map.entry(runtime_id).or_default().push(item);
+        }
+        notify_runtime(runtime_id);
     }
 
     pub fn drain_vec(&self, runtime_id: RuntimeId) -> Vec<T> {

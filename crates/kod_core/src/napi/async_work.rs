@@ -41,6 +41,7 @@ pub(super) struct NapiAsyncWorkInner {
 pub struct NapiAsyncWorkState {
     pub(super) env: napi_env,
     pub(super) cx_id: usize,
+    pub(super) runtime_id: crate::runtime_state::RuntimeId,
     pub(super) execute: napi_async_execute_callback,
     pub(super) complete: napi_async_complete_callback,
     pub(super) data: *mut c_void,
@@ -137,17 +138,25 @@ fn async_pool() -> &'static NapiAsyncPool {
                         inner.completion_status = napi_ok;
                         inner.deleted
                     };
-                    let mut reg = async_registry().lock().unwrap();
-                    if deleted {
-                        if let Some(in_flight) = reg.in_flight_by_cx.get_mut(&work.cx_id) {
-                            *in_flight = in_flight.saturating_sub(1);
-                            if *in_flight == 0 {
-                                reg.in_flight_by_cx.remove(&work.cx_id);
+                    let runtime_id = work.runtime_id;
+                    let mut notify_ready = false;
+                    {
+                        let mut reg = async_registry().lock().unwrap();
+                        if deleted {
+                            if let Some(in_flight) = reg.in_flight_by_cx.get_mut(&work.cx_id) {
+                                *in_flight = in_flight.saturating_sub(1);
+                                if *in_flight == 0 {
+                                    reg.in_flight_by_cx.remove(&work.cx_id);
+                                }
                             }
+                        } else {
+                            let cx_id = work.cx_id;
+                            reg.completed.push_back((work, cx_id));
+                            notify_ready = true;
                         }
-                    } else {
-                        let cx_id = work.cx_id;
-                        reg.completed.push_back((work, cx_id));
+                    }
+                    if notify_ready {
+                        crate::runtime_state::notify_runtime(runtime_id);
                     }
                 });
         }
@@ -430,6 +439,7 @@ pub unsafe extern "C" fn napi_create_async_work(
         state: Arc::new(NapiAsyncWorkState {
             env,
             cx_id: (*env).cx as usize,
+            runtime_id: crate::runtime_state::current_runtime_id(),
             execute,
             complete,
             data,
@@ -520,10 +530,12 @@ pub unsafe extern "C" fn napi_cancel_async_work(
         inner.completion_status = napi_cancelled;
     }
     let cx_id = state.cx_id;
+    let runtime_id = state.runtime_id;
     async_registry()
         .lock()
         .unwrap()
         .completed
         .push_back((state, cx_id));
+    crate::runtime_state::notify_runtime(runtime_id);
     (*env).clear_error()
 }

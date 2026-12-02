@@ -24,6 +24,7 @@ pub(super) struct TsfnQueueState {
 pub struct NapiThreadsafeFunctionImpl {
     pub(super) env: napi_env,
     pub(super) cx_id: usize,
+    pub(super) runtime_id: crate::runtime_state::RuntimeId,
     pub(super) func_ref: napi_ref,
     pub(super) max_queue_size: usize,
     pub(super) is_refed: AtomicBool,
@@ -82,6 +83,7 @@ pub unsafe extern "C" fn napi_create_threadsafe_function(
     let tsfn = Arc::new(NapiThreadsafeFunctionImpl {
         env,
         cx_id: (*env).cx as usize,
+        runtime_id: crate::runtime_state::current_runtime_id(),
         func_ref,
         max_queue_size,
         is_refed: AtomicBool::new(true),
@@ -121,6 +123,8 @@ pub unsafe extern "C" fn napi_call_threadsafe_function(
         }
         if tsfn.max_queue_size == 0 || guard.queue.len() < tsfn.max_queue_size {
             guard.queue.push_back(SendPtr(data));
+            drop(guard);
+            crate::runtime_state::notify_runtime(tsfn.runtime_id);
             return napi_ok;
         }
         if is_blocking == napi_tsfn_nonblocking {
@@ -180,7 +184,9 @@ pub unsafe extern "C" fn napi_release_threadsafe_function(
         became_zero
     };
     if should_release_handle {
+        let rt_id = (*func).runtime_id;
         drop(Arc::from_raw(func));
+        crate::runtime_state::notify_runtime(rt_id);
     }
     napi_ok
 }

@@ -504,18 +504,25 @@
       }
     }
 
+    return globalThis.__kod_next_delay_ms();
+  };
+
+  globalThis.__kod_next_delay_ms = () => {
+    const now = __kod_now();
     const hasWork = __kod_has_async_work();
     const hasTimers = __active_timers.size > 0;
+    const hasDgram = Boolean(globalThis.__active_dgram_sockets && globalThis.__active_dgram_sockets.size > 0);
 
     if (!hasTimers && !hasWork) return -1;
-    if (!hasTimers && hasWork) return 5;
+    if (!hasTimers && hasWork) return hasDgram ? 2 : 5000;
 
     let minDelay = Infinity;
     for (const timer of __active_timers.values()) {
       const d = timer.targetTime - now;
       if (d < minDelay) minDelay = d;
     }
-    return Math.max(0, Math.min(minDelay, hasWork ? 5 : minDelay));
+    const cappedDelay = hasDgram ? Math.min(minDelay, 2) : minDelay;
+    return Math.max(0, cappedDelay);
   };
 
   function __kod_has_async_work() {

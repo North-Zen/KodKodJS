@@ -353,6 +353,7 @@ fn get_shared_engine() -> Result<Arc<SyncJsEngine>, CoreError> {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        runtime_state::remove_wakeup(self.runtime_id);
         http::cleanup_runtime(self.runtime_id);
         http2::cleanup_runtime(self.runtime_id);
         net::cleanup_runtime(self.runtime_id);
@@ -427,17 +428,35 @@ unsafe fn format_js_value_as_error(cx: &mut JSContext, val: JSVal) -> String {
     js_val_to_rust_string(cx, val)
 }
 
-unsafe fn eval_internal_step(
+unsafe fn call_global_noargs_fn(
     cx: &mut JSContext,
     global: mozjs::gc::HandleObject,
-    source: &str,
+    fn_name: &std::ffi::CStr,
     label: &str,
     rval: mozjs::gc::MutableHandleValue,
 ) -> Result<(), CoreError> {
-    let name = CString::new(label).map_err(|e| CoreError::ExecutionFailed(e.to_string()))?;
-    let opts = CompileOptionsWrapper::new(cx, name, 1);
-    if evaluate_script(cx, global, source, rval, opts).is_err() {
-        let detail = take_and_format_pending_exception(cx, global)
+    let raw_cx = cx.raw_cx();
+    let mut realm = AutoRealm::new_from_handle(cx, global);
+    let realm_cx = &mut *realm;
+    rooted!(in(raw_cx) let mut fn_val = UndefinedValue());
+    if !JS_GetProperty(
+        raw_cx,
+        global.into(),
+        fn_name.as_ptr(),
+        fn_val.handle_mut().into(),
+    ) {
+        let detail = take_and_format_pending_exception(realm_cx, global)
+            .unwrap_or_else(|| format!("Failed reading event loop hook ({})", label));
+        eprintln!("{}", detail);
+        return Err(CoreError::ExecutionFailed(detail));
+    }
+    if !fn_val.get().is_object() {
+        return Ok(());
+    }
+    rooted!(in(raw_cx) let global_val = ObjectValue(global.get()));
+    let args = HandleValueArray::empty();
+    if !Call(realm_cx, global_val.handle(), fn_val.handle(), &args, rval) {
+        let detail = take_and_format_pending_exception(realm_cx, global)
             .unwrap_or_else(|| format!("Unhandled exception in event loop ({})", label));
         eprintln!("{}", detail);
         return Err(CoreError::ExecutionFailed(detail));
@@ -666,8 +685,8 @@ unsafe extern "C" fn worker_interrupt_callback(_cx: *mut jsapi::JSContext) -> bo
 struct WorkerCxGuard;
 
 impl WorkerCxGuard {
-    fn enter(raw_cx: *mut jsapi::JSContext) -> Self {
-        worker::register_worker_cx(raw_cx);
+    fn enter(raw_cx: *mut jsapi::JSContext, runtime_id: runtime_state::RuntimeId) -> Self {
+        worker::register_worker_cx(raw_cx, runtime_id);
         Self
     }
 }
@@ -707,7 +726,7 @@ impl Runtime {
         let _runtime_guard = runtime_state::CurrentRuntimeGuard::enter(self.runtime_id);
         let cx = self.moz_runtime.cx();
         let raw_cx = unsafe { cx.raw_cx() };
-        let _worker_cx_guard = WorkerCxGuard::enter(raw_cx);
+        let _worker_cx_guard = WorkerCxGuard::enter(raw_cx, self.runtime_id);
         unsafe {
             let _ = mozjs::rust::wrappers2::JS_AddInterruptCallback(
                 cx,
@@ -766,7 +785,13 @@ impl Runtime {
                 return Ok(JsResult::Undefined);
             }
 
-            Self::drive_event_loop(cx, global.handle(), raw_cx, self.config.enable_tuner)?;
+            Self::drive_event_loop(
+                cx,
+                global.handle(),
+                raw_cx,
+                self.runtime_id,
+                self.config.enable_tuner,
+            )?;
 
             if is_esm {
                 let eval_ptr =
@@ -892,17 +917,22 @@ impl Runtime {
         cx: &mut JSContext,
         global: mozjs::gc::HandleObject,
         raw_cx: *mut jsapi::JSContext,
+        runtime_id: runtime_state::RuntimeId,
         enable_tuner: bool,
     ) -> Result<(), CoreError> {
+        let wakeup = runtime_state::register_wakeup(runtime_id);
         loop {
+            // Clear pending wakeup BEFORE draining microtasks and event queues so any
+            // notification emitted during the tick stays visible until the sleep check.
+            wakeup.take_pending();
             run_jobs_current_global(cx);
             check_microtask_and_rejections(cx, global)?;
             rooted!(in(raw_cx) let mut step_rval = UndefinedValue());
             let tick_start = Instant::now();
-            eval_internal_step(
+            call_global_noargs_fn(
                 cx,
                 global,
-                "__kod_step_event_loop();",
+                c"__kod_step_event_loop",
                 "<loop>",
                 step_rval.handle_mut(),
             )?;
@@ -912,6 +942,16 @@ impl Runtime {
             if enable_tuner {
                 http::SUPERVISOR.record_tick(tick_lag);
             }
+
+            // Recompute next delay AFTER draining microtasks/nextTicks so any timers or
+            // close() calls scheduled inside Promises update the sleep deadline immediately.
+            call_global_noargs_fn(
+                cx,
+                global,
+                c"__kod_next_delay_ms",
+                "<delay_check>",
+                step_rval.handle_mut(),
+            )?;
 
             let val = step_rval.get();
             let delay_ms = if val.is_double() {
@@ -924,10 +964,10 @@ impl Runtime {
 
             if delay_ms < 0.0 {
                 rooted!(in(raw_cx) let mut has_work_rval = UndefinedValue());
-                eval_internal_step(
+                call_global_noargs_fn(
                     cx,
                     global,
-                    "__kod_has_pending_work();",
+                    c"__kod_has_pending_work",
                     "<work_check>",
                     has_work_rval.handle_mut(),
                 )?;
@@ -935,12 +975,14 @@ impl Runtime {
                 if !has_more {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                wakeup.wait_timeout(std::time::Duration::from_millis(5));
                 continue;
             }
 
-            let sleep_ms = (delay_ms.ceil() as u64).clamp(1, 50);
-            std::thread::sleep(std::time::Duration::from_millis(sleep_ms));
+            if delay_ms > 0.0 {
+                let wait_us = (delay_ms * 1000.0).ceil().clamp(100.0, 60_000_000.0) as u64;
+                wakeup.wait_timeout(std::time::Duration::from_micros(wait_us));
+            }
         }
         Ok(())
     }
@@ -1290,5 +1332,43 @@ mod tests {
             )
             .expect("worker + parent concurrent IO script should finish cleanly");
         assert!(matches!(res, JsResult::Other | JsResult::Undefined));
+    }
+
+    #[test]
+    fn reactor_wakeup_avoids_idle_polling_when_waiting_for_io() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let start = Instant::now();
+        let res = rt
+            .execute_script(
+                r#"
+                const http = require('node:http');
+                let ticks = 0;
+                const origStep = globalThis.__kod_step_event_loop;
+                globalThis.__kod_step_event_loop = () => {
+                  ticks += 1;
+                  return origStep();
+                };
+                const srv = http.createServer((req, res) => {
+                  res.end('ok');
+                  srv.close();
+                  if (ticks > 10) {
+                    throw new Error('too many polling ticks while idle: ' + ticks);
+                  }
+                });
+                srv.listen(0, '127.0.0.1', () => {
+                  const addr = srv.address();
+                  setTimeout(() => {
+                    http.get('http://127.0.0.1:' + addr.port + '/', (r) => {
+                      r.resume();
+                    });
+                  }, 120);
+                });
+                "#,
+                "test_reactor_idle_ticks.js",
+            )
+            .expect("reactor idle script should finish");
+        assert!(matches!(res, JsResult::Other | JsResult::Undefined));
+        // Total duration ~120ms; without 5ms polling, tick count stays small instead of ~24+ timer polls.
+        assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 }

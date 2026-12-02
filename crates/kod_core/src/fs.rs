@@ -523,6 +523,7 @@ fn execute_async_op(id: u64, cx_id: usize, op: FsOp) -> (FsEvent, Option<Vec<u8>
 }
 
 pub fn enqueue_op(cx_id: usize, op: FsOp) -> u64 {
+    let runtime_id = crate::runtime_state::current_runtime_id();
     let id = NEXT_REQ_ID.fetch_add(1, Ordering::SeqCst);
     {
         let mut reg = registry().lock().unwrap();
@@ -530,11 +531,14 @@ pub fn enqueue_op(cx_id: usize, op: FsOp) -> u64 {
     }
     crate::http::get_runtime().spawn_blocking(move || {
         let (ev, bytes) = execute_async_op(id, cx_id, op);
-        let mut reg = registry().lock().unwrap();
-        if let Some(buf) = bytes {
-            reg.bytes.insert(id, buf);
+        {
+            let mut reg = registry().lock().unwrap();
+            if let Some(buf) = bytes {
+                reg.bytes.insert(id, buf);
+            }
+            reg.events.push_back(ev);
         }
-        reg.events.push_back(ev);
+        crate::runtime_state::notify_runtime(runtime_id);
     });
     id
 }
