@@ -177,3 +177,134 @@ fn cli_rejects_non_utf8_script_path_explicitly() {
         stderr
     );
 }
+
+#[test]
+fn cli_workers_fails_fast_when_later_worker_crashes() {
+    let script = write_temp_script(
+        "worker_fail_fast",
+        r#"
+        if (process.env.KOD_WORKER_ID === '1') {
+          throw new Error('worker_1_boom');
+        }
+        const timer = setInterval(() => {}, 5000);
+        process.once('SIGTERM', () => clearInterval(timer));
+        "#,
+    );
+
+    let mut child = Command::new(kod_bin())
+        .env("KOD_SHUTDOWN_TIMEOUT_MS", "500")
+        .arg("--workers")
+        .arg("2")
+        .arg(&script)
+        .spawn()
+        .expect("spawn kod --workers");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = child.try_wait().expect("poll child") {
+            break st;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&script);
+            panic!("master hung waiting on sibling worker instead of failing fast");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+
+    let _ = std::fs::remove_file(&script);
+    assert!(
+        !status.success(),
+        "master must exit non-zero when worker 1 fails"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_workers_forwards_sigterm_for_graceful_shutdown() {
+    let run_dir = std::env::temp_dir().join(format!(
+        "kod_workers_sigterm_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&run_dir).expect("create run_dir");
+
+    let script = write_temp_script(
+        "worker_graceful_sigterm",
+        r#"
+        const fs = require('node:fs');
+        const path = require('node:path');
+        const id = process.env.KOD_WORKER_ID;
+        const dir = process.env.KOD_TEST_DIR;
+        const timer = setInterval(() => {}, 5000);
+        process.once('SIGTERM', () => {
+          fs.writeFileSync(path.join(dir, 'done_' + id), 'ok');
+          clearInterval(timer);
+        });
+        fs.writeFileSync(path.join(dir, 'ready_' + id), '1');
+        "#,
+    );
+
+    let mut master = Command::new(kod_bin())
+        .env("KOD_TEST_DIR", &run_dir)
+        .env("KOD_SHUTDOWN_TIMEOUT_MS", "3000")
+        .arg("--workers")
+        .arg("2")
+        .arg(&script)
+        .spawn()
+        .expect("spawn kod --workers");
+
+    let ready_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if run_dir.join("ready_0").exists() && run_dir.join("ready_1").exists() {
+            break;
+        }
+        if std::time::Instant::now() >= ready_deadline {
+            let _ = master.kill();
+            let _ = master.wait();
+            let _ = std::fs::remove_file(&script);
+            let _ = std::fs::remove_dir_all(&run_dir);
+            panic!("workers did not signal readiness in time");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    // SAFETY: `master` has not been awaited yet, so `master.id()` is a live child PID.
+    let rc = unsafe { kill(master.id() as i32, 15) };
+    assert_eq!(rc, 0, "sending SIGTERM to master failed");
+
+    let exit_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        if let Some(st) = master.try_wait().expect("poll master") {
+            break st;
+        }
+        if std::time::Instant::now() >= exit_deadline {
+            let _ = master.kill();
+            let _ = master.wait();
+            let _ = std::fs::remove_file(&script);
+            let _ = std::fs::remove_dir_all(&run_dir);
+            panic!("master did not finish graceful shutdown within timeout");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+
+    let done0 = std::fs::read_to_string(run_dir.join("done_0")).unwrap_or_default();
+    let done1 = std::fs::read_to_string(run_dir.join("done_1")).unwrap_or_default();
+    let _ = std::fs::remove_file(&script);
+    let _ = std::fs::remove_dir_all(&run_dir);
+
+    assert!(
+        status.success(),
+        "graceful shutdown should exit 0, got {:?}",
+        status
+    );
+    assert_eq!(done0, "ok");
+    assert_eq!(done1, "ok");
+}

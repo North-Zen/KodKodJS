@@ -164,6 +164,44 @@ fn get_worker_count(workers_opt: Option<WorkersArg>) -> usize {
     }
 }
 
+fn configured_shutdown_timeout() -> std::time::Duration {
+    let ms = std::env::var("KOD_SHUTDOWN_TIMEOUT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(5000);
+    std::time::Duration::from_millis(ms)
+}
+
+async fn terminate_child_gracefully(
+    child: &mut tokio::process::Child,
+    grace: std::time::Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    #[cfg(unix)]
+    {
+        const SIGTERM: i32 = 15;
+        if let Some(pid) = child.id() {
+            extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            // SAFETY: `child` has not been reaped yet by this supervisor task, so `pid` is live.
+            let _ = unsafe { kill(pid as i32, SIGTERM) };
+        }
+        match tokio::time::timeout(grace, child.wait()).await {
+            Ok(res) => res,
+            Err(_) => {
+                let _ = child.kill().await;
+                child.wait().await
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = grace;
+        let _ = child.kill().await;
+        child.wait().await
+    }
+}
+
 fn run_master(worker_count: usize) -> anyhow::Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -172,6 +210,7 @@ fn run_master(worker_count: usize) -> anyhow::Result<()> {
     rt.block_on(async move {
         let current_exe = std::env::current_exe()?;
         let args: Vec<String> = std::env::args().skip(1).collect();
+        let shutdown_timeout = configured_shutdown_timeout();
 
         tracing::info!(
             "KodKodJS Master (pid: {}) clustering {} worker processes",
@@ -179,68 +218,102 @@ fn run_master(worker_count: usize) -> anyhow::Result<()> {
             worker_count
         );
 
-        let mut children = Vec::with_capacity(worker_count);
+        let (stop_tx, stop_rx) = tokio::sync::watch::channel::<Option<std::time::Duration>>(None);
+        let (exit_tx, mut exit_rx) = tokio::sync::mpsc::channel::<(
+            usize,
+            std::io::Result<std::process::ExitStatus>,
+        )>(worker_count.max(1));
+
+        let mut handles = Vec::with_capacity(worker_count);
         for id in 0..worker_count {
-            let child = tokio::process::Command::new(&current_exe)
+            let mut child = tokio::process::Command::new(&current_exe)
                 .args(&args)
                 .env("KOD_WORKER_CHILD", "1")
                 .env("KOD_WORKER_ID", id.to_string())
                 .spawn()?;
-            children.push(child);
+            let mut worker_stop_rx = stop_rx.clone();
+            let worker_exit_tx = exit_tx.clone();
+            let handle = tokio::spawn(async move {
+                let wait_stop = async {
+                    let _ = worker_stop_rx.wait_for(|v| v.is_some()).await;
+                    *worker_stop_rx.borrow()
+                };
+                let res = tokio::select! {
+                    res = child.wait() => res,
+                    grace = wait_stop => {
+                        terminate_child_gracefully(
+                            &mut child,
+                            grace.unwrap_or(std::time::Duration::from_millis(5000)),
+                        ).await
+                    }
+                };
+                let _ = worker_exit_tx.send((id, res)).await;
+            });
+            handles.push(handle);
         }
+        drop(exit_tx);
 
         #[cfg(unix)]
         let mut term_signal =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
 
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
-                tracing::debug!("Received SIGINT (Ctrl+C), stopping workers...");
-            }
-            _ = async {
-                #[cfg(unix)]
-                {
-                    term_signal.recv().await;
+        let mut remaining = worker_count;
+        let mut first_failure: Option<i32> = None;
+
+        while remaining > 0 {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    tracing::debug!("Received SIGINT (Ctrl+C), stopping workers...");
+                    let _ = stop_tx.send(Some(shutdown_timeout));
+                    break;
                 }
-                #[cfg(not(unix))]
-                {
-                    std::future::pending::<()>().await;
+                _ = async {
+                    #[cfg(unix)]
+                    {
+                        term_signal.recv().await;
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    tracing::debug!("Received termination signal, stopping workers...");
+                    let _ = stop_tx.send(Some(shutdown_timeout));
+                    break;
                 }
-            } => {
-                tracing::debug!("Received termination signal, stopping workers...");
-            }
-            failure_code = async {
-                let mut first_failure: Option<i32> = None;
-                for child in &mut children {
-                    match child.wait().await {
+                maybe_exit = exit_rx.recv() => {
+                    let Some((id, res)) = maybe_exit else {
+                        break;
+                    };
+                    remaining -= 1;
+                    match res {
+                        Ok(status) if status.success() => {}
                         Ok(status) => {
-                            if !status.success() && first_failure.is_none() {
-                                first_failure = Some(status.code().unwrap_or(1));
-                            }
+                            let code = status.code().unwrap_or(1);
+                            tracing::error!("Worker {} exited with status {}", id, code);
+                            first_failure = Some(code);
+                            let _ = stop_tx.send(Some(shutdown_timeout));
+                            break;
                         }
                         Err(err) => {
-                            tracing::error!("Failed waiting for worker process: {}", err);
-                            if first_failure.is_none() {
-                                first_failure = Some(1);
-                            }
+                            tracing::error!("Failed waiting for worker {}: {}", id, err);
+                            first_failure = Some(1);
+                            let _ = stop_tx.send(Some(shutdown_timeout));
+                            break;
                         }
                     }
                 }
-                first_failure
-            } => {
-                if let Some(code) = failure_code {
-                    anyhow::bail!("Worker process exited with non-zero status ({})", code);
-                }
-                tracing::debug!("All workers exited cleanly.");
-                return Ok(());
             }
         }
 
-        for mut child in children {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+        for handle in handles {
+            let _ = handle.await;
         }
 
+        if let Some(code) = first_failure {
+            anyhow::bail!("Worker process exited with non-zero status ({})", code);
+        }
+        tracing::debug!("All workers exited cleanly.");
         Ok(())
     })
 }
