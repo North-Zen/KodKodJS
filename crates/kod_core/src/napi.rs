@@ -4194,101 +4194,25 @@ struct SyncPtr(#[allow(dead_code)] *const ());
 // SAFETY: `NAPI_EXPORT_KEEPALIVE` only stores immutable function code pointers in static storage.
 unsafe impl Sync for SyncPtr {}
 
-/// Keeps all N-API symbols referenced so the linker preserves them in `.dynsym`
-/// when `-Wl,--export-dynamic` is enabled.
-#[used]
-static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 90] = [
-    SyncPtr(napi_module_register as *const ()),
-    SyncPtr(napi_get_version as *const ()),
-    SyncPtr(napi_open_handle_scope as *const ()),
-    SyncPtr(napi_close_handle_scope as *const ()),
-    SyncPtr(napi_open_escapable_handle_scope as *const ()),
-    SyncPtr(napi_close_escapable_handle_scope as *const ()),
-    SyncPtr(napi_escape_handle as *const ()),
-    SyncPtr(napi_get_undefined as *const ()),
-    SyncPtr(napi_get_null as *const ()),
-    SyncPtr(napi_get_boolean as *const ()),
-    SyncPtr(napi_get_global as *const ()),
-    SyncPtr(napi_create_int32 as *const ()),
-    SyncPtr(napi_create_uint32 as *const ()),
-    SyncPtr(napi_create_int64 as *const ()),
-    SyncPtr(napi_create_double as *const ()),
-    SyncPtr(napi_create_string_utf8 as *const ()),
-    SyncPtr(napi_create_object as *const ()),
-    SyncPtr(napi_create_array as *const ()),
-    SyncPtr(napi_create_array_with_length as *const ()),
-    SyncPtr(napi_create_function as *const ()),
-    SyncPtr(napi_create_error as *const ()),
-    SyncPtr(napi_create_type_error as *const ()),
-    SyncPtr(napi_typeof as *const ()),
-    SyncPtr(napi_get_value_int32 as *const ()),
-    SyncPtr(napi_get_value_uint32 as *const ()),
-    SyncPtr(napi_get_value_int64 as *const ()),
-    SyncPtr(napi_get_value_double as *const ()),
-    SyncPtr(napi_get_value_bool as *const ()),
-    SyncPtr(napi_get_value_string_utf8 as *const ()),
-    SyncPtr(napi_get_cb_info as *const ()),
-    SyncPtr(napi_set_named_property as *const ()),
-    SyncPtr(napi_get_named_property as *const ()),
-    SyncPtr(napi_has_named_property as *const ()),
-    SyncPtr(napi_set_element as *const ()),
-    SyncPtr(napi_get_element as *const ()),
-    SyncPtr(napi_get_array_length as *const ()),
-    SyncPtr(napi_throw as *const ()),
-    SyncPtr(napi_throw_error as *const ()),
-    SyncPtr(napi_throw_type_error as *const ()),
-    SyncPtr(napi_is_exception_pending as *const ()),
-    SyncPtr(napi_get_and_clear_last_exception as *const ()),
-    SyncPtr(napi_get_last_error_info as *const ()),
-    SyncPtr(napi_create_reference as *const ()),
-    SyncPtr(napi_delete_reference as *const ()),
-    SyncPtr(napi_reference_ref as *const ()),
-    SyncPtr(napi_reference_unref as *const ()),
-    SyncPtr(napi_get_reference_value as *const ()),
-    SyncPtr(napi_define_properties as *const ()),
-    SyncPtr(napi_call_function as *const ()),
-    SyncPtr(napi_new_instance as *const ()),
-    SyncPtr(napi_get_new_target as *const ()),
-    SyncPtr(napi_coerce_to_bool as *const ()),
-    SyncPtr(napi_coerce_to_number as *const ()),
-    SyncPtr(napi_coerce_to_object as *const ()),
-    SyncPtr(napi_coerce_to_string as *const ()),
-    SyncPtr(napi_strict_equals as *const ()),
-    SyncPtr(napi_instanceof as *const ()),
-    SyncPtr(napi_is_array as *const ()),
-    SyncPtr(napi_get_property_names as *const ()),
-    SyncPtr(napi_set_property as *const ()),
-    SyncPtr(napi_get_property as *const ()),
-    SyncPtr(napi_has_property as *const ()),
-    SyncPtr(napi_delete_property as *const ()),
-    SyncPtr(napi_is_buffer as *const ()),
-    SyncPtr(napi_create_buffer as *const ()),
-    SyncPtr(napi_create_buffer_copy as *const ()),
-    SyncPtr(napi_get_buffer_info as *const ()),
-    SyncPtr(napi_is_arraybuffer as *const ()),
-    SyncPtr(napi_create_arraybuffer as *const ()),
-    SyncPtr(napi_get_arraybuffer_info as *const ()),
-    SyncPtr(napi_is_typedarray as *const ()),
-    SyncPtr(napi_create_typedarray as *const ()),
-    SyncPtr(napi_get_typedarray_info as *const ()),
-    SyncPtr(napi_create_promise as *const ()),
-    SyncPtr(napi_resolve_deferred as *const ()),
-    SyncPtr(napi_reject_deferred as *const ()),
-    SyncPtr(napi_create_async_work as *const ()),
-    SyncPtr(napi_delete_async_work as *const ()),
-    SyncPtr(napi_queue_async_work as *const ()),
-    SyncPtr(napi_cancel_async_work as *const ()),
-    SyncPtr(napi_create_threadsafe_function as *const ()),
-    SyncPtr(napi_call_threadsafe_function as *const ()),
-    SyncPtr(napi_release_threadsafe_function as *const ()),
-    SyncPtr(napi_acquire_threadsafe_function as *const ()),
-    SyncPtr(napi_ref_threadsafe_function as *const ()),
-    SyncPtr(napi_unref_threadsafe_function as *const ()),
-    SyncPtr(napi_define_class as *const ()),
-    SyncPtr(napi_wrap as *const ()),
-    SyncPtr(napi_unwrap as *const ()),
-    SyncPtr(napi_remove_wrap as *const ()),
-];
+include!("napi_exports.rs");
+
+macro_rules! define_napi_keepalive {
+    ($($sym:ident),+ $(,)?) => {
+        const NAPI_EXPORT_COUNT: usize = [$($sym as *const ()),+].len();
+
+        #[cfg(test)]
+        const NAPI_EXPORT_NAMES: &[&str] = &[$(stringify!($sym)),+];
+
+        /// Keeps all N-API symbols referenced so the linker preserves them in `.dynsym`
+        /// when `-Wl,--export-dynamic` is enabled.
+        #[used]
+        static NAPI_EXPORT_KEEPALIVE: [SyncPtr; NAPI_EXPORT_COUNT] = [
+            $(SyncPtr($sym as *const ())),+
+        ];
+    };
+}
+
+for_each_napi_export!(define_napi_keepalive);
 
 #[cfg(test)]
 mod tests {
@@ -5483,5 +5407,15 @@ mod tests {
             assert_eq!(version, 8);
             assert_eq!(napi_get_version(env, ptr::null_mut()), napi_invalid_arg);
         });
+    }
+
+    #[test]
+    fn napi_export_list_has_unique_entries_and_matches_keepalive() {
+        let mut unique = std::collections::HashSet::new();
+        for &sym in NAPI_EXPORT_NAMES {
+            assert!(sym.starts_with("napi_"), "unexpected symbol {sym}");
+            assert!(unique.insert(sym), "duplicate N-API export symbol {sym}");
+        }
+        assert_eq!(NAPI_EXPORT_NAMES.len(), NAPI_EXPORT_KEEPALIVE.len());
     }
 }

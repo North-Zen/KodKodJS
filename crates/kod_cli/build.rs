@@ -1,3 +1,16 @@
+include!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../kod_core/src/napi_exports.rs"
+));
+
+macro_rules! define_napi_export_names {
+    ($($sym:ident),+ $(,)?) => {
+        const NAPI_EXPORTS: &[&str] = &[$(stringify!($sym)),+];
+    };
+}
+
+for_each_napi_export!(define_napi_export_names);
+
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     let target_env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
@@ -5,21 +18,9 @@ fn main() {
     if target_os == "linux" {
         println!("cargo:rustc-link-arg=-Wl,--export-dynamic");
     } else if target_os == "windows" && target_env == "msvc" {
-        let napi_path = "../kod_core/src/napi.rs";
-        println!("cargo:rerun-if-changed={}", napi_path);
-        let src = std::fs::read_to_string(napi_path)
-            .expect("failed to read ../kod_core/src/napi.rs for N-API exports");
-        for line in src.lines() {
-            if let Some(rest) = line
-                .trim_start()
-                .strip_prefix("pub unsafe extern \"C\" fn ")
-            {
-                if let Some(sym) = rest.split('(').next().map(str::trim) {
-                    if sym.starts_with("napi_") {
-                        println!("cargo:rustc-link-arg=/EXPORT:{}", sym);
-                    }
-                }
-            }
+        println!("cargo:rerun-if-changed=../kod_core/src/napi_exports.rs");
+        for sym in NAPI_EXPORTS {
+            println!("cargo:rustc-link-arg=/EXPORT:{}", sym);
         }
     }
 }
