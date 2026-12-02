@@ -37,6 +37,8 @@ pub enum WsEvent {
     },
 }
 
+use crate::runtime_state::{current_runtime_id, RuntimeId, ScopedCounter, ScopedEventQueue};
+
 enum WsOutgoing {
     Text(String),
     Binary(Vec<u8>),
@@ -45,34 +47,48 @@ enum WsOutgoing {
 
 static NEXT_WS_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_WS_SERVER_ID: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_WS_SOCKETS: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_WS_SERVERS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_WS_SOCKETS: ScopedCounter = ScopedCounter::new();
+static ACTIVE_WS_SERVERS: ScopedCounter = ScopedCounter::new();
 
-static WS_EVENTS_QUEUE: LazyLock<Mutex<Vec<WsEvent>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static WS_EVENTS_QUEUE: ScopedEventQueue<WsEvent> = ScopedEventQueue::new();
 static WS_WRITERS: LazyLock<Mutex<HashMap<u64, mpsc::Sender<WsOutgoing>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static WS_SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, tokio::sync::broadcast::Sender<()>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static WS_SERVER_OWNERS: LazyLock<Mutex<HashMap<u64, RuntimeId>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn push_event(ev: WsEvent) {
-    WS_EVENTS_QUEUE.lock().unwrap().push(ev);
+fn push_event(runtime_id: RuntimeId, ev: WsEvent) {
+    WS_EVENTS_QUEUE.push(runtime_id, ev);
 }
 
 pub fn poll_ws_events() -> String {
-    let mut q = WS_EVENTS_QUEUE.lock().unwrap();
-    if q.is_empty() {
-        "[]".to_string()
-    } else {
-        let drained: Vec<WsEvent> = q.drain(..).collect();
-        serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
-    }
+    WS_EVENTS_QUEUE.drain_json(current_runtime_id())
 }
 
 pub fn has_active_ws_work() -> bool {
-    ACTIVE_WS_SOCKETS.load(Ordering::SeqCst) > 0 || ACTIVE_WS_SERVERS.load(Ordering::SeqCst) > 0
+    let runtime_id = current_runtime_id();
+    ACTIVE_WS_SOCKETS.get(runtime_id) > 0 || ACTIVE_WS_SERVERS.get(runtime_id) > 0
+}
+
+pub(crate) fn cleanup_runtime(runtime_id: RuntimeId) {
+    WS_EVENTS_QUEUE.remove_runtime(runtime_id);
+    ACTIVE_WS_SOCKETS.clear(runtime_id);
+    ACTIVE_WS_SERVERS.clear(runtime_id);
+    let owned: Vec<u64> = WS_SERVER_OWNERS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(&id, &owner)| (owner == runtime_id).then_some(id))
+        .collect();
+    for server_id in owned {
+        WS_SERVER_OWNERS.lock().unwrap().remove(&server_id);
+        let _ = crate::net_common::shutdown_server(&WS_SERVER_SHUTDOWNS, server_id);
+    }
 }
 
 async fn run_ws_stream<S>(
+    runtime_id: RuntimeId,
     id: u64,
     ws_stream: S,
     tx: mpsc::Sender<WsOutgoing>,
@@ -114,18 +130,24 @@ async fn run_ws_stream<S>(
     while let Some(item) = read.next().await {
         match item {
             Ok(Message::Text(text)) => {
-                push_event(WsEvent::Message {
-                    id,
-                    is_binary: false,
-                    data: text.to_string(),
-                });
+                push_event(
+                    runtime_id,
+                    WsEvent::Message {
+                        id,
+                        is_binary: false,
+                        data: text.to_string(),
+                    },
+                );
             }
             Ok(Message::Binary(bin)) => {
-                push_event(WsEvent::Message {
-                    id,
-                    is_binary: true,
-                    data: hex::encode(&bin),
-                });
+                push_event(
+                    runtime_id,
+                    WsEvent::Message {
+                        id,
+                        is_binary: true,
+                        data: hex::encode(&bin),
+                    },
+                );
             }
             Ok(Message::Close(frame)) => {
                 was_clean = true;
@@ -140,10 +162,13 @@ async fn run_ws_stream<S>(
             }
             Ok(Message::Ping(_)) | Ok(Message::Pong(_)) | Ok(Message::Frame(_)) => {}
             Err(e) => {
-                push_event(WsEvent::Error {
-                    id,
-                    error: e.to_string(),
-                });
+                push_event(
+                    runtime_id,
+                    WsEvent::Error {
+                        id,
+                        error: e.to_string(),
+                    },
+                );
                 close_code = 1006;
                 break;
             }
@@ -153,18 +178,22 @@ async fn run_ws_stream<S>(
     drop(tx);
     let _ = tokio::time::timeout(std::time::Duration::from_millis(500), write_task).await;
     WS_WRITERS.lock().unwrap().remove(&id);
-    ACTIVE_WS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
-    push_event(WsEvent::Close {
-        id,
-        code: close_code,
-        reason: close_reason,
-        was_clean,
-    });
+    ACTIVE_WS_SOCKETS.dec(runtime_id);
+    push_event(
+        runtime_id,
+        WsEvent::Close {
+            id,
+            code: close_code,
+            reason: close_reason,
+            was_clean,
+        },
+    );
 }
 
 pub fn ws_connect(url: &str) -> u64 {
+    let runtime_id = current_runtime_id();
     let id = NEXT_WS_ID.fetch_add(1, Ordering::SeqCst);
-    ACTIVE_WS_SOCKETS.fetch_add(1, Ordering::SeqCst);
+    ACTIVE_WS_SOCKETS.inc(runtime_id);
 
     let (tx, rx) = mpsc::channel::<WsOutgoing>(256);
     WS_WRITERS.lock().unwrap().insert(id, tx.clone());
@@ -180,22 +209,28 @@ pub fn ws_connect(url: &str) -> u64 {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
-                push_event(WsEvent::Open { id, protocol });
-                run_ws_stream(id, ws_stream, tx, rx).await;
+                push_event(runtime_id, WsEvent::Open { id, protocol });
+                run_ws_stream(runtime_id, id, ws_stream, tx, rx).await;
             }
             Err(e) => {
                 WS_WRITERS.lock().unwrap().remove(&id);
-                ACTIVE_WS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
-                push_event(WsEvent::Error {
-                    id,
-                    error: e.to_string(),
-                });
-                push_event(WsEvent::Close {
-                    id,
-                    code: 1006,
-                    reason: e.to_string(),
-                    was_clean: false,
-                });
+                ACTIVE_WS_SOCKETS.dec(runtime_id);
+                push_event(
+                    runtime_id,
+                    WsEvent::Error {
+                        id,
+                        error: e.to_string(),
+                    },
+                );
+                push_event(
+                    runtime_id,
+                    WsEvent::Close {
+                        id,
+                        code: 1006,
+                        reason: e.to_string(),
+                        was_clean: false,
+                    },
+                );
             }
         }
     });
@@ -233,10 +268,15 @@ pub fn ws_close(id: u64, code: Option<u16>, reason: &str) {
 }
 
 pub fn ws_server_start(port: u16, host: &str) -> Result<(u64, u16), String> {
+    let runtime_id = current_runtime_id();
     let server_id = NEXT_WS_SERVER_ID.fetch_add(1, Ordering::SeqCst);
     let bound = crate::net_common::prepare_tcp_server(port, host, server_id, &WS_SERVER_SHUTDOWNS)?;
     let bound_port = bound.bound_addr.port();
-    ACTIVE_WS_SERVERS.fetch_add(1, Ordering::SeqCst);
+    WS_SERVER_OWNERS
+        .lock()
+        .unwrap()
+        .insert(server_id, runtime_id);
+    ACTIVE_WS_SERVERS.inc(runtime_id);
 
     crate::net_common::spawn_tcp_accept_loop(
         crate::http::get_runtime(),
@@ -245,30 +285,34 @@ pub fn ws_server_start(port: u16, host: &str) -> Result<(u64, u16), String> {
         false,
         move |stream, peer_addr| {
             let socket_id = NEXT_WS_ID.fetch_add(1, Ordering::SeqCst);
-            ACTIVE_WS_SOCKETS.fetch_add(1, Ordering::SeqCst);
+            ACTIVE_WS_SOCKETS.inc(runtime_id);
             let (tx, rx) = mpsc::channel::<WsOutgoing>(256);
             WS_WRITERS.lock().unwrap().insert(socket_id, tx.clone());
 
             tokio::spawn(async move {
                 match tokio_tungstenite::accept_async(stream).await {
                     Ok(ws_stream) => {
-                        push_event(WsEvent::ServerConnection {
-                            server_id,
-                            socket_id,
-                            remote_addr: peer_addr.to_string(),
-                        });
-                        run_ws_stream(socket_id, ws_stream, tx, rx).await;
+                        push_event(
+                            runtime_id,
+                            WsEvent::ServerConnection {
+                                server_id,
+                                socket_id,
+                                remote_addr: peer_addr.to_string(),
+                            },
+                        );
+                        run_ws_stream(runtime_id, socket_id, ws_stream, tx, rx).await;
                     }
                     Err(e) => {
                         WS_WRITERS.lock().unwrap().remove(&socket_id);
-                        ACTIVE_WS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
+                        ACTIVE_WS_SOCKETS.dec(runtime_id);
                         tracing::warn!("WebSocket handshake failed: {}", e);
                     }
                 }
             });
         },
-        || {
-            ACTIVE_WS_SERVERS.fetch_sub(1, Ordering::SeqCst);
+        move || {
+            WS_SERVER_OWNERS.lock().unwrap().remove(&server_id);
+            ACTIVE_WS_SERVERS.dec(runtime_id);
         },
     );
 
@@ -276,5 +320,6 @@ pub fn ws_server_start(port: u16, host: &str) -> Result<(u64, u16), String> {
 }
 
 pub fn ws_server_close(server_id: u64) {
+    WS_SERVER_OWNERS.lock().unwrap().remove(&server_id);
     let _ = crate::net_common::shutdown_server(&WS_SERVER_SHUTDOWNS, server_id);
 }

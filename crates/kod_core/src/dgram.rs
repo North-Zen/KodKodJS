@@ -27,6 +27,7 @@ pub enum DgramEvent {
 }
 
 struct DgramSocketEntry {
+    runtime_id: crate::runtime_state::RuntimeId,
     is_v6: bool,
     socket: Option<UdpSocket>,
 }
@@ -78,10 +79,12 @@ fn addr_to_rinfo(addr: SocketAddr, size: usize) -> DgramRinfo {
 
 pub fn dgram_create(type_str: &str) -> u64 {
     let id = NEXT_DGRAM_ID.fetch_add(1, Ordering::SeqCst);
+    let runtime_id = crate::runtime_state::current_runtime_id();
     let is_v6 = type_str.eq_ignore_ascii_case("udp6");
     DGRAM_SOCKETS.lock().unwrap().insert(
         id,
         DgramSocketEntry {
+            runtime_id,
             is_v6,
             socket: None,
         },
@@ -186,6 +189,7 @@ pub fn dgram_close(id: u64) -> bool {
 }
 
 pub fn dgram_poll_events() -> String {
+    let runtime_id = crate::runtime_state::current_runtime_id();
     let map = DGRAM_SOCKETS.lock().unwrap();
     if map.is_empty() {
         return "[]".to_string();
@@ -193,6 +197,9 @@ pub fn dgram_poll_events() -> String {
     let mut events = Vec::new();
     let mut buf = [0u8; 65535];
     for (&id, entry) in map.iter() {
+        if entry.runtime_id != runtime_id {
+            continue;
+        }
         let Some(sock) = entry.socket.as_ref() else {
             continue;
         };
@@ -221,4 +228,11 @@ pub fn dgram_poll_events() -> String {
     } else {
         serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_string())
     }
+}
+
+pub(crate) fn cleanup_runtime(runtime_id: crate::runtime_state::RuntimeId) {
+    DGRAM_SOCKETS
+        .lock()
+        .unwrap()
+        .retain(|_, entry| entry.runtime_id != runtime_id);
 }

@@ -199,31 +199,46 @@ fn default_true() -> bool {
 
 static NEXT_TLS_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_TLS_SERVER_ID: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_TLS_SERVERS: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_TLS_SOCKETS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_TLS_SERVERS: crate::runtime_state::ScopedCounter =
+    crate::runtime_state::ScopedCounter::new();
+static ACTIVE_TLS_SOCKETS: crate::runtime_state::ScopedCounter =
+    crate::runtime_state::ScopedCounter::new();
 
-static TLS_EVENTS_QUEUE: LazyLock<Mutex<Vec<TlsEvent>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static TLS_EVENTS_QUEUE: crate::runtime_state::ScopedEventQueue<TlsEvent> =
+    crate::runtime_state::ScopedEventQueue::new();
 static TLS_SOCKET_WRITERS: LazyLock<Mutex<HashMap<u64, crate::net::SocketWriter>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static TLS_SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, tokio::sync::broadcast::Sender<()>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static TLS_SERVER_OWNERS: LazyLock<Mutex<HashMap<u64, crate::runtime_state::RuntimeId>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn push_event(event: TlsEvent) {
-    TLS_EVENTS_QUEUE.lock().unwrap().push(event);
+fn push_event(runtime_id: crate::runtime_state::RuntimeId, event: TlsEvent) {
+    TLS_EVENTS_QUEUE.push(runtime_id, event);
 }
 
 pub fn poll_tls_events() -> String {
-    let mut q = TLS_EVENTS_QUEUE.lock().unwrap();
-    if q.is_empty() {
-        "[]".to_string()
-    } else {
-        let drained: Vec<TlsEvent> = q.drain(..).collect();
-        serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
-    }
+    TLS_EVENTS_QUEUE.drain_json(crate::runtime_state::current_runtime_id())
 }
 
 pub fn has_active_tls_work() -> bool {
-    ACTIVE_TLS_SERVERS.load(Ordering::SeqCst) > 0 || ACTIVE_TLS_SOCKETS.load(Ordering::SeqCst) > 0
+    let runtime_id = crate::runtime_state::current_runtime_id();
+    ACTIVE_TLS_SERVERS.get(runtime_id) > 0 || ACTIVE_TLS_SOCKETS.get(runtime_id) > 0
+}
+
+pub(crate) fn cleanup_runtime(runtime_id: crate::runtime_state::RuntimeId) {
+    TLS_EVENTS_QUEUE.remove_runtime(runtime_id);
+    ACTIVE_TLS_SERVERS.clear(runtime_id);
+    ACTIVE_TLS_SOCKETS.clear(runtime_id);
+    let owned: Vec<u64> = TLS_SERVER_OWNERS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(&id, &owner)| (owner == runtime_id).then_some(id))
+        .collect();
+    for server_id in owned {
+        close_tls_server(server_id);
+    }
 }
 
 pub fn start_tls_server(
@@ -235,10 +250,15 @@ pub fn start_tls_server(
     let server_config = build_server_config(cert_pem, key_pem)?;
     let acceptor = TlsAcceptor::from(server_config);
 
+    let runtime_id = crate::runtime_state::current_runtime_id();
     let server_id = NEXT_TLS_SERVER_ID.fetch_add(1, Ordering::SeqCst);
     let bound =
         crate::net_common::prepare_tcp_server(port, host, server_id, &TLS_SERVER_SHUTDOWNS)?;
-    ACTIVE_TLS_SERVERS.fetch_add(1, Ordering::SeqCst);
+    TLS_SERVER_OWNERS
+        .lock()
+        .unwrap()
+        .insert(server_id, runtime_id);
+    ACTIVE_TLS_SERVERS.inc(runtime_id);
 
     crate::net_common::spawn_tcp_accept_loop(
         crate::http::get_runtime(),
@@ -251,16 +271,19 @@ pub fn start_tls_server(
                 match acceptor.accept(tcp_stream).await {
                     Ok(tls_stream) => {
                         let socket_id = NEXT_TLS_SOCKET_ID.fetch_add(1, Ordering::SeqCst);
-                        ACTIVE_TLS_SOCKETS.fetch_add(1, Ordering::SeqCst);
+                        ACTIVE_TLS_SOCKETS.inc(runtime_id);
 
-                        push_event(TlsEvent::SecureConnection {
-                            server_id,
-                            socket_id,
-                            remote_addr: peer_addr.ip().to_string(),
-                            remote_port: peer_addr.port(),
-                        });
+                        push_event(
+                            runtime_id,
+                            TlsEvent::SecureConnection {
+                                server_id,
+                                socket_id,
+                                remote_addr: peer_addr.ip().to_string(),
+                                remote_port: peer_addr.port(),
+                            },
+                        );
 
-                        spawn_tls_socket_handlers(socket_id, tls_stream);
+                        spawn_tls_socket_handlers(runtime_id, socket_id, tls_stream);
                     }
                     Err(e) => {
                         tracing::debug!("TLS server handshake failed: {}", e);
@@ -275,6 +298,7 @@ pub fn start_tls_server(
 }
 
 pub fn connect_tls_socket(host: &str, port: u16, options_json: &str) -> u64 {
+    let runtime_id = crate::runtime_state::current_runtime_id();
     let opts: TlsConnectOptions = serde_json::from_str(options_json).unwrap_or_default();
     let target_host = if host.is_empty() || host == "localhost" {
         "127.0.0.1".to_string()
@@ -296,7 +320,7 @@ pub fn connect_tls_socket(host: &str, port: u16, options_json: &str) -> u64 {
     let ca_pem = opts.ca;
 
     let socket_id = NEXT_TLS_SOCKET_ID.fetch_add(1, Ordering::SeqCst);
-    ACTIVE_TLS_SOCKETS.fetch_add(1, Ordering::SeqCst);
+    ACTIVE_TLS_SOCKETS.inc(runtime_id);
 
     let rt = crate::http::get_runtime();
     rt.spawn(async move {
@@ -304,12 +328,15 @@ pub fn connect_tls_socket(host: &str, port: u16, options_json: &str) -> u64 {
             match build_client_config_with_ca(reject_unauthorized, ca_pem.as_deref(), Vec::new()) {
                 Ok(cfg) => cfg,
                 Err(e) => {
-                    push_event(TlsEvent::Error {
-                        socket_id,
-                        error: e,
-                    });
-                    push_event(TlsEvent::Close { socket_id });
-                    ACTIVE_TLS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
+                    push_event(
+                        runtime_id,
+                        TlsEvent::Error {
+                            socket_id,
+                            error: e,
+                        },
+                    );
+                    push_event(runtime_id, TlsEvent::Close { socket_id });
+                    ACTIVE_TLS_SOCKETS.dec(runtime_id);
                     return;
                 }
             };
@@ -318,12 +345,15 @@ pub fn connect_tls_socket(host: &str, port: u16, options_json: &str) -> u64 {
         let server_name = match parse_server_name(&sni_host) {
             Ok(name) => name,
             Err(e) => {
-                push_event(TlsEvent::Error {
-                    socket_id,
-                    error: e,
-                });
-                push_event(TlsEvent::Close { socket_id });
-                ACTIVE_TLS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
+                push_event(
+                    runtime_id,
+                    TlsEvent::Error {
+                        socket_id,
+                        error: e,
+                    },
+                );
+                push_event(runtime_id, TlsEvent::Close { socket_id });
+                ACTIVE_TLS_SOCKETS.dec(runtime_id);
                 return;
             }
         };
@@ -331,25 +361,31 @@ pub fn connect_tls_socket(host: &str, port: u16, options_json: &str) -> u64 {
         match TcpStream::connect(&addr).await {
             Ok(tcp_stream) => match connector.connect(server_name, tcp_stream).await {
                 Ok(tls_stream) => {
-                    push_event(TlsEvent::SecureConnect { socket_id });
-                    spawn_tls_socket_handlers(socket_id, tls_stream);
+                    push_event(runtime_id, TlsEvent::SecureConnect { socket_id });
+                    spawn_tls_socket_handlers(runtime_id, socket_id, tls_stream);
                 }
                 Err(e) => {
-                    push_event(TlsEvent::Error {
-                        socket_id,
-                        error: format!("TLS handshake error: {}", e),
-                    });
-                    push_event(TlsEvent::Close { socket_id });
-                    ACTIVE_TLS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
+                    push_event(
+                        runtime_id,
+                        TlsEvent::Error {
+                            socket_id,
+                            error: format!("TLS handshake error: {}", e),
+                        },
+                    );
+                    push_event(runtime_id, TlsEvent::Close { socket_id });
+                    ACTIVE_TLS_SOCKETS.dec(runtime_id);
                 }
             },
             Err(e) => {
-                push_event(TlsEvent::Error {
-                    socket_id,
-                    error: e.to_string(),
-                });
-                push_event(TlsEvent::Close { socket_id });
-                ACTIVE_TLS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
+                push_event(
+                    runtime_id,
+                    TlsEvent::Error {
+                        socket_id,
+                        error: e.to_string(),
+                    },
+                );
+                push_event(runtime_id, TlsEvent::Close { socket_id });
+                ACTIVE_TLS_SOCKETS.dec(runtime_id);
             }
         }
     });
@@ -357,13 +393,16 @@ pub fn connect_tls_socket(host: &str, port: u16, options_json: &str) -> u64 {
     socket_id
 }
 
-fn spawn_tls_socket_handlers<S>(socket_id: u64, stream: S)
-where
+fn spawn_tls_socket_handlers<S>(
+    runtime_id: crate::runtime_state::RuntimeId,
+    socket_id: u64,
+    stream: S,
+) where
     S: AsyncReadExt + tokio::io::AsyncWriteExt + Unpin + Send + 'static,
 {
     let (mut read_half, write_half) = tokio::io::split(stream);
     let writer = crate::net::spawn_socket_writer(write_half, move || {
-        push_event(TlsEvent::Drain { socket_id });
+        push_event(runtime_id, TlsEvent::Drain { socket_id });
     });
 
     TLS_SOCKET_WRITERS.lock().unwrap().insert(socket_id, writer);
@@ -373,29 +412,35 @@ where
         loop {
             match read_half.read(&mut buf).await {
                 Ok(0) => {
-                    push_event(TlsEvent::End { socket_id });
+                    push_event(runtime_id, TlsEvent::End { socket_id });
                     break;
                 }
                 Ok(n) => {
                     let hex = crate::zlib::bytes_to_hex(&buf[..n]);
-                    push_event(TlsEvent::Data {
-                        socket_id,
-                        data_hex: hex,
-                    });
+                    push_event(
+                        runtime_id,
+                        TlsEvent::Data {
+                            socket_id,
+                            data_hex: hex,
+                        },
+                    );
                 }
                 Err(e) => {
-                    push_event(TlsEvent::Error {
-                        socket_id,
-                        error: e.to_string(),
-                    });
+                    push_event(
+                        runtime_id,
+                        TlsEvent::Error {
+                            socket_id,
+                            error: e.to_string(),
+                        },
+                    );
                     break;
                 }
             }
         }
 
         TLS_SOCKET_WRITERS.lock().unwrap().remove(&socket_id);
-        ACTIVE_TLS_SOCKETS.fetch_sub(1, Ordering::SeqCst);
-        push_event(TlsEvent::Close { socket_id });
+        ACTIVE_TLS_SOCKETS.dec(runtime_id);
+        push_event(runtime_id, TlsEvent::Close { socket_id });
     });
 }
 
@@ -416,8 +461,11 @@ pub fn close_tls_socket(socket_id: u64) {
 }
 
 pub fn close_tls_server(server_id: u64) {
+    let owner = TLS_SERVER_OWNERS.lock().unwrap().remove(&server_id);
     if crate::net_common::shutdown_server(&TLS_SERVER_SHUTDOWNS, server_id) {
-        ACTIVE_TLS_SERVERS.fetch_sub(1, Ordering::SeqCst);
+        if let Some(runtime_id) = owner {
+            ACTIVE_TLS_SERVERS.dec(runtime_id);
+        }
     }
 }
 
@@ -427,11 +475,12 @@ mod tests {
 
     #[test]
     fn tls_socket_writer_queues_all_data_and_emits_drain() {
+        let rt_id = crate::runtime_state::current_runtime_id();
         let rt = crate::http::get_runtime();
         let (mut reader, writer_stream) = tokio::io::duplex(4096);
         let socket_id = 9_999_001;
         let writer = crate::net::spawn_socket_writer(writer_stream, move || {
-            push_event(TlsEvent::Drain { socket_id });
+            push_event(rt_id, TlsEvent::Drain { socket_id });
         });
         TLS_SOCKET_WRITERS.lock().unwrap().insert(socket_id, writer);
 

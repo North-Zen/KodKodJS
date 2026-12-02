@@ -43,28 +43,31 @@ enum StdinMsg {
 }
 
 struct ChildControl {
+    runtime_id: crate::runtime_state::RuntimeId,
     stdin_tx: Option<mpsc::UnboundedSender<StdinMsg>>,
     kill_tx: Option<mpsc::UnboundedSender<String>>,
 }
 
 static NEXT_CHILD_ID: AtomicU64 = AtomicU64::new(1);
-static CHILD_EVENTS_QUEUE: LazyLock<Mutex<Vec<ChildEvent>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+static CHILD_EVENTS_QUEUE: crate::runtime_state::ScopedEventQueue<ChildEvent> =
+    crate::runtime_state::ScopedEventQueue::new();
 static CHILD_HANDLES: LazyLock<Mutex<HashMap<u64, ChildControl>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn push_event(event: ChildEvent) {
-    CHILD_EVENTS_QUEUE.lock().unwrap().push(event);
+fn push_event(runtime_id: crate::runtime_state::RuntimeId, event: ChildEvent) {
+    CHILD_EVENTS_QUEUE.push(runtime_id, event);
 }
 
 pub fn poll_child_events() -> String {
-    let mut q = CHILD_EVENTS_QUEUE.lock().unwrap();
-    if q.is_empty() {
-        "[]".to_string()
-    } else {
-        let drained: Vec<ChildEvent> = q.drain(..).collect();
-        serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
-    }
+    CHILD_EVENTS_QUEUE.drain_json(crate::runtime_state::current_runtime_id())
+}
+
+pub(crate) fn cleanup_runtime(runtime_id: crate::runtime_state::RuntimeId) {
+    CHILD_EVENTS_QUEUE.remove_runtime(runtime_id);
+    CHILD_HANDLES
+        .lock()
+        .unwrap()
+        .retain(|_, ctrl| ctrl.runtime_id != runtime_id);
 }
 
 fn is_windows_batch_target(cmd: &str, opts: &serde_json::Value) -> bool {
@@ -455,6 +458,7 @@ pub fn spawn_sync(cmd: &str, args_json: &str, options_json: &str) -> String {
 
 pub fn spawn_async(cmd: &str, args_json: &str, options_json: &str) -> String {
     let id = NEXT_CHILD_ID.fetch_add(1, Ordering::SeqCst);
+    let runtime_id = crate::runtime_state::current_runtime_id();
     let args: Vec<String> = serde_json::from_str(args_json).unwrap_or_default();
     let opts: serde_json::Value =
         serde_json::from_str(options_json).unwrap_or(serde_json::Value::Null);
@@ -462,15 +466,21 @@ pub fn spawn_async(cmd: &str, args_json: &str, options_json: &str) -> String {
     let mut command = match build_command(cmd, &args, &opts) {
         Ok(c) => c,
         Err(e) => {
-            push_event(ChildEvent::Error {
-                id,
-                error: e.to_string(),
-            });
-            push_event(ChildEvent::Close {
-                id,
-                code: None,
-                signal: None,
-            });
+            push_event(
+                runtime_id,
+                ChildEvent::Error {
+                    id,
+                    error: e.to_string(),
+                },
+            );
+            push_event(
+                runtime_id,
+                ChildEvent::Close {
+                    id,
+                    code: None,
+                    signal: None,
+                },
+            );
             return serde_json::json!({ "id": id, "pid": 0 }).to_string();
         }
     };
@@ -488,12 +498,15 @@ pub fn spawn_async(cmd: &str, args_json: &str, options_json: &str) -> String {
             Err(e) => {
                 let err_str = e.to_string();
                 let _ = tx_spawn_info.send(Err(err_str.clone()));
-                push_event(ChildEvent::Error { id, error: err_str });
-                push_event(ChildEvent::Close {
-                    id,
-                    code: None,
-                    signal: None,
-                });
+                push_event(runtime_id, ChildEvent::Error { id, error: err_str });
+                push_event(
+                    runtime_id,
+                    ChildEvent::Close {
+                        id,
+                        code: None,
+                        signal: None,
+                    },
+                );
                 return;
             }
         };
@@ -508,6 +521,7 @@ pub fn spawn_async(cmd: &str, args_json: &str, options_json: &str) -> String {
         CHILD_HANDLES.lock().unwrap().insert(
             id,
             ChildControl {
+                runtime_id,
                 stdin_tx: Some(stdin_tx),
                 kill_tx: Some(kill_tx),
             },
@@ -539,11 +553,11 @@ pub fn spawn_async(cmd: &str, args_json: &str, options_json: &str) -> String {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             let data_hex = crate::zlib::bytes_to_hex(&buf[..n]);
-                            push_event(ChildEvent::Stdout { id, data_hex });
+                            push_event(runtime_id, ChildEvent::Stdout { id, data_hex });
                         }
                     }
                 }
-                push_event(ChildEvent::StdoutEnd { id });
+                push_event(runtime_id, ChildEvent::StdoutEnd { id });
             })
         });
 
@@ -555,11 +569,11 @@ pub fn spawn_async(cmd: &str, args_json: &str, options_json: &str) -> String {
                         Ok(0) | Err(_) => break,
                         Ok(n) => {
                             let data_hex = crate::zlib::bytes_to_hex(&buf[..n]);
-                            push_event(ChildEvent::Stderr { id, data_hex });
+                            push_event(runtime_id, ChildEvent::Stderr { id, data_hex });
                         }
                     }
                 }
-                push_event(ChildEvent::StderrEnd { id });
+                push_event(runtime_id, ChildEvent::StderrEnd { id });
             })
         });
 
@@ -569,10 +583,13 @@ pub fn spawn_async(cmd: &str, args_json: &str, options_json: &str) -> String {
                     match res {
                         Ok(st) => break Some(st),
                         Err(e) => {
-                            push_event(ChildEvent::Error {
-                                id,
-                                error: e.to_string(),
-                            });
+                            push_event(
+                                runtime_id,
+                                ChildEvent::Error {
+                                    id,
+                                    error: e.to_string(),
+                                },
+                            );
                             break None;
                         }
                     }
@@ -596,12 +613,15 @@ pub fn spawn_async(cmd: &str, args_json: &str, options_json: &str) -> String {
             Some(ref st) => status_code_and_signal(st),
             None => (None, None),
         };
-        push_event(ChildEvent::Exit {
-            id,
-            code,
-            signal: signal.clone(),
-        });
-        push_event(ChildEvent::Close { id, code, signal });
+        push_event(
+            runtime_id,
+            ChildEvent::Exit {
+                id,
+                code,
+                signal: signal.clone(),
+            },
+        );
+        push_event(runtime_id, ChildEvent::Close { id, code, signal });
     });
 
     match rx_spawn_info.recv() {

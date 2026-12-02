@@ -58,10 +58,11 @@ pub struct HttpClientResponseItem {
 static NEXT_SERVER_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CHUNK_ID: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_SERVERS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_SERVERS: crate::runtime_state::ScopedCounter =
+    crate::runtime_state::ScopedCounter::new();
 
-static INCOMING_REQUESTS: LazyLock<Mutex<Vec<HttpServerEvent>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+static INCOMING_REQUESTS: crate::runtime_state::ScopedEventQueue<HttpServerEvent> =
+    crate::runtime_state::ScopedEventQueue::new();
 static HTTP_BODY_CHUNKS: LazyLock<Mutex<HashMap<u64, Vec<u8>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static PENDING_SOCKETS: LazyLock<Mutex<HashMap<u64, std::sync::Arc<tokio::sync::Notify>>>> =
@@ -70,12 +71,15 @@ static PENDING_RESPONSES: LazyLock<Mutex<HashMap<u64, oneshot::Sender<HttpRespon
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, tokio::sync::broadcast::Sender<()>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static SERVER_OWNERS: LazyLock<Mutex<HashMap<u64, crate::runtime_state::RuntimeId>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 static SERVER_ADDRS: LazyLock<Mutex<HashMap<u64, SocketAddr>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-static CLIENT_RESPONSES: LazyLock<Mutex<Vec<HttpClientResponseItem>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
-static ACTIVE_CLIENT_REQUESTS: AtomicU64 = AtomicU64::new(0);
+static CLIENT_RESPONSES: crate::runtime_state::ScopedEventQueue<HttpClientResponseItem> =
+    crate::runtime_state::ScopedEventQueue::new();
+static ACTIVE_CLIENT_REQUESTS: crate::runtime_state::ScopedCounter =
+    crate::runtime_state::ScopedCounter::new();
 static TUNER_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 pub fn set_tuner_enabled(enabled: bool) {
@@ -108,9 +112,11 @@ pub fn get_runtime() -> &'static tokio::runtime::Runtime {
 }
 
 pub fn start_listener(port: u16, host: &str) -> Result<u64, String> {
+    let runtime_id = crate::runtime_state::current_runtime_id();
     let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::SeqCst);
     let bound = crate::net_common::prepare_tcp_server(port, host, server_id, &SERVER_SHUTDOWNS)?;
-    ACTIVE_SERVERS.fetch_add(1, Ordering::SeqCst);
+    SERVER_OWNERS.lock().unwrap().insert(server_id, runtime_id);
+    ACTIVE_SERVERS.inc(runtime_id);
     SERVER_ADDRS
         .lock()
         .unwrap()
@@ -123,7 +129,7 @@ pub fn start_listener(port: u16, host: &str) -> Result<u64, String> {
         true,
         move |mut socket, addr| {
             tokio::spawn(async move {
-                handle_connection(server_id, &mut socket, Some(addr)).await;
+                handle_connection(runtime_id, server_id, &mut socket, Some(addr)).await;
             });
         },
         || {},
@@ -141,9 +147,11 @@ pub fn start_https_listener(
     let server_config = crate::tls::build_server_config(cert_pem, key_pem)?;
     let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
 
+    let runtime_id = crate::runtime_state::current_runtime_id();
     let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::SeqCst);
     let bound = crate::net_common::prepare_tcp_server(port, host, server_id, &SERVER_SHUTDOWNS)?;
-    ACTIVE_SERVERS.fetch_add(1, Ordering::SeqCst);
+    SERVER_OWNERS.lock().unwrap().insert(server_id, runtime_id);
+    ACTIVE_SERVERS.inc(runtime_id);
     SERVER_ADDRS
         .lock()
         .unwrap()
@@ -159,7 +167,7 @@ pub fn start_https_listener(
             tokio::spawn(async move {
                 match acceptor.accept(tcp_stream).await {
                     Ok(mut tls_stream) => {
-                        handle_connection(server_id, &mut tls_stream, Some(addr)).await;
+                        handle_connection(runtime_id, server_id, &mut tls_stream, Some(addr)).await;
                     }
                     Err(e) => {
                         tracing::debug!("HTTPS handshake failed: {}", e);
@@ -254,11 +262,13 @@ const DEFAULT_CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(30);
 const DEFAULT_MAX_CLIENT_RESPONSE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 
 async fn handle_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    runtime_id: crate::runtime_state::RuntimeId,
     server_id: u64,
     socket: &mut S,
     peer_addr: Option<SocketAddr>,
 ) {
     handle_connection_with_limits(
+        runtime_id,
         server_id,
         socket,
         peer_addr,
@@ -270,12 +280,14 @@ async fn handle_connection<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 
 #[cfg(test)]
 async fn handle_connection_with_limit<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    runtime_id: crate::runtime_state::RuntimeId,
     server_id: u64,
     socket: &mut S,
     peer_addr: Option<SocketAddr>,
     max_body_bytes: usize,
 ) {
     handle_connection_with_limits(
+        runtime_id,
         server_id,
         socket,
         peer_addr,
@@ -286,6 +298,7 @@ async fn handle_connection_with_limit<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 }
 
 async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    runtime_id: crate::runtime_state::RuntimeId,
     server_id: u64,
     socket: &mut S,
     peer_addr: Option<SocketAddr>,
@@ -426,10 +439,9 @@ async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
         }
     });
 
-    INCOMING_REQUESTS
-        .lock()
-        .unwrap()
-        .push(HttpServerEvent::Request {
+    INCOMING_REQUESTS.push(
+        runtime_id,
+        HttpServerEvent::Request {
             id: req_id,
             server_id,
             method,
@@ -438,20 +450,21 @@ async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
             remote_addr,
             remote_port,
             remote_family,
-        });
+        },
+    );
 
     let push_body_chunk = |bytes: Vec<u8>| {
         if bytes.is_empty() {
             return;
         }
         let chunk_id = store_body_chunk(bytes);
-        INCOMING_REQUESTS
-            .lock()
-            .unwrap()
-            .push(HttpServerEvent::BodyChunk {
+        INCOMING_REQUESTS.push(
+            runtime_id,
+            HttpServerEvent::BodyChunk {
                 id: req_id,
                 chunk_id,
-            });
+            },
+        );
     };
 
     let initial_slice = &buf[body_start_offset..total_read];
@@ -609,18 +622,12 @@ async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     if !body_ok {
         PENDING_RESPONSES.lock().unwrap().remove(&req_id);
         PENDING_SOCKETS.lock().unwrap().remove(&req_id);
-        INCOMING_REQUESTS
-            .lock()
-            .unwrap()
-            .push(HttpServerEvent::Aborted { id: req_id });
+        INCOMING_REQUESTS.push(runtime_id, HttpServerEvent::Aborted { id: req_id });
         let _ = socket.shutdown().await;
         return;
     }
 
-    INCOMING_REQUESTS
-        .lock()
-        .unwrap()
-        .push(HttpServerEvent::BodyEnd { id: req_id });
+    INCOMING_REQUESTS.push(runtime_id, HttpServerEvent::BodyEnd { id: req_id });
 
     let resp_opt = tokio::select! {
         _ = abort_notify.notified() => None,
@@ -671,13 +678,7 @@ async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
 }
 
 pub fn poll_requests() -> String {
-    let mut reqs = INCOMING_REQUESTS.lock().unwrap();
-    if reqs.is_empty() {
-        "[]".to_string()
-    } else {
-        let drained: Vec<HttpServerEvent> = reqs.drain(..).collect();
-        serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
-    }
+    INCOMING_REQUESTS.drain_json(crate::runtime_state::current_runtime_id())
 }
 
 pub fn store_body_chunk(bytes: Vec<u8>) -> u64 {
@@ -730,26 +731,37 @@ pub fn get_server_addr(server_id: u64) -> Option<SocketAddr> {
 
 pub fn stop_server(server_id: u64) {
     SERVER_ADDRS.lock().unwrap().remove(&server_id);
+    let owner = SERVER_OWNERS.lock().unwrap().remove(&server_id);
     if crate::net_common::shutdown_server(&SERVER_SHUTDOWNS, server_id) {
-        ACTIVE_SERVERS.fetch_sub(1, Ordering::SeqCst);
+        if let Some(runtime_id) = owner {
+            ACTIVE_SERVERS.dec(runtime_id);
+        }
     }
 }
 
 pub fn has_active_servers() -> bool {
-    ACTIVE_SERVERS.load(Ordering::SeqCst) > 0
+    ACTIVE_SERVERS.get(crate::runtime_state::current_runtime_id()) > 0
+}
+
+pub(crate) fn cleanup_runtime(runtime_id: crate::runtime_state::RuntimeId) {
+    INCOMING_REQUESTS.remove_runtime(runtime_id);
+    CLIENT_RESPONSES.remove_runtime(runtime_id);
+    ACTIVE_SERVERS.clear(runtime_id);
+    ACTIVE_CLIENT_REQUESTS.clear(runtime_id);
+    let owned: Vec<u64> = SERVER_OWNERS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(&id, &owner)| (owner == runtime_id).then_some(id))
+        .collect();
+    for server_id in owned {
+        stop_server(server_id);
+    }
 }
 
 // ==========================================
 // HTTP Client Implementation (fetch / request)
 // ==========================================
-
-struct ClientRequestGuard;
-
-impl Drop for ClientRequestGuard {
-    fn drop(&mut self) {
-        ACTIVE_CLIENT_REQUESTS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
 
 pub fn send_client_request(
     id: u64,
@@ -759,9 +771,11 @@ pub fn send_client_request(
     body: Option<Vec<u8>>,
     reject_unauthorized: bool,
 ) {
-    ACTIVE_CLIENT_REQUESTS.fetch_add(1, Ordering::SeqCst);
+    let runtime_id = crate::runtime_state::current_runtime_id();
+    ACTIVE_CLIENT_REQUESTS.inc(runtime_id);
     get_runtime().spawn(async move {
-        let _guard = ClientRequestGuard;
+        let _guard =
+            crate::runtime_state::ScopedCounterGuard::new(&ACTIVE_CLIENT_REQUESTS, runtime_id);
         let res =
             execute_client_request(&method, &url_str, headers, body, reject_unauthorized).await;
         let mut item = match res {
@@ -776,7 +790,7 @@ pub fn send_client_request(
             },
         };
         item.id = id;
-        CLIENT_RESPONSES.lock().unwrap().push(item);
+        CLIENT_RESPONSES.push(runtime_id, item);
     });
 }
 
@@ -1243,17 +1257,11 @@ fn decode_chunked_bytes_with_limit(raw: &[u8], max_bytes: usize) -> Result<Vec<u
 }
 
 pub fn poll_client_responses() -> String {
-    let mut resps = CLIENT_RESPONSES.lock().unwrap();
-    if resps.is_empty() {
-        "[]".to_string()
-    } else {
-        let drained: Vec<HttpClientResponseItem> = resps.drain(..).collect();
-        serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
-    }
+    CLIENT_RESPONSES.drain_json(crate::runtime_state::current_runtime_id())
 }
 
 pub fn has_active_client_requests() -> bool {
-    ACTIVE_CLIENT_REQUESTS.load(Ordering::SeqCst) > 0
+    ACTIVE_CLIENT_REQUESTS.get(crate::runtime_state::current_runtime_id()) > 0
 }
 
 #[cfg(test)]
@@ -1261,10 +1269,11 @@ mod tests {
     use super::*;
 
     async fn run_raw_request(raw_req: &[u8]) -> String {
+        let rt_id = crate::runtime_state::current_runtime_id();
         let (mut client, mut server) = tokio::io::duplex(65536);
         let req_bytes = raw_req.to_vec();
         let server_task = tokio::spawn(async move {
-            handle_connection(999_999, &mut server, None).await;
+            handle_connection(rt_id, 999_999, &mut server, None).await;
         });
         client.write_all(&req_bytes).await.unwrap();
         client.shutdown().await.unwrap();
@@ -1276,16 +1285,17 @@ mod tests {
         .await;
         server_task.abort();
         // Clean up any leaked test entries if handle_connection accepted the request
-        let mut reqs = INCOMING_REQUESTS.lock().unwrap();
         let mut drop_ids = std::collections::HashSet::new();
-        for ev in reqs.iter() {
-            if let HttpServerEvent::Request { id, server_id, .. } = ev {
-                if *server_id == 999_999 {
-                    drop_ids.insert(*id);
+        INCOMING_REQUESTS.with_vec(rt_id, |reqs| {
+            for ev in reqs.iter() {
+                if let HttpServerEvent::Request { id, server_id, .. } = ev {
+                    if *server_id == 999_999 {
+                        drop_ids.insert(*id);
+                    }
                 }
             }
-        }
-        reqs.retain(|ev| match ev {
+        });
+        INCOMING_REQUESTS.retain_vec(rt_id, |ev| match ev {
             HttpServerEvent::Request { id, .. }
             | HttpServerEvent::BodyChunk { id, .. }
             | HttpServerEvent::BodyEnd { id }
@@ -1334,9 +1344,10 @@ mod tests {
 
     #[tokio::test]
     async fn enforces_custom_body_limit_and_accepts_valid_body() {
+        let rt_id = crate::runtime_state::current_runtime_id();
         let (mut client, mut server) = tokio::io::duplex(65536);
         let server_task = tokio::spawn(async move {
-            handle_connection_with_limit(999_998, &mut server, None, 4).await;
+            handle_connection_with_limit(rt_id, 999_998, &mut server, None, 4).await;
         });
         client
             .write_all(b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello")
@@ -1352,7 +1363,7 @@ mod tests {
         let (mut client2, mut server2) = tokio::io::duplex(65536);
         let peer: SocketAddr = "203.0.113.42:51234".parse().unwrap();
         let server_task2 = tokio::spawn(async move {
-            handle_connection_with_limit(999_997, &mut server2, Some(peer), 16).await;
+            handle_connection_with_limit(rt_id, 999_997, &mut server2, Some(peer), 16).await;
         });
         client2
             .write_all(b"POST /ok HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello")
@@ -1364,44 +1375,40 @@ mod tests {
         let mut body_bytes = Vec::new();
         let mut body_ended = false;
         for _ in 0..40 {
-            {
-                let mut reqs = INCOMING_REQUESTS.lock().unwrap();
-                let mut i = 0;
-                while i < reqs.len() {
-                    let take = match &reqs[i] {
-                        HttpServerEvent::Request { server_id, .. } => *server_id == 999_997,
-                        HttpServerEvent::BodyChunk { id, .. }
-                        | HttpServerEvent::BodyEnd { id }
-                        | HttpServerEvent::Aborted { id } => matched_id == Some(*id),
-                    };
-                    if take {
-                        match reqs.remove(i) {
-                            HttpServerEvent::Request {
-                                id,
-                                remote_addr,
-                                remote_port,
-                                remote_family,
-                                ..
-                            } => {
-                                assert_eq!(remote_addr.as_deref(), Some("203.0.113.42"));
-                                assert_eq!(remote_port, Some(51234));
-                                assert_eq!(remote_family.as_deref(), Some("IPv4"));
-                                matched_id = Some(id);
-                            }
-                            HttpServerEvent::BodyChunk { chunk_id, .. } => {
-                                if let Some(bytes) = take_body_bytes(chunk_id) {
-                                    body_bytes.extend_from_slice(&bytes);
-                                }
-                            }
-                            HttpServerEvent::BodyEnd { .. } => {
-                                body_ended = true;
-                            }
-                            HttpServerEvent::Aborted { .. } => {
-                                panic!("unexpected request abort");
-                            }
+            let drained = INCOMING_REQUESTS.drain_matching(
+                rt_id,
+                |ev| match ev {
+                    HttpServerEvent::Request { server_id, .. } => *server_id == 999_997,
+                    HttpServerEvent::BodyChunk { id, .. }
+                    | HttpServerEvent::BodyEnd { id }
+                    | HttpServerEvent::Aborted { id } => matched_id == Some(*id),
+                },
+                |ev| ev,
+            );
+            for ev in drained {
+                match ev {
+                    HttpServerEvent::Request {
+                        id,
+                        remote_addr,
+                        remote_port,
+                        remote_family,
+                        ..
+                    } => {
+                        assert_eq!(remote_addr.as_deref(), Some("203.0.113.42"));
+                        assert_eq!(remote_port, Some(51234));
+                        assert_eq!(remote_family.as_deref(), Some("IPv4"));
+                        matched_id = Some(id);
+                    }
+                    HttpServerEvent::BodyChunk { chunk_id, .. } => {
+                        if let Some(bytes) = take_body_bytes(chunk_id) {
+                            body_bytes.extend_from_slice(&bytes);
                         }
-                    } else {
-                        i += 1;
+                    }
+                    HttpServerEvent::BodyEnd { .. } => {
+                        body_ended = true;
+                    }
+                    HttpServerEvent::Aborted { .. } => {
+                        panic!("unexpected request abort");
                     }
                 }
             }
@@ -1459,14 +1466,16 @@ mod tests {
 
     #[test]
     fn client_request_guard_decrements_on_drop() {
-        let before = ACTIVE_CLIENT_REQUESTS.load(Ordering::SeqCst);
-        ACTIVE_CLIENT_REQUESTS.fetch_add(1, Ordering::SeqCst);
+        let rt_id = crate::runtime_state::current_runtime_id();
+        let before = ACTIVE_CLIENT_REQUESTS.get(rt_id);
+        ACTIVE_CLIENT_REQUESTS.inc(rt_id);
         let res = std::panic::catch_unwind(|| {
-            let _guard = ClientRequestGuard;
+            let _guard =
+                crate::runtime_state::ScopedCounterGuard::new(&ACTIVE_CLIENT_REQUESTS, rt_id);
             panic!("simulated panic");
         });
         assert!(res.is_err());
-        assert_eq!(ACTIVE_CLIENT_REQUESTS.load(Ordering::SeqCst), before);
+        assert_eq!(ACTIVE_CLIENT_REQUESTS.get(rt_id), before);
     }
 
     #[tokio::test]
@@ -1735,9 +1744,11 @@ mod tests {
 
     #[tokio::test]
     async fn slowloris_header_timeout_returns_408() {
+        let rt_id = crate::runtime_state::current_runtime_id();
         let (mut client, mut server) = tokio::io::duplex(4096);
         let server_task = tokio::spawn(async move {
             handle_connection_with_limits(
+                rt_id,
                 999_996,
                 &mut server,
                 None,
@@ -1799,9 +1810,10 @@ mod tests {
 
     #[tokio::test]
     async fn chunked_server_request_streams_binary_and_canonical_reason_multi_headers() {
+        let rt_id = crate::runtime_state::current_runtime_id();
         let (mut client, mut server) = tokio::io::duplex(65536);
         let server_task = tokio::spawn(async move {
-            handle_connection_with_limit(999_995, &mut server, None, 1024).await;
+            handle_connection_with_limit(rt_id, 999_995, &mut server, None, 1024).await;
         });
 
         let mut req_bytes =
@@ -1820,33 +1832,28 @@ mod tests {
         let mut streamed_body = Vec::new();
         let mut saw_end = false;
         for _ in 0..40 {
-            {
-                let mut reqs = INCOMING_REQUESTS.lock().unwrap();
-                let mut i = 0;
-                while i < reqs.len() {
-                    let take = match &reqs[i] {
-                        HttpServerEvent::Request { server_id, .. } => *server_id == 999_995,
-                        HttpServerEvent::BodyChunk { id, .. }
-                        | HttpServerEvent::BodyEnd { id }
-                        | HttpServerEvent::Aborted { id } => matched_id == Some(*id),
-                    };
-                    if take {
-                        match reqs.remove(i) {
-                            HttpServerEvent::Request { id, headers, .. } => {
-                                matched_id = Some(id);
-                                req_headers = headers;
-                            }
-                            HttpServerEvent::BodyChunk { chunk_id, .. } => {
-                                streamed_body.extend_from_slice(
-                                    &take_body_bytes(chunk_id).unwrap_or_default(),
-                                );
-                            }
-                            HttpServerEvent::BodyEnd { .. } => saw_end = true,
-                            HttpServerEvent::Aborted { .. } => panic!("unexpected abort"),
-                        }
-                    } else {
-                        i += 1;
+            let drained = INCOMING_REQUESTS.drain_matching(
+                rt_id,
+                |ev| match ev {
+                    HttpServerEvent::Request { server_id, .. } => *server_id == 999_995,
+                    HttpServerEvent::BodyChunk { id, .. }
+                    | HttpServerEvent::BodyEnd { id }
+                    | HttpServerEvent::Aborted { id } => matched_id == Some(*id),
+                },
+                |ev| ev,
+            );
+            for ev in drained {
+                match ev {
+                    HttpServerEvent::Request { id, headers, .. } => {
+                        matched_id = Some(id);
+                        req_headers = headers;
                     }
+                    HttpServerEvent::BodyChunk { chunk_id, .. } => {
+                        streamed_body
+                            .extend_from_slice(&take_body_bytes(chunk_id).unwrap_or_default());
+                    }
+                    HttpServerEvent::BodyEnd { .. } => saw_end = true,
+                    HttpServerEvent::Aborted { .. } => panic!("unexpected abort"),
                 }
             }
             if matched_id.is_some() && saw_end {

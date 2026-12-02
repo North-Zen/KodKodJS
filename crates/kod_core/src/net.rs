@@ -126,38 +126,58 @@ pub enum NetEvent {
 
 static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_NET_SERVER_ID: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_NET_SERVERS: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_NET_SOCKETS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_NET_SERVERS: crate::runtime_state::ScopedCounter =
+    crate::runtime_state::ScopedCounter::new();
+static ACTIVE_NET_SOCKETS: crate::runtime_state::ScopedCounter =
+    crate::runtime_state::ScopedCounter::new();
 
-static NET_EVENTS_QUEUE: LazyLock<Mutex<Vec<NetEvent>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static NET_EVENTS_QUEUE: crate::runtime_state::ScopedEventQueue<NetEvent> =
+    crate::runtime_state::ScopedEventQueue::new();
 static SOCKET_WRITERS: LazyLock<Mutex<HashMap<u64, SocketWriter>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NET_SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, tokio::sync::broadcast::Sender<()>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static NET_SERVER_OWNERS: LazyLock<Mutex<HashMap<u64, crate::runtime_state::RuntimeId>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn push_event(event: NetEvent) {
-    NET_EVENTS_QUEUE.lock().unwrap().push(event);
+fn push_event(runtime_id: crate::runtime_state::RuntimeId, event: NetEvent) {
+    NET_EVENTS_QUEUE.push(runtime_id, event);
 }
 
 pub fn poll_net_events() -> String {
-    let mut q = NET_EVENTS_QUEUE.lock().unwrap();
-    if q.is_empty() {
-        "[]".to_string()
-    } else {
-        let drained: Vec<NetEvent> = q.drain(..).collect();
-        serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
-    }
+    NET_EVENTS_QUEUE.drain_json(crate::runtime_state::current_runtime_id())
 }
 
 pub fn has_active_net_work() -> bool {
-    ACTIVE_NET_SERVERS.load(Ordering::SeqCst) > 0 || ACTIVE_NET_SOCKETS.load(Ordering::SeqCst) > 0
+    let runtime_id = crate::runtime_state::current_runtime_id();
+    ACTIVE_NET_SERVERS.get(runtime_id) > 0 || ACTIVE_NET_SOCKETS.get(runtime_id) > 0
+}
+
+pub(crate) fn cleanup_runtime(runtime_id: crate::runtime_state::RuntimeId) {
+    NET_EVENTS_QUEUE.remove_runtime(runtime_id);
+    ACTIVE_NET_SERVERS.clear(runtime_id);
+    ACTIVE_NET_SOCKETS.clear(runtime_id);
+    let owned: Vec<u64> = NET_SERVER_OWNERS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(&id, &owner)| (owner == runtime_id).then_some(id))
+        .collect();
+    for server_id in owned {
+        close_net_server(server_id);
+    }
 }
 
 pub fn start_net_server(port: u16, host: &str) -> Result<u64, String> {
+    let runtime_id = crate::runtime_state::current_runtime_id();
     let server_id = NEXT_NET_SERVER_ID.fetch_add(1, Ordering::SeqCst);
     let bound =
         crate::net_common::prepare_tcp_server(port, host, server_id, &NET_SERVER_SHUTDOWNS)?;
-    ACTIVE_NET_SERVERS.fetch_add(1, Ordering::SeqCst);
+    NET_SERVER_OWNERS
+        .lock()
+        .unwrap()
+        .insert(server_id, runtime_id);
+    ACTIVE_NET_SERVERS.inc(runtime_id);
 
     crate::net_common::spawn_tcp_accept_loop(
         crate::http::get_runtime(),
@@ -166,16 +186,19 @@ pub fn start_net_server(port: u16, host: &str) -> Result<u64, String> {
         true,
         move |socket, peer_addr| {
             let socket_id = NEXT_SOCKET_ID.fetch_add(1, Ordering::SeqCst);
-            ACTIVE_NET_SOCKETS.fetch_add(1, Ordering::SeqCst);
+            ACTIVE_NET_SOCKETS.inc(runtime_id);
 
-            push_event(NetEvent::Connection {
-                server_id,
-                socket_id,
-                remote_addr: peer_addr.ip().to_string(),
-                remote_port: peer_addr.port(),
-            });
+            push_event(
+                runtime_id,
+                NetEvent::Connection {
+                    server_id,
+                    socket_id,
+                    remote_addr: peer_addr.ip().to_string(),
+                    remote_port: peer_addr.port(),
+                },
+            );
 
-            spawn_socket_handlers(socket_id, socket);
+            spawn_socket_handlers(runtime_id, socket_id, socket);
         },
         || {},
     );
@@ -184,6 +207,7 @@ pub fn start_net_server(port: u16, host: &str) -> Result<u64, String> {
 }
 
 pub fn connect_net_socket(port: u16, host: &str) -> u64 {
+    let runtime_id = crate::runtime_state::current_runtime_id();
     let target_host = if host.is_empty() || host == "localhost" {
         "127.0.0.1"
     } else {
@@ -191,22 +215,25 @@ pub fn connect_net_socket(port: u16, host: &str) -> u64 {
     };
     let addr = format!("{}:{}", target_host, port);
     let socket_id = NEXT_SOCKET_ID.fetch_add(1, Ordering::SeqCst);
-    ACTIVE_NET_SOCKETS.fetch_add(1, Ordering::SeqCst);
+    ACTIVE_NET_SOCKETS.inc(runtime_id);
 
     let rt = crate::http::get_runtime();
     rt.spawn(async move {
         match TcpStream::connect(&addr).await {
             Ok(socket) => {
-                push_event(NetEvent::Connect { socket_id });
-                spawn_socket_handlers(socket_id, socket);
+                push_event(runtime_id, NetEvent::Connect { socket_id });
+                spawn_socket_handlers(runtime_id, socket_id, socket);
             }
             Err(e) => {
-                push_event(NetEvent::Error {
-                    socket_id,
-                    error: e.to_string(),
-                });
-                push_event(NetEvent::Close { socket_id });
-                ACTIVE_NET_SOCKETS.fetch_sub(1, Ordering::SeqCst);
+                push_event(
+                    runtime_id,
+                    NetEvent::Error {
+                        socket_id,
+                        error: e.to_string(),
+                    },
+                );
+                push_event(runtime_id, NetEvent::Close { socket_id });
+                ACTIVE_NET_SOCKETS.dec(runtime_id);
             }
         }
     });
@@ -214,10 +241,14 @@ pub fn connect_net_socket(port: u16, host: &str) -> u64 {
     socket_id
 }
 
-fn spawn_socket_handlers(socket_id: u64, socket: TcpStream) {
+fn spawn_socket_handlers(
+    runtime_id: crate::runtime_state::RuntimeId,
+    socket_id: u64,
+    socket: TcpStream,
+) {
     let (mut read_half, write_half) = socket.into_split();
     let writer = spawn_socket_writer(write_half, move || {
-        push_event(NetEvent::Drain { socket_id });
+        push_event(runtime_id, NetEvent::Drain { socket_id });
     });
 
     SOCKET_WRITERS.lock().unwrap().insert(socket_id, writer);
@@ -233,24 +264,30 @@ fn spawn_socket_handlers(socket_id: u64, socket: TcpStream) {
                 }
                 Ok(n) => {
                     let hex = crate::zlib::bytes_to_hex(&buf[..n]);
-                    push_event(NetEvent::Data {
-                        socket_id,
-                        data_hex: hex,
-                    });
+                    push_event(
+                        runtime_id,
+                        NetEvent::Data {
+                            socket_id,
+                            data_hex: hex,
+                        },
+                    );
                 }
                 Err(e) => {
-                    push_event(NetEvent::Error {
-                        socket_id,
-                        error: e.to_string(),
-                    });
+                    push_event(
+                        runtime_id,
+                        NetEvent::Error {
+                            socket_id,
+                            error: e.to_string(),
+                        },
+                    );
                     break;
                 }
             }
         }
 
         SOCKET_WRITERS.lock().unwrap().remove(&socket_id);
-        ACTIVE_NET_SOCKETS.fetch_sub(1, Ordering::SeqCst);
-        push_event(NetEvent::Close { socket_id });
+        ACTIVE_NET_SOCKETS.dec(runtime_id);
+        push_event(runtime_id, NetEvent::Close { socket_id });
     });
 }
 
@@ -271,8 +308,11 @@ pub fn close_net_socket(socket_id: u64) {
 }
 
 pub fn close_net_server(server_id: u64) {
+    let owner = NET_SERVER_OWNERS.lock().unwrap().remove(&server_id);
     if crate::net_common::shutdown_server(&NET_SERVER_SHUTDOWNS, server_id) {
-        ACTIVE_NET_SERVERS.fetch_sub(1, Ordering::SeqCst);
+        if let Some(runtime_id) = owner {
+            ACTIVE_NET_SERVERS.dec(runtime_id);
+        }
     }
 }
 

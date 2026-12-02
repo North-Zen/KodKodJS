@@ -1,0 +1,233 @@
+//! Per-runtime identity, scoped event queues, and active-resource counters.
+
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+pub type RuntimeId = u64;
+
+static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_AMBIENT_ID: AtomicU64 = AtomicU64::new(1u64 << 62);
+
+thread_local! {
+    static CURRENT_RUNTIME_ID: Cell<RuntimeId> = const { Cell::new(0) };
+    static AMBIENT_RUNTIME_ID: Cell<RuntimeId> = const { Cell::new(0) };
+}
+
+/// Allocate a unique runtime ID for a `kod_core::Runtime` instance.
+pub fn alloc_runtime_id() -> RuntimeId {
+    NEXT_RUNTIME_ID.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Return the active `RuntimeId`, or a persistent per-thread ambient ID when invoked
+/// directly from Rust outside `Runtime::execute_script` (such as unit tests).
+pub fn current_runtime_id() -> RuntimeId {
+    let active = CURRENT_RUNTIME_ID.with(|c| c.get());
+    if active != 0 {
+        return active;
+    }
+    AMBIENT_RUNTIME_ID.with(|c| {
+        let existing = c.get();
+        if existing != 0 {
+            existing
+        } else {
+            let allocated = NEXT_AMBIENT_ID.fetch_add(1, Ordering::SeqCst);
+            c.set(allocated);
+            allocated
+        }
+    })
+}
+
+/// RAII guard binding `CURRENT_RUNTIME_ID` for the duration of a `Runtime` execution.
+pub struct CurrentRuntimeGuard(RuntimeId);
+
+impl CurrentRuntimeGuard {
+    pub fn enter(runtime_id: RuntimeId) -> Self {
+        let prev = CURRENT_RUNTIME_ID.with(|cell| cell.replace(runtime_id));
+        Self(prev)
+    }
+}
+
+impl Drop for CurrentRuntimeGuard {
+    fn drop(&mut self) {
+        CURRENT_RUNTIME_ID.with(|cell| cell.set(self.0));
+    }
+}
+
+/// Per-runtime event queue keyed by `RuntimeId`.
+pub struct ScopedEventQueue<T> {
+    queues: Mutex<Option<HashMap<RuntimeId, Vec<T>>>>,
+}
+
+impl<T> ScopedEventQueue<T> {
+    pub const fn new() -> Self {
+        Self {
+            queues: Mutex::new(None),
+        }
+    }
+
+    pub fn push(&self, runtime_id: RuntimeId, item: T) {
+        let mut guard = self.queues.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        map.entry(runtime_id).or_default().push(item);
+    }
+
+    pub fn drain_vec(&self, runtime_id: RuntimeId) -> Vec<T> {
+        let mut guard = self.queues.lock().unwrap();
+        let Some(map) = guard.as_mut() else {
+            return Vec::new();
+        };
+        map.remove(&runtime_id).unwrap_or_default()
+    }
+
+    pub fn drain_json(&self, runtime_id: RuntimeId) -> String
+    where
+        T: serde::Serialize,
+    {
+        let items = self.drain_vec(runtime_id);
+        if items.is_empty() {
+            "[]".to_string()
+        } else {
+            serde_json::to_string(&items).unwrap_or_else(|_| "[]".to_string())
+        }
+    }
+
+    pub fn is_empty(&self, runtime_id: RuntimeId) -> bool {
+        let guard = self.queues.lock().unwrap();
+        guard
+            .as_ref()
+            .and_then(|map| map.get(&runtime_id))
+            .map(|v| v.is_empty())
+            .unwrap_or(true)
+    }
+
+    #[cfg(test)]
+    pub fn with_vec<R>(&self, runtime_id: RuntimeId, f: impl FnOnce(&[T]) -> R) -> R {
+        let guard = self.queues.lock().unwrap();
+        let slice = guard
+            .as_ref()
+            .and_then(|map| map.get(&runtime_id))
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        f(slice)
+    }
+
+    #[cfg(test)]
+    pub fn retain_vec(&self, runtime_id: RuntimeId, mut pred: impl FnMut(&T) -> bool) {
+        let mut guard = self.queues.lock().unwrap();
+        if let Some(map) = guard.as_mut() {
+            if let Some(vec) = map.get_mut(&runtime_id) {
+                vec.retain(|item| pred(item));
+                if vec.is_empty() {
+                    map.remove(&runtime_id);
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn drain_matching<U>(
+        &self,
+        runtime_id: RuntimeId,
+        mut matcher: impl FnMut(&T) -> bool,
+        mut map_fn: impl FnMut(T) -> U,
+    ) -> Vec<U> {
+        let mut guard = self.queues.lock().unwrap();
+        let Some(map) = guard.as_mut() else {
+            return Vec::new();
+        };
+        let Some(vec) = map.get_mut(&runtime_id) else {
+            return Vec::new();
+        };
+        let mut matched = Vec::new();
+        let mut i = 0;
+        while i < vec.len() {
+            if matcher(&vec[i]) {
+                matched.push(map_fn(vec.remove(i)));
+            } else {
+                i += 1;
+            }
+        }
+        if vec.is_empty() {
+            map.remove(&runtime_id);
+        }
+        matched
+    }
+
+    pub fn remove_runtime(&self, runtime_id: RuntimeId) {
+        let mut guard = self.queues.lock().unwrap();
+        if let Some(map) = guard.as_mut() {
+            map.remove(&runtime_id);
+        }
+    }
+}
+
+/// Per-runtime active-work counter keyed by `RuntimeId`.
+pub struct ScopedCounter {
+    counts: Mutex<Option<HashMap<RuntimeId, u64>>>,
+}
+
+impl ScopedCounter {
+    pub const fn new() -> Self {
+        Self {
+            counts: Mutex::new(None),
+        }
+    }
+
+    pub fn inc(&self, runtime_id: RuntimeId) {
+        let mut guard = self.counts.lock().unwrap();
+        let map = guard.get_or_insert_with(HashMap::new);
+        *map.entry(runtime_id).or_insert(0) += 1;
+    }
+
+    pub fn dec(&self, runtime_id: RuntimeId) {
+        let mut guard = self.counts.lock().unwrap();
+        if let Some(map) = guard.as_mut() {
+            if let Some(val) = map.get_mut(&runtime_id) {
+                if *val <= 1 {
+                    map.remove(&runtime_id);
+                } else {
+                    *val -= 1;
+                }
+            }
+        }
+    }
+
+    pub fn get(&self, runtime_id: RuntimeId) -> u64 {
+        let guard = self.counts.lock().unwrap();
+        guard
+            .as_ref()
+            .and_then(|map| map.get(&runtime_id))
+            .copied()
+            .unwrap_or(0)
+    }
+
+    pub fn clear(&self, runtime_id: RuntimeId) {
+        let mut guard = self.counts.lock().unwrap();
+        if let Some(map) = guard.as_mut() {
+            map.remove(&runtime_id);
+        }
+    }
+}
+
+/// RAII guard decrementing a `ScopedCounter` for `runtime_id` on drop.
+pub struct ScopedCounterGuard<'a> {
+    counter: &'a ScopedCounter,
+    runtime_id: RuntimeId,
+}
+
+impl<'a> ScopedCounterGuard<'a> {
+    pub fn new(counter: &'a ScopedCounter, runtime_id: RuntimeId) -> Self {
+        Self {
+            counter,
+            runtime_id,
+        }
+    }
+}
+
+impl Drop for ScopedCounterGuard<'_> {
+    fn drop(&mut self) {
+        self.counter.dec(self.runtime_id);
+    }
+}

@@ -1,8 +1,10 @@
 //! DNS resolution implementation for KodKodJS
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
+
+use crate::runtime_state::{
+    current_runtime_id, RuntimeId, ScopedCounter, ScopedCounterGuard, ScopedEventQueue,
+};
 
 #[derive(serde::Serialize, Debug, Clone)]
 pub struct DnsLookupEntry {
@@ -17,8 +19,8 @@ pub struct DnsLookupEvent {
     pub error: Option<String>,
 }
 
-static ACTIVE_LOOKUPS: AtomicU64 = AtomicU64::new(0);
-static DNS_EVENTS: LazyLock<Mutex<Vec<DnsLookupEvent>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static ACTIVE_LOOKUPS: ScopedCounter = ScopedCounter::new();
+static DNS_EVENTS: ScopedEventQueue<DnsLookupEvent> = ScopedEventQueue::new();
 
 async fn perform_lookup(hostname: &str, family: u8) -> Result<Vec<DnsLookupEntry>, String> {
     let host_port = if hostname.contains(':') && !hostname.starts_with('[') {
@@ -67,17 +69,11 @@ pub fn lookup_sync(hostname: &str, family: u8) -> Result<Vec<DnsLookupEntry>, St
     crate::http::get_runtime().block_on(perform_lookup(hostname, family))
 }
 
-struct LookupGuard;
-impl Drop for LookupGuard {
-    fn drop(&mut self) {
-        ACTIVE_LOOKUPS.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 pub fn start_lookup_async(id: u64, hostname: String, family: u8) {
-    ACTIVE_LOOKUPS.fetch_add(1, Ordering::SeqCst);
+    let runtime_id = current_runtime_id();
+    ACTIVE_LOOKUPS.inc(runtime_id);
     crate::http::get_runtime().spawn(async move {
-        let _guard = LookupGuard;
+        let _guard = ScopedCounterGuard::new(&ACTIVE_LOOKUPS, runtime_id);
         let ev = match perform_lookup(&hostname, family).await {
             Ok(entries) => DnsLookupEvent {
                 id,
@@ -90,20 +86,20 @@ pub fn start_lookup_async(id: u64, hostname: String, family: u8) {
                 error: Some(err),
             },
         };
-        DNS_EVENTS.lock().unwrap().push(ev);
+        DNS_EVENTS.push(runtime_id, ev);
     });
 }
 
 pub fn poll_lookup_events() -> String {
-    let mut q = DNS_EVENTS.lock().unwrap();
-    if q.is_empty() {
-        "[]".to_string()
-    } else {
-        let drained: Vec<DnsLookupEvent> = std::mem::take(&mut *q);
-        serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
-    }
+    DNS_EVENTS.drain_json(current_runtime_id())
 }
 
 pub fn has_pending_lookups() -> bool {
-    ACTIVE_LOOKUPS.load(Ordering::SeqCst) > 0 || !DNS_EVENTS.lock().unwrap().is_empty()
+    let runtime_id = current_runtime_id();
+    ACTIVE_LOOKUPS.get(runtime_id) > 0 || !DNS_EVENTS.is_empty(runtime_id)
+}
+
+pub(crate) fn cleanup_runtime(runtime_id: RuntimeId) {
+    DNS_EVENTS.remove_runtime(runtime_id);
+    ACTIVE_LOOKUPS.clear(runtime_id);
 }

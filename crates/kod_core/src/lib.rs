@@ -48,6 +48,7 @@ pub mod net;
 pub(crate) mod net_common;
 pub mod pkg;
 pub mod resolver;
+pub(crate) mod runtime_state;
 pub mod sqlite;
 pub mod tls;
 pub mod ts;
@@ -324,6 +325,7 @@ unsafe extern "C" fn jq_run_jobs(raw_cx: *mut jsapi::JSContext) {
 }
 
 pub struct Runtime {
+    runtime_id: runtime_state::RuntimeId,
     moz_runtime: ManuallyDrop<MozRuntime>,
     job_queue: *mut RustJobQueue,
     _engine: Arc<SyncJsEngine>,
@@ -351,6 +353,15 @@ fn get_shared_engine() -> Result<Arc<SyncJsEngine>, CoreError> {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        http::cleanup_runtime(self.runtime_id);
+        http2::cleanup_runtime(self.runtime_id);
+        net::cleanup_runtime(self.runtime_id);
+        tls::cleanup_runtime(self.runtime_id);
+        child_process::cleanup_runtime(self.runtime_id);
+        ws::cleanup_runtime(self.runtime_id);
+        dgram::cleanup_runtime(self.runtime_id);
+        dns::cleanup_runtime(self.runtime_id);
+        worker::cleanup_runtime(self.runtime_id);
         unsafe {
             ManuallyDrop::drop(&mut self.moz_runtime);
             if !self.job_queue.is_null() {
@@ -684,6 +695,7 @@ impl Runtime {
         http::set_tuner_enabled(config.enable_tuner);
 
         Ok(Self {
+            runtime_id: runtime_state::alloc_runtime_id(),
             moz_runtime: ManuallyDrop::new(moz_runtime),
             job_queue,
             _engine: engine,
@@ -692,6 +704,7 @@ impl Runtime {
     }
 
     pub fn execute_script(&mut self, source: &str, filename: &str) -> Result<JsResult, CoreError> {
+        let _runtime_guard = runtime_state::CurrentRuntimeGuard::enter(self.runtime_id);
         let cx = self.moz_runtime.cx();
         let raw_cx = unsafe { cx.raw_cx() };
         let _worker_cx_guard = WorkerCxGuard::enter(raw_cx);
@@ -1179,5 +1192,103 @@ mod tests {
             "expected all crypto methods to throw on missing native bindings, got {:?}",
             res
         );
+    }
+
+    #[test]
+    fn worker_and_parent_runtimes_isolate_http_net_dns_and_child_events() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        let res = rt
+            .execute_script(
+                r#"
+                const http = require('node:http');
+                const net = require('node:net');
+                const dns = require('node:dns');
+                const { Worker } = require('node:worker_threads');
+
+                let parentHits = 0;
+                let workerReport = null;
+                let workerDone = false;
+                let parentDone = false;
+
+                const parentSrv = http.createServer((req, res) => {
+                  parentHits += 1;
+                  res.end('from-parent:' + req.url);
+                });
+
+                parentSrv.listen(0, '127.0.0.1', () => {
+                  const pAddr = parentSrv.address();
+                  let parentSelfReply = '';
+                  http.get('http://127.0.0.1:' + pAddr.port + '/self', (pres) => {
+                    pres.on('data', (c) => { parentSelfReply += c; });
+                  });
+                  const w = new Worker(`
+                    const http = require('node:http');
+                    const dns = require('node:dns');
+                    const { exec } = require('node:child_process');
+                    const { parentPort, workerData } = require('node:worker_threads');
+
+                    const workerSrv = http.createServer((req, res) => {
+                      res.end('from-worker:' + req.url);
+                    });
+                    workerSrv.listen(0, '127.0.0.1', () => {
+                      const wAddr = workerSrv.address();
+                      http.get('http://127.0.0.1:' + wAddr.port + '/w', (res1) => {
+                        let b1 = '';
+                        res1.on('data', (c) => { b1 += c; });
+                        res1.on('end', () => {
+                          http.get('http://127.0.0.1:' + workerData.parentPort + '/p', (res2) => {
+                            let b2 = '';
+                            res2.on('data', (c) => { b2 += c; });
+                            res2.on('end', () => {
+                              dns.lookup('localhost', (err, addr) => {
+                                if (err) throw err;
+                                exec('echo ok-child', (e2, stdout) => {
+                                  if (e2) throw e2;
+                                  workerSrv.close();
+                                  parentPort.postMessage({
+                                    b1,
+                                    b2,
+                                    addr,
+                                    stdout: String(stdout).trim(),
+                                  });
+                                });
+                              });
+                            });
+                          });
+                        });
+                      });
+                    });
+                  `, { eval: true, workerData: { parentPort: pAddr.port } });
+
+                  w.on('message', (msg) => {
+                    workerReport = msg;
+                  });
+                  w.on('exit', (code) => {
+                    parentSrv.close();
+                    clearInterval(timer);
+                    if (code !== 0) throw new Error('worker exited with ' + code);
+                    if (
+                      !workerReport ||
+                      workerReport.b1 !== 'from-worker:/w' ||
+                      workerReport.b2 !== 'from-parent:/p' ||
+                      parentHits !== 2 ||
+                      parentSelfReply !== 'from-parent:/self' ||
+                      typeof workerReport.addr !== 'string' ||
+                      workerReport.stdout !== 'ok-child'
+                    ) {
+                      throw new Error('isolation failed: ' + JSON.stringify({ workerReport, parentHits, parentSelfReply }));
+                    }
+                    parentDone = true;
+                  });
+                });
+
+                const timer = setInterval(() => {
+                  if (parentDone) clearInterval(timer);
+                }, 10);
+                "#,
+                "test_worker_io_isolation.js",
+            )
+            .expect("worker + parent concurrent IO script should finish cleanly");
+        assert!(matches!(res, JsResult::Other | JsResult::Undefined));
     }
 }

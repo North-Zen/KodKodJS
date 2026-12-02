@@ -82,27 +82,48 @@ static NEXT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CLIENT_STREAM_ID: AtomicU64 = AtomicU64::new(1);
 
-static ACTIVE_H2_SERVERS: AtomicU64 = AtomicU64::new(0);
-static ACTIVE_H2_SESSIONS: AtomicU64 = AtomicU64::new(0);
+static ACTIVE_H2_SERVERS: crate::runtime_state::ScopedCounter =
+    crate::runtime_state::ScopedCounter::new();
+static ACTIVE_H2_SESSIONS: crate::runtime_state::ScopedCounter =
+    crate::runtime_state::ScopedCounter::new();
 
-static H2_SERVER_REQUESTS: LazyLock<Mutex<Vec<H2ServerRequestItem>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+static H2_SERVER_REQUESTS: crate::runtime_state::ScopedEventQueue<H2ServerRequestItem> =
+    crate::runtime_state::ScopedEventQueue::new();
 static PENDING_H2_RESPONSES: LazyLock<Mutex<HashMap<u64, oneshot::Sender<H2ResponsePayload>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static H2_SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, broadcast::Sender<()>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static H2_SERVER_OWNERS: LazyLock<Mutex<HashMap<u64, crate::runtime_state::RuntimeId>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
-static H2_CLIENT_EVENTS: LazyLock<Mutex<Vec<H2ClientEvent>>> =
-    LazyLock::new(|| Mutex::new(Vec::new()));
+static H2_CLIENT_EVENTS: crate::runtime_state::ScopedEventQueue<H2ClientEvent> =
+    crate::runtime_state::ScopedEventQueue::new();
 static H2_CLIENT_SESSIONS: LazyLock<Mutex<HashMap<u64, mpsc::UnboundedSender<H2ClientCmd>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn push_client_event(ev: H2ClientEvent) {
-    H2_CLIENT_EVENTS.lock().unwrap().push(ev);
+fn push_client_event(runtime_id: crate::runtime_state::RuntimeId, ev: H2ClientEvent) {
+    H2_CLIENT_EVENTS.push(runtime_id, ev);
 }
 
 pub fn has_active_h2_work() -> bool {
-    ACTIVE_H2_SERVERS.load(Ordering::SeqCst) > 0 || ACTIVE_H2_SESSIONS.load(Ordering::SeqCst) > 0
+    let runtime_id = crate::runtime_state::current_runtime_id();
+    ACTIVE_H2_SERVERS.get(runtime_id) > 0 || ACTIVE_H2_SESSIONS.get(runtime_id) > 0
+}
+
+pub(crate) fn cleanup_runtime(runtime_id: crate::runtime_state::RuntimeId) {
+    H2_SERVER_REQUESTS.remove_runtime(runtime_id);
+    H2_CLIENT_EVENTS.remove_runtime(runtime_id);
+    ACTIVE_H2_SERVERS.clear(runtime_id);
+    ACTIVE_H2_SESSIONS.clear(runtime_id);
+    let owned: Vec<u64> = H2_SERVER_OWNERS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(&id, &owner)| (owner == runtime_id).then_some(id))
+        .collect();
+    for server_id in owned {
+        let _ = close_server(server_id);
+    }
 }
 
 fn is_hop_by_hop_header(name_lower: &str) -> bool {
@@ -117,12 +138,14 @@ const H2_INITIAL_WINDOW_SIZE: u32 = 256 * 1024; // 256 KiB
 const H2_MAX_CONCURRENT_STREAMS: u32 = 256;
 
 async fn handle_h2_server_stream(
+    runtime_id: crate::runtime_state::RuntimeId,
     server_id: u64,
     is_secure: bool,
     request: http::Request<h2::RecvStream>,
     respond: h2::server::SendResponse<Bytes>,
 ) {
     handle_h2_server_stream_with_limit(
+        runtime_id,
         server_id,
         is_secure,
         request,
@@ -133,6 +156,7 @@ async fn handle_h2_server_stream(
 }
 
 async fn handle_h2_server_stream_with_limit(
+    runtime_id: crate::runtime_state::RuntimeId,
     server_id: u64,
     is_secure: bool,
     request: http::Request<h2::RecvStream>,
@@ -197,10 +221,9 @@ async fn handle_h2_server_stream_with_limit(
     let (tx, rx) = oneshot::channel::<H2ResponsePayload>();
     PENDING_H2_RESPONSES.lock().unwrap().insert(stream_id, tx);
 
-    H2_SERVER_REQUESTS
-        .lock()
-        .unwrap()
-        .push(H2ServerRequestItem {
+    H2_SERVER_REQUESTS.push(
+        runtime_id,
+        H2ServerRequestItem {
             stream_id,
             server_id,
             method,
@@ -212,7 +235,8 @@ async fn handle_h2_server_stream_with_limit(
             },
             headers,
             body_base64: B64.encode(&body_bytes),
-        });
+        },
+    );
 
     if let Ok(payload) = rx.await {
         let Ok(status) = http::StatusCode::from_u16(payload.status) else {
@@ -243,8 +267,12 @@ async fn handle_h2_server_stream_with_limit(
     }
 }
 
-async fn handle_h2_server_conn<IO>(io: IO, server_id: u64, is_secure: bool)
-where
+async fn handle_h2_server_conn<IO>(
+    runtime_id: crate::runtime_state::RuntimeId,
+    io: IO,
+    server_id: u64,
+    is_secure: bool,
+) where
     IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut builder = h2::server::Builder::new();
@@ -263,7 +291,7 @@ where
         match result {
             Ok((request, respond)) => {
                 tokio::spawn(handle_h2_server_stream(
-                    server_id, is_secure, request, respond,
+                    runtime_id, server_id, is_secure, request, respond,
                 ));
             }
             Err(e) => {
@@ -292,10 +320,15 @@ pub fn start_server(
         None
     };
 
+    let runtime_id = crate::runtime_state::current_runtime_id();
     let server_id = NEXT_SERVER_ID.fetch_add(1, Ordering::SeqCst);
     let bound = crate::net_common::prepare_tcp_server(port, host, server_id, &H2_SERVER_SHUTDOWNS)?;
     let actual_port = bound.bound_addr.port();
-    ACTIVE_H2_SERVERS.fetch_add(1, Ordering::SeqCst);
+    H2_SERVER_OWNERS
+        .lock()
+        .unwrap()
+        .insert(server_id, runtime_id);
+    ACTIVE_H2_SERVERS.inc(runtime_id);
 
     crate::net_common::spawn_tcp_accept_loop(
         get_runtime(),
@@ -309,7 +342,7 @@ pub fn start_server(
                 tokio::spawn(async move {
                     match acceptor.accept(stream).await {
                         Ok(tls_stream) => {
-                            handle_h2_server_conn(tls_stream, server_id, true).await;
+                            handle_h2_server_conn(runtime_id, tls_stream, server_id, true).await;
                         }
                         Err(e) => {
                             tracing::debug!("h2 TLS accept error: {}", e);
@@ -317,7 +350,7 @@ pub fn start_server(
                     }
                 });
             } else {
-                tokio::spawn(handle_h2_server_conn(stream, server_id, false));
+                tokio::spawn(handle_h2_server_conn(runtime_id, stream, server_id, false));
             }
         },
         || {},
@@ -327,13 +360,7 @@ pub fn start_server(
 }
 
 pub fn poll_server_requests() -> String {
-    let mut q = H2_SERVER_REQUESTS.lock().unwrap();
-    if q.is_empty() {
-        "[]".to_string()
-    } else {
-        let drained: Vec<H2ServerRequestItem> = q.drain(..).collect();
-        serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
-    }
+    H2_SERVER_REQUESTS.drain_json(crate::runtime_state::current_runtime_id())
 }
 
 pub fn send_response(
@@ -360,8 +387,11 @@ pub fn send_response(
 }
 
 pub fn close_server(server_id: u64) -> bool {
+    let owner = H2_SERVER_OWNERS.lock().unwrap().remove(&server_id);
     if crate::net_common::shutdown_server(&H2_SERVER_SHUTDOWNS, server_id) {
-        ACTIVE_H2_SERVERS.fetch_sub(1, Ordering::SeqCst);
+        if let Some(runtime_id) = owner {
+            ACTIVE_H2_SERVERS.dec(runtime_id);
+        }
         true
     } else {
         false
@@ -414,6 +444,7 @@ fn parse_h2_url(raw_url: &str) -> Result<(bool, String, u16, String), String> {
 }
 
 async fn run_client_session<IO>(
+    runtime_id: crate::runtime_state::RuntimeId,
     session_id: u64,
     is_tls: bool,
     authority: String,
@@ -429,10 +460,13 @@ async fn run_client_session<IO>(
     let (send_request, conn) = match client_builder.handshake(io).await {
         Ok(pair) => pair,
         Err(e) => {
-            push_client_event(H2ClientEvent::SessionError {
-                session_id,
-                error: format!("HTTP/2 client handshake failed: {}", e),
-            });
+            push_client_event(
+                runtime_id,
+                H2ClientEvent::SessionError {
+                    session_id,
+                    error: format!("HTTP/2 client handshake failed: {}", e),
+                },
+            );
             return;
         }
     };
@@ -443,7 +477,7 @@ async fn run_client_session<IO>(
         }
     });
 
-    push_client_event(H2ClientEvent::Connect { session_id });
+    push_client_event(runtime_id, H2ClientEvent::Connect { session_id });
 
     let scheme = if is_tls { "https" } else { "http" };
     while let Some(cmd) = cmd_rx.recv().await {
@@ -461,11 +495,14 @@ async fn run_client_session<IO>(
                     let mut ready_client = match client.ready().await {
                         Ok(c) => c,
                         Err(e) => {
-                            push_client_event(H2ClientEvent::StreamError {
-                                session_id,
-                                stream_id,
-                                error: format!("h2 client ready failed: {}", e),
-                            });
+                            push_client_event(
+                                runtime_id,
+                                H2ClientEvent::StreamError {
+                                    session_id,
+                                    stream_id,
+                                    error: format!("h2 client ready failed: {}", e),
+                                },
+                            );
                             return;
                         }
                     };
@@ -500,11 +537,14 @@ async fn run_client_session<IO>(
                     let req = match builder.body(()) {
                         Ok(r) => r,
                         Err(e) => {
-                            push_client_event(H2ClientEvent::StreamError {
-                                session_id,
-                                stream_id,
-                                error: format!("Invalid h2 request: {}", e),
-                            });
+                            push_client_event(
+                                runtime_id,
+                                H2ClientEvent::StreamError {
+                                    session_id,
+                                    stream_id,
+                                    error: format!("Invalid h2 request: {}", e),
+                                },
+                            );
                             return;
                         }
                     };
@@ -514,22 +554,28 @@ async fn run_client_session<IO>(
                         match ready_client.send_request(req, empty_body) {
                             Ok(pair) => pair,
                             Err(e) => {
-                                push_client_event(H2ClientEvent::StreamError {
-                                    session_id,
-                                    stream_id,
-                                    error: format!("h2 send_request failed: {}", e),
-                                });
+                                push_client_event(
+                                    runtime_id,
+                                    H2ClientEvent::StreamError {
+                                        session_id,
+                                        stream_id,
+                                        error: format!("h2 send_request failed: {}", e),
+                                    },
+                                );
                                 return;
                             }
                         };
 
                     if !empty_body {
                         if let Err(e) = send_stream.send_data(Bytes::from(body), true) {
-                            push_client_event(H2ClientEvent::StreamError {
-                                session_id,
-                                stream_id,
-                                error: format!("h2 send_data failed: {}", e),
-                            });
+                            push_client_event(
+                                runtime_id,
+                                H2ClientEvent::StreamError {
+                                    session_id,
+                                    stream_id,
+                                    error: format!("h2 send_data failed: {}", e),
+                                },
+                            );
                             return;
                         }
                     }
@@ -537,11 +583,14 @@ async fn run_client_session<IO>(
                     let resp = match resp_fut.await {
                         Ok(r) => r,
                         Err(e) => {
-                            push_client_event(H2ClientEvent::StreamError {
-                                session_id,
-                                stream_id,
-                                error: format!("h2 response error: {}", e),
-                            });
+                            push_client_event(
+                                runtime_id,
+                                H2ClientEvent::StreamError {
+                                    session_id,
+                                    stream_id,
+                                    error: format!("h2 response error: {}", e),
+                                },
+                            );
                             return;
                         }
                     };
@@ -553,12 +602,15 @@ async fn run_client_session<IO>(
                             resp_headers.insert(k.as_str().to_ascii_lowercase(), val.to_string());
                         }
                     }
-                    push_client_event(H2ClientEvent::Response {
-                        session_id,
-                        stream_id,
-                        status,
-                        headers: resp_headers,
-                    });
+                    push_client_event(
+                        runtime_id,
+                        H2ClientEvent::Response {
+                            session_id,
+                            stream_id,
+                            status,
+                            headers: resp_headers,
+                        },
+                    );
 
                     let mut recv_body = resp.into_body();
                     let mut total_recv: usize = 0;
@@ -569,39 +621,51 @@ async fn run_client_session<IO>(
                                 total_recv = match total_recv.checked_add(len) {
                                     Some(n) if n <= DEFAULT_MAX_H2_STREAM_BODY_BYTES => n,
                                     _ => {
-                                        push_client_event(H2ClientEvent::StreamError {
-                                            session_id,
-                                            stream_id,
-                                            error: format!(
-                                                "h2 response stream exceeds maximum size ({} bytes)",
-                                                DEFAULT_MAX_H2_STREAM_BODY_BYTES
-                                            ),
-                                        });
+                                        push_client_event(
+                                            runtime_id,
+                                            H2ClientEvent::StreamError {
+                                                session_id,
+                                                stream_id,
+                                                error: format!(
+                                                    "h2 response stream exceeds maximum size ({} bytes)",
+                                                    DEFAULT_MAX_H2_STREAM_BODY_BYTES
+                                                ),
+                                            },
+                                        );
                                         return;
                                     }
                                 };
-                                push_client_event(H2ClientEvent::Data {
-                                    session_id,
-                                    stream_id,
-                                    data_base64: B64.encode(&chunk),
-                                });
+                                push_client_event(
+                                    runtime_id,
+                                    H2ClientEvent::Data {
+                                        session_id,
+                                        stream_id,
+                                        data_base64: B64.encode(&chunk),
+                                    },
+                                );
                                 let _ = recv_body.flow_control().release_capacity(len);
                             }
                             Err(e) => {
-                                push_client_event(H2ClientEvent::StreamError {
-                                    session_id,
-                                    stream_id,
-                                    error: format!("h2 body recv error: {}", e),
-                                });
+                                push_client_event(
+                                    runtime_id,
+                                    H2ClientEvent::StreamError {
+                                        session_id,
+                                        stream_id,
+                                        error: format!("h2 body recv error: {}", e),
+                                    },
+                                );
                                 return;
                             }
                         }
                     }
 
-                    push_client_event(H2ClientEvent::End {
-                        session_id,
-                        stream_id,
-                    });
+                    push_client_event(
+                        runtime_id,
+                        H2ClientEvent::End {
+                            session_id,
+                            stream_id,
+                        },
+                    );
                 });
             }
             H2ClientCmd::Close => {
@@ -612,9 +676,10 @@ async fn run_client_session<IO>(
 }
 
 pub fn connect_client(url: &str, reject_unauthorized: bool) -> Result<u64, String> {
+    let runtime_id = crate::runtime_state::current_runtime_id();
     let (is_tls, connect_host, port, authority) = parse_h2_url(url)?;
     let session_id = NEXT_SESSION_ID.fetch_add(1, Ordering::SeqCst);
-    ACTIVE_H2_SESSIONS.fetch_add(1, Ordering::SeqCst);
+    ACTIVE_H2_SESSIONS.inc(runtime_id);
 
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<H2ClientCmd>();
     H2_CLIENT_SESSIONS
@@ -638,38 +703,52 @@ pub fn connect_client(url: &str, reject_unauthorized: bool) -> Result<u64, Strin
                     match parse_server_name(tls_host) {
                         Ok(server_name) => match connector.connect(server_name, tcp_stream).await {
                             Ok(tls_stream) => {
-                                run_client_session(session_id, true, authority, tls_stream, cmd_rx)
-                                    .await;
+                                run_client_session(
+                                    runtime_id, session_id, true, authority, tls_stream, cmd_rx,
+                                )
+                                .await;
                             }
                             Err(e) => {
-                                push_client_event(H2ClientEvent::SessionError {
-                                    session_id,
-                                    error: format!("TLS connect failed: {}", e),
-                                });
+                                push_client_event(
+                                    runtime_id,
+                                    H2ClientEvent::SessionError {
+                                        session_id,
+                                        error: format!("TLS connect failed: {}", e),
+                                    },
+                                );
                             }
                         },
                         Err(e) => {
-                            push_client_event(H2ClientEvent::SessionError {
-                                session_id,
-                                error: e,
-                            });
+                            push_client_event(
+                                runtime_id,
+                                H2ClientEvent::SessionError {
+                                    session_id,
+                                    error: e,
+                                },
+                            );
                         }
                     }
                 } else {
-                    run_client_session(session_id, false, authority, tcp_stream, cmd_rx).await;
+                    run_client_session(
+                        runtime_id, session_id, false, authority, tcp_stream, cmd_rx,
+                    )
+                    .await;
                 }
             }
             Err(e) => {
-                push_client_event(H2ClientEvent::SessionError {
-                    session_id,
-                    error: format!("TCP connect failed: {}", e),
-                });
+                push_client_event(
+                    runtime_id,
+                    H2ClientEvent::SessionError {
+                        session_id,
+                        error: format!("TCP connect failed: {}", e),
+                    },
+                );
             }
         }
 
         H2_CLIENT_SESSIONS.lock().unwrap().remove(&session_id);
-        ACTIVE_H2_SESSIONS.fetch_sub(1, Ordering::SeqCst);
-        push_client_event(H2ClientEvent::Close { session_id });
+        ACTIVE_H2_SESSIONS.dec(runtime_id);
+        push_client_event(runtime_id, H2ClientEvent::Close { session_id });
     });
 
     Ok(session_id)
@@ -710,13 +789,7 @@ pub fn close_client(session_id: u64) -> bool {
 }
 
 pub fn poll_client_events() -> String {
-    let mut q = H2_CLIENT_EVENTS.lock().unwrap();
-    if q.is_empty() {
-        "[]".to_string()
-    } else {
-        let drained: Vec<H2ClientEvent> = q.drain(..).collect();
-        serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
-    }
+    H2_CLIENT_EVENTS.drain_json(crate::runtime_state::current_runtime_id())
 }
 
 #[cfg(test)]
@@ -725,6 +798,7 @@ mod tests {
 
     #[tokio::test]
     async fn h2_server_stream_rejects_oversized_body_with_413() {
+        let rt_id = crate::runtime_state::current_runtime_id();
         let (client_io, server_io) = tokio::io::duplex(65536);
 
         let srv_task = tokio::spawn(async move {
@@ -734,7 +808,7 @@ mod tests {
             while let Some(res) = conn.accept().await {
                 if let Ok((req, resp)) = res {
                     tokio::spawn(handle_h2_server_stream_with_limit(
-                        999_888, false, req, resp, 64,
+                        rt_id, 999_888, false, req, resp, 64,
                     ));
                 }
             }
@@ -763,11 +837,8 @@ mod tests {
         srv_task.abort();
 
         // Ensure rejected request was NOT queued for JS
-        let queued = H2_SERVER_REQUESTS
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|r| r.server_id == 999_888);
+        let queued =
+            H2_SERVER_REQUESTS.with_vec(rt_id, |reqs| reqs.iter().any(|r| r.server_id == 999_888));
         assert!(!queued);
     }
 

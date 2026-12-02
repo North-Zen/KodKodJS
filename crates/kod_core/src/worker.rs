@@ -5,6 +5,8 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
+use crate::runtime_state::{current_runtime_id, RuntimeId, ScopedEventQueue};
+
 #[derive(serde::Serialize, Clone, Debug)]
 #[serde(tag = "type")]
 pub enum WorkerEvent {
@@ -25,7 +27,7 @@ struct WorkerHandle {
 struct WorkerThreadContext {
     is_main_thread: bool,
     thread_id: u64,
-    parent_id: u64,
+    parent_runtime_id: RuntimeId,
     worker_data_json: Option<String>,
     inbox: Option<Arc<Mutex<VecDeque<String>>>>,
     terminated: Option<Arc<AtomicBool>>,
@@ -36,7 +38,7 @@ impl WorkerThreadContext {
         Self {
             is_main_thread: true,
             thread_id: 0,
-            parent_id: 0,
+            parent_runtime_id: 0,
             worker_data_json: None,
             inbox: None,
             terminated: None,
@@ -51,12 +53,10 @@ thread_local! {
 static NEXT_WORKER_ID: AtomicU64 = AtomicU64::new(1);
 static WORKER_HANDLES: LazyLock<Mutex<HashMap<u64, WorkerHandle>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static PARENT_EVENT_QUEUES: LazyLock<Mutex<HashMap<u64, Vec<WorkerEvent>>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
+static PARENT_EVENT_QUEUES: ScopedEventQueue<WorkerEvent> = ScopedEventQueue::new();
 
-fn push_parent_event(parent_id: u64, ev: WorkerEvent) {
-    let mut map = PARENT_EVENT_QUEUES.lock().unwrap();
-    map.entry(parent_id).or_default().push(ev);
+fn push_parent_event(parent_runtime_id: RuntimeId, ev: WorkerEvent) {
+    PARENT_EVENT_QUEUES.push(parent_runtime_id, ev);
 }
 
 /// Returns JSON describing the current thread's worker context.
@@ -83,7 +83,7 @@ pub fn spawn_worker(script_or_code: &str, options_json: &str) -> Result<u64, Str
         .map(|s| s.to_string());
 
     let worker_id = NEXT_WORKER_ID.fetch_add(1, Ordering::SeqCst);
-    let parent_id = WORKER_CONTEXT.with(|c| c.borrow().thread_id);
+    let parent_runtime_id = current_runtime_id();
 
     let inbox = Arc::new(Mutex::new(VecDeque::new()));
     let terminated = Arc::new(AtomicBool::new(false));
@@ -111,7 +111,7 @@ pub fn spawn_worker(script_or_code: &str, options_json: &str) -> Result<u64, Str
                 *ctx.borrow_mut() = WorkerThreadContext {
                     is_main_thread: false,
                     thread_id: worker_id,
-                    parent_id,
+                    parent_runtime_id,
                     worker_data_json,
                     inbox: Some(inbox_clone),
                     terminated: Some(terminated_clone.clone()),
@@ -141,7 +141,7 @@ pub fn spawn_worker(script_or_code: &str, options_json: &str) -> Result<u64, Str
                             Err(e) => {
                                 if !terminated_clone.load(Ordering::SeqCst) {
                                     push_parent_event(
-                                        parent_id,
+                                        parent_runtime_id,
                                         WorkerEvent::Error {
                                             id: worker_id,
                                             error: e.to_string(),
@@ -153,7 +153,7 @@ pub fn spawn_worker(script_or_code: &str, options_json: &str) -> Result<u64, Str
                         },
                         Err(e) => {
                             push_parent_event(
-                                parent_id,
+                                parent_runtime_id,
                                 WorkerEvent::Error {
                                     id: worker_id,
                                     error: e,
@@ -165,7 +165,7 @@ pub fn spawn_worker(script_or_code: &str, options_json: &str) -> Result<u64, Str
                 }
                 Err(e) => {
                     push_parent_event(
-                        parent_id,
+                        parent_runtime_id,
                         WorkerEvent::Error {
                             id: worker_id,
                             error: format!("Worker runtime init failed: {}", e),
@@ -177,7 +177,7 @@ pub fn spawn_worker(script_or_code: &str, options_json: &str) -> Result<u64, Str
 
             WORKER_HANDLES.lock().unwrap().remove(&worker_id);
             push_parent_event(
-                parent_id,
+                parent_runtime_id,
                 WorkerEvent::Exit {
                     id: worker_id,
                     code: exit_code,
@@ -208,7 +208,7 @@ pub fn post_to_parent(msg_json: &str) -> bool {
             return false;
         }
         push_parent_event(
-            c.parent_id,
+            c.parent_runtime_id,
             WorkerEvent::Message {
                 id: c.thread_id,
                 data_json: msg_json.to_string(),
@@ -218,20 +218,13 @@ pub fn post_to_parent(msg_json: &str) -> bool {
     })
 }
 
-/// Polls worker lifecycle and message events targeting the current thread.
+/// Polls worker lifecycle and message events targeting the current runtime.
 pub fn poll_worker_events() -> String {
-    let my_id = WORKER_CONTEXT.with(|c| c.borrow().thread_id);
-    let mut map = PARENT_EVENT_QUEUES.lock().unwrap();
-    if let Some(q) = map.get_mut(&my_id) {
-        if q.is_empty() {
-            "[]".to_string()
-        } else {
-            let drained: Vec<WorkerEvent> = std::mem::take(q);
-            serde_json::to_string(&drained).unwrap_or_else(|_| "[]".to_string())
-        }
-    } else {
-        "[]".to_string()
-    }
+    PARENT_EVENT_QUEUES.drain_json(current_runtime_id())
+}
+
+pub(crate) fn cleanup_runtime(runtime_id: RuntimeId) {
+    PARENT_EVENT_QUEUES.remove_runtime(runtime_id);
 }
 
 /// Polls incoming messages in the current worker thread's inbox as a JSON array.
