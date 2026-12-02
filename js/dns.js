@@ -24,6 +24,18 @@ function createDnsError(code, message, hostname) {
   return err;
 }
 
+if (!globalThis.__kod_pending_dns_lookups) {
+  globalThis.__kod_pending_dns_lookups = new Map();
+}
+let __nextDnsReqId = 1;
+
+globalThis.__kod_dispatch_dns_result = function(ev) {
+  const cb = globalThis.__kod_pending_dns_lookups.get(ev.id);
+  if (!cb) return;
+  globalThis.__kod_pending_dns_lookups.delete(ev.id);
+  cb(ev);
+};
+
 const dns = {
   NODATA: 'ENODATA',
   FORMERR: 'EFORMERR',
@@ -49,18 +61,37 @@ const dns = {
     }
 
     const { family, all } = parseOptions(options);
+    const id = __nextDnsReqId++;
+    const hostStr = String(hostname);
+
+    if (typeof __kod_dns_lookup_async === 'function') {
+      globalThis.__kod_pending_dns_lookups.set(id, (ev) => {
+        if (ev.error || !ev.entries || ev.entries.length === 0) {
+          const code = ev.error && ev.error.startsWith('ENODATA') ? 'ENODATA' : 'ENOTFOUND';
+          callback(createDnsError(code, ev.error || `getaddrinfo ENOTFOUND ${hostStr}`, hostStr));
+          return;
+        }
+        if (all) {
+          callback(null, ev.entries);
+        } else {
+          callback(null, ev.entries[0].address, ev.entries[0].family);
+        }
+      });
+      __kod_dns_lookup_async(id, hostStr, family);
+      return;
+    }
 
     setTimeout(() => {
       try {
-        const raw = typeof __kod_dns_lookup === 'function' ? __kod_dns_lookup(String(hostname), family) : null;
+        const raw = typeof __kod_dns_lookup === 'function' ? __kod_dns_lookup(hostStr, family) : null;
         if (!raw) {
-          callback(createDnsError('ENOTFOUND', `getaddrinfo ENOTFOUND ${hostname}`, hostname));
+          callback(createDnsError('ENOTFOUND', `getaddrinfo ENOTFOUND ${hostStr}`, hostStr));
           return;
         }
 
         const entries = JSON.parse(raw);
         if (!entries || entries.length === 0) {
-          callback(createDnsError('ENOTFOUND', `getaddrinfo ENOTFOUND ${hostname}`, hostname));
+          callback(createDnsError('ENOTFOUND', `getaddrinfo ENOTFOUND ${hostStr}`, hostStr));
           return;
         }
 
@@ -70,7 +101,7 @@ const dns = {
           callback(null, entries[0].address, entries[0].family);
         }
       } catch (err) {
-        callback(createDnsError('ENOTFOUND', err.message, hostname));
+        callback(createDnsError('ENOTFOUND', err.message, hostStr));
       }
     }, 0);
   },

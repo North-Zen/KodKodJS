@@ -137,7 +137,9 @@ function timingSafeEqual(a, b) {
     throw new TypeError('Arguments must be Buffer, TypedArray, or DataView');
   }
   if (a.byteLength !== b.byteLength) {
-    throw new RangeError('Input buffers must have the same byte length');
+    const err = new RangeError('Input buffers must have the same byte length');
+    err.code = 'ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH';
+    throw err;
   }
   if (typeof __kod_crypto_timing_safe_equal !== 'function') {
     throw new Error('Native timingSafeEqual is not available');
@@ -150,7 +152,9 @@ class Cipheriv {
     this.algorithm = String(algorithm).toLowerCase();
     this._keyHex = toHex(key);
     this._ivHex = toHex(iv);
+    this._tail = Buffer.alloc(0);
     this._chunks = [];
+    this._emittedLen = 0;
     this._aadHex = '';
     this._authTag = null;
     this._finalized = false;
@@ -163,8 +167,63 @@ class Cipheriv {
 
   update(data, inputEncoding, outputEncoding) {
     if (this._finalized) throw new Error('Cipher already finalized');
-    this._chunks.push(toBuffer(data, inputEncoding));
-    return outputEncoding ? '' : Buffer.alloc(0);
+    if (typeof __kod_crypto_cipher !== 'function') {
+      throw new Error('Native cipher is not available');
+    }
+    const chunk = toBuffer(data, inputEncoding);
+    if (chunk.length === 0) {
+      return outputEncoding ? '' : Buffer.alloc(0);
+    }
+
+    if (this.algorithm.endsWith('-cbc')) {
+      const combined = this._tail.length > 0 ? Buffer.concat([this._tail, chunk]) : chunk;
+      const fullLen = combined.length - (combined.length % 16);
+      this._tail = combined.subarray(fullLen);
+      if (fullLen === 0) {
+        return outputEncoding ? '' : Buffer.alloc(0);
+      }
+      const resJson = __kod_crypto_cipher(
+        this.algorithm,
+        this._keyHex,
+        this._ivHex,
+        combined.subarray(0, fullLen).toString('hex'),
+        this._aadHex,
+        '',
+        true,
+        false
+      );
+      const res = JSON.parse(resJson);
+      if (!res.ok) throw new Error(res.error || 'Encryption failed');
+      const ctHex = res.data_hex || '';
+      if (ctHex.length >= 32) {
+        this._ivHex = ctHex.slice(-32);
+      }
+      const out = Buffer.from(ctHex, 'hex');
+      return outputEncoding ? out.toString(outputEncoding) : out;
+    }
+
+    // Stream ciphers / AEAD GCM: prefix ciphertext equals incremental stream output
+    this._chunks.push(chunk);
+    const full = Buffer.concat(this._chunks);
+    const resJson = __kod_crypto_cipher(
+      this.algorithm,
+      this._keyHex,
+      this._ivHex,
+      full.toString('hex'),
+      this._aadHex,
+      '',
+      true,
+      true
+    );
+    const res = JSON.parse(resJson);
+    if (!res.ok) throw new Error(res.error || 'Encryption failed');
+    if (res.tag_hex) {
+      this._authTag = Buffer.from(res.tag_hex, 'hex');
+    }
+    const fullOut = Buffer.from(res.data_hex || '', 'hex');
+    const slice = fullOut.subarray(this._emittedLen);
+    this._emittedLen = fullOut.length;
+    return outputEncoding ? slice.toString(outputEncoding) : Buffer.from(slice);
   }
 
   final(outputEncoding) {
@@ -173,14 +232,33 @@ class Cipheriv {
     if (typeof __kod_crypto_cipher !== 'function') {
       throw new Error('Native cipher is not available');
     }
-    const dataHex = Buffer.concat(this._chunks).toString('hex');
+
+    if (this.algorithm.endsWith('-cbc')) {
+      const resJson = __kod_crypto_cipher(
+        this.algorithm,
+        this._keyHex,
+        this._ivHex,
+        this._tail.toString('hex'),
+        this._aadHex,
+        '',
+        true,
+        true
+      );
+      const res = JSON.parse(resJson);
+      if (!res.ok) throw new Error(res.error || 'Encryption failed');
+      const out = Buffer.from(res.data_hex || '', 'hex');
+      return outputEncoding ? out.toString(outputEncoding) : out;
+    }
+
+    const full = Buffer.concat(this._chunks);
     const resJson = __kod_crypto_cipher(
       this.algorithm,
       this._keyHex,
       this._ivHex,
-      dataHex,
+      full.toString('hex'),
       this._aadHex,
       '',
+      true,
       true
     );
     const res = JSON.parse(resJson);
@@ -188,7 +266,9 @@ class Cipheriv {
     if (res.tag_hex) {
       this._authTag = Buffer.from(res.tag_hex, 'hex');
     }
-    const out = Buffer.from(res.data_hex || '', 'hex');
+    const fullOut = Buffer.from(res.data_hex || '', 'hex');
+    const slice = fullOut.subarray(this._emittedLen);
+    const out = Buffer.from(slice);
     return outputEncoding ? out.toString(outputEncoding) : out;
   }
 

@@ -72,7 +72,7 @@ pub fn bytes_to_hex(bytes: &[u8]) -> String {
 }
 
 pub fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
-    if !hex.len().is_multiple_of(2) {
+    if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
         return None;
     }
     (0..hex.len())
@@ -118,5 +118,12 @@ mod tests {
             .execute_script(script, "test_zlib_limit.js")
             .expect("script should execute");
         assert!(matches!(out, crate::JsResult::Boolean(true)));
+    }
+
+    #[test]
+    fn hex_to_bytes_rejects_non_ascii_without_panic() {
+        assert!(hex_to_bytes("aéb").is_none());
+        assert!(hex_to_bytes("é").is_none());
+        assert_eq!(hex_to_bytes("48656c6c6f"), Some(b"Hello".to_vec()));
     }
 }

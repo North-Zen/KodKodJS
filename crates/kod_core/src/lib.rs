@@ -2378,9 +2378,19 @@ unsafe extern "C" fn native_crypto_timing_safe_equal(
             let cx_wrapped = JSContext::from_ptr(cx_non_null);
             let a_hex = arg_as_string(&cx_wrapped, *args.argv_.add(0));
             let b_hex = arg_as_string(&cx_wrapped, *args.argv_.add(1));
-            let eq = crypto::timing_safe_equal_hex(&a_hex, &b_hex).unwrap_or(false);
-            *vp = BooleanValue(eq);
-            return true;
+            match crypto::timing_safe_equal_hex(&a_hex, &b_hex) {
+                Ok(eq) => {
+                    *vp = BooleanValue(eq);
+                    return true;
+                }
+                Err(_) => {
+                    jsapi::JS_ReportErrorASCII(
+                        cx,
+                        c"ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH: Input buffers must have the same byte length".as_ptr(),
+                    );
+                    return false;
+                }
+            }
         }
     }
     *vp = BooleanValue(false);
@@ -2403,8 +2413,13 @@ unsafe extern "C" fn native_crypto_cipher(
             let aad_hex = arg_as_string(&cx_wrapped, *args.argv_.add(4));
             let tag_hex = arg_as_string(&cx_wrapped, *args.argv_.add(5));
             let is_encrypt = (*args.argv_.add(6)).is_boolean() && (*args.argv_.add(6)).to_boolean();
-            let json = crypto::cipher_op(
-                &algo, &key_hex, &iv_hex, &data_hex, &aad_hex, &tag_hex, is_encrypt,
+            let padded = if args.argc_ >= 8 && (*args.argv_.add(7)).is_boolean() {
+                (*args.argv_.add(7)).to_boolean()
+            } else {
+                true
+            };
+            let json = crypto::cipher_op_with_padding(
+                &algo, &key_hex, &iv_hex, &data_hex, &aad_hex, &tag_hex, is_encrypt, padded,
             );
             set_string_rval(cx, vp, &json);
             return true;
@@ -3404,6 +3419,47 @@ unsafe extern "C" fn native_dns_lookup(
     true
 }
 
+unsafe extern "C" fn native_dns_lookup_async(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    if args.argc_ >= 2 {
+        let id = get_u64_arg(&args, 0);
+        let host = get_string_arg(cx, &args, 1);
+        let family = if args.argc_ >= 3 && (*args.argv_.add(2)).is_int32() {
+            (*args.argv_.add(2)).to_int32().max(0) as u8
+        } else {
+            0
+        };
+        crate::dns::start_lookup_async(id, host, family);
+        *vp = BooleanValue(true);
+        return true;
+    }
+    *vp = BooleanValue(false);
+    true
+}
+
+unsafe extern "C" fn native_dns_poll_results(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let json = crate::dns::poll_lookup_events();
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_dns_has_pending(
+    _cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    *vp = BooleanValue(crate::dns::has_pending_lookups());
+    true
+}
+
 unsafe fn get_string_arg(cx: *mut jsapi::JSContext, args: &jsapi::CallArgs, idx: u32) -> String {
     if args.argc_ > idx {
         let arg = *args.argv_.add(idx as usize);
@@ -3790,6 +3846,25 @@ unsafe extern "C" fn native_sqlite_all(
     true
 }
 
+unsafe extern "C" fn worker_interrupt_callback(_cx: *mut jsapi::JSContext) -> bool {
+    !worker::is_worker_terminated()
+}
+
+struct WorkerCxGuard;
+
+impl WorkerCxGuard {
+    fn enter(raw_cx: *mut jsapi::JSContext) -> Self {
+        worker::register_worker_cx(raw_cx);
+        Self
+    }
+}
+
+impl Drop for WorkerCxGuard {
+    fn drop(&mut self) {
+        worker::clear_worker_cx();
+    }
+}
+
 impl Runtime {
     pub fn new(config: RuntimeConfig) -> Result<Self, CoreError> {
         tracing::debug!("Initializing SpiderMonkey JSEngine");
@@ -3817,6 +3892,13 @@ impl Runtime {
     pub fn execute_script(&mut self, source: &str, filename: &str) -> Result<JsResult, CoreError> {
         let cx = self.moz_runtime.cx();
         let raw_cx = unsafe { cx.raw_cx() };
+        let _worker_cx_guard = WorkerCxGuard::enter(raw_cx);
+        unsafe {
+            let _ = mozjs::rust::wrappers2::JS_AddInterruptCallback(
+                cx,
+                Some(worker_interrupt_callback),
+            );
+        }
 
         unsafe {
             let realm_options = RealmOptions::default();
@@ -3952,6 +4034,9 @@ impl Runtime {
                     ("__kod_tls_server_close", native_tls_server_close, 1),
                     ("__kod_tls_poll_events", native_tls_poll_events, 0),
                     ("__kod_dns_lookup", native_dns_lookup, 2),
+                    ("__kod_dns_lookup_async", native_dns_lookup_async, 3),
+                    ("__kod_dns_poll_results", native_dns_poll_results, 0),
+                    ("__kod_dns_has_pending", native_dns_has_pending, 0),
                     ("__kod_spawn_sync", native_spawn_sync, 3),
                     ("__kod_spawn_async", native_spawn_async, 3),
                     ("__kod_child_write_stdin", native_child_write_stdin, 2),
@@ -4301,6 +4386,11 @@ impl Runtime {
                                             const buf = typeof Buffer !== 'undefined' ? Buffer.from(ev.data_hex, 'hex') : ev.data_hex;
                                             sock.emit('message', buf, ev.rinfo);
                                         }}
+                                    }} else if (ev.type === 'error') {{
+                                        const sock = globalThis.__active_dgram_sockets.get(ev.id);
+                                        if (sock && !sock._closed) {{
+                                            sock.emit('error', new Error(ev.error));
+                                        }}
                                     }}
                                 }}
                             }} catch (e) {{
@@ -4438,6 +4528,22 @@ impl Runtime {
                         }}
                     }}
 
+                    if (typeof __kod_dns_poll_results === 'function' && globalThis.__kod_pending_dns_lookups && globalThis.__kod_pending_dns_lookups.size > 0) {{
+                        const rawDns = __kod_dns_poll_results();
+                        if (rawDns && rawDns !== '[]') {{
+                            try {{
+                                const dnsEvents = JSON.parse(rawDns);
+                                for (const ev of dnsEvents) {{
+                                    if (typeof globalThis.__kod_dispatch_dns_result === 'function') {{
+                                        globalThis.__kod_dispatch_dns_result(ev);
+                                    }}
+                                }}
+                            }} catch (e) {{
+                                console.error('DNS dispatch error:', e);
+                            }}
+                        }}
+                    }}
+
                     if (typeof __kod_worker_is_terminated === 'function' && __kod_worker_is_terminated()) {{
                         return -1;
                     }}
@@ -4542,7 +4648,8 @@ impl Runtime {
                     }}
                     const hasNapiAsync = typeof __kod_napi_has_async_work === 'function' && __kod_napi_has_async_work();
                     const hasFsAsync = (globalThis.__kod_fs_callbacks && globalThis.__kod_fs_callbacks.size > 0) || (typeof __kod_fs_has_pending === 'function' && __kod_fs_has_pending());
-                    return hasServers || hasClients || hasH2Servers || hasH2Sessions || hasNetServers || hasNetSockets || hasDgramSockets || hasTlsServers || hasTlsSockets || hasWsSockets || hasWsServers || hasChildren || hasWorkers || hasParentPort || hasNapiAsync || hasFsAsync;
+                    const hasDnsAsync = (globalThis.__kod_pending_dns_lookups && globalThis.__kod_pending_dns_lookups.size > 0) || (typeof __kod_dns_has_pending === 'function' && __kod_dns_has_pending());
+                    return hasServers || hasClients || hasH2Servers || hasH2Sessions || hasNetServers || hasNetSockets || hasDgramSockets || hasTlsServers || hasTlsSockets || hasWsSockets || hasWsServers || hasChildren || hasWorkers || hasParentPort || hasNapiAsync || hasFsAsync || hasDnsAsync;
                 }}
 
                 globalThis.__kod_has_pending_work = () => !(typeof __kod_worker_is_terminated === 'function' && __kod_worker_is_terminated()) && ((typeof __kod_has_pending_next_ticks === 'function' && __kod_has_pending_next_ticks()) || __active_timers.size > 0 || __kod_has_async_work());
@@ -4731,6 +4838,10 @@ impl Runtime {
                     options,
                 );
                 if r.is_err() {
+                    if worker::is_worker_terminated() {
+                        jsapi::JS_ClearPendingException(raw_cx);
+                        return Ok(JsResult::Undefined);
+                    }
                     let detail = take_and_format_pending_exception(cx, global.handle())
                         .unwrap_or_else(|| format!("Script evaluation failed in '{}'", filename));
                     eprintln!("{}", detail);

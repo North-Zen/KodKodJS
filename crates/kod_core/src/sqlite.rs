@@ -11,21 +11,50 @@ static NEXT_DB_ID: AtomicU64 = AtomicU64::new(1);
 static DATABASES: LazyLock<Mutex<HashMap<u64, Connection>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn json_to_sql_value(v: &serde_json::Value) -> SqlValue {
+const MAX_SAFE_JS_INTEGER: i64 = 9_007_199_254_740_991;
+
+fn json_to_sql_value(v: &serde_json::Value) -> Result<SqlValue, String> {
     match v {
-        serde_json::Value::Null => SqlValue::Null,
-        serde_json::Value::Bool(b) => SqlValue::Integer(if *b { 1 } else { 0 }),
+        serde_json::Value::Null => Ok(SqlValue::Null),
+        serde_json::Value::Bool(b) => Ok(SqlValue::Integer(if *b { 1 } else { 0 })),
         serde_json::Value::Number(n) => {
             if let Some(i) = n.as_i64() {
-                SqlValue::Integer(i)
+                Ok(SqlValue::Integer(i))
             } else if let Some(f) = n.as_f64() {
-                SqlValue::Real(f)
+                Ok(SqlValue::Real(f))
             } else {
-                SqlValue::Null
+                Ok(SqlValue::Null)
             }
         }
-        serde_json::Value::String(s) => SqlValue::Text(s.clone()),
-        other => SqlValue::Text(other.to_string()),
+        serde_json::Value::String(s) => Ok(SqlValue::Text(s.clone())),
+        serde_json::Value::Object(obj) => {
+            if let Some(tag) = obj.get("__kod_sqlite_type").and_then(|t| t.as_str()) {
+                match tag {
+                    "bigint" => {
+                        let s = obj
+                            .get("value")
+                            .and_then(|val| val.as_str())
+                            .ok_or_else(|| "Invalid BigInt SQLite parameter".to_string())?;
+                        let parsed = s
+                            .parse::<i64>()
+                            .map_err(|_| format!("BigInt '{}' exceeds SQLite i64 range", s))?;
+                        return Ok(SqlValue::Integer(parsed));
+                    }
+                    "blob" => {
+                        let hex_str = obj
+                            .get("hex")
+                            .and_then(|val| val.as_str())
+                            .unwrap_or_default();
+                        let bytes = crate::zlib::hex_to_bytes(hex_str)
+                            .ok_or_else(|| "Invalid BLOB hex in SQLite parameter".to_string())?;
+                        return Ok(SqlValue::Blob(bytes));
+                    }
+                    _ => {}
+                }
+            }
+            Ok(SqlValue::Text(v.to_string()))
+        }
+        other => Ok(SqlValue::Text(other.to_string())),
     }
 }
 
@@ -35,20 +64,30 @@ fn parse_params(params_json: &str) -> Result<Vec<SqlValue>, String> {
     }
     let arr: Vec<serde_json::Value> = serde_json::from_str(params_json)
         .map_err(|e| format!("Invalid SQLite parameters JSON: {}", e))?;
-    Ok(arr.iter().map(json_to_sql_value).collect())
+    arr.iter().map(json_to_sql_value).collect()
 }
 
 fn value_ref_to_json(val: ValueRef<'_>) -> serde_json::Value {
     match val {
         ValueRef::Null => serde_json::Value::Null,
-        ValueRef::Integer(i) => serde_json::json!(i),
+        ValueRef::Integer(i) => {
+            if !(-MAX_SAFE_JS_INTEGER..=MAX_SAFE_JS_INTEGER).contains(&i) {
+                serde_json::json!({
+                    "__kod_sqlite_type": "bigint",
+                    "value": i.to_string(),
+                })
+            } else {
+                serde_json::json!(i)
+            }
+        }
         ValueRef::Real(f) => serde_json::json!(f),
         ValueRef::Text(bytes) => {
             serde_json::Value::String(String::from_utf8_lossy(bytes).into_owned())
         }
-        ValueRef::Blob(bytes) => {
-            serde_json::Value::Array(bytes.iter().map(|b| serde_json::json!(*b)).collect())
-        }
+        ValueRef::Blob(bytes) => serde_json::json!({
+            "__kod_sqlite_type": "blob",
+            "hex": crate::zlib::bytes_to_hex(bytes),
+        }),
     }
 }
 
@@ -165,4 +204,33 @@ pub fn db_all(db_id: u64, sql: &str, params_json: &str) -> Result<String, String
         out.push(val);
     }
     Ok(serde_json::Value::Array(out).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn js_sqlite_preserves_uint8array_blobs_and_64bit_bigint_precision() {
+        let mut rt = crate::Runtime::new(crate::RuntimeConfig::default()).expect("Runtime::new");
+        let script = r#"
+            const { DatabaseSync } = require('node:sqlite');
+            const db = new DatabaseSync(':memory:');
+            db.exec('CREATE TABLE items (data BLOB, big INTEGER)');
+            const raw = new Uint8Array([0, 127, 128, 255, 66]);
+            const huge = 9007199254740993n;
+            db.prepare('INSERT INTO items VALUES (?, ?)').run(raw, huge);
+            const row = db.prepare('SELECT data, big FROM items').get();
+            const isBlob = row.data instanceof Uint8Array
+                && row.data.length === 5
+                && row.data[0] === 0
+                && row.data[2] === 128
+                && row.data[3] === 255;
+            const isExactBig = typeof row.big === 'bigint' && row.big === 9007199254740993n;
+            db.close();
+            module.exports = (isBlob && isExactBig);
+        "#;
+        let out = rt
+            .execute_script(script, "test_sqlite_blob_bigint.js")
+            .expect("script should execute");
+        assert!(matches!(out, crate::JsResult::Boolean(true)));
+    }
 }

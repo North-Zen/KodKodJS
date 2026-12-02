@@ -22,6 +22,8 @@ pub enum DgramEvent {
         data_hex: String,
         rinfo: DgramRinfo,
     },
+    #[serde(rename = "error")]
+    Error { id: u64, error: String },
 }
 
 struct DgramSocketEntry {
@@ -204,7 +206,13 @@ pub fn dgram_poll_events() -> String {
                     });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(_) => break,
+                Err(e) => {
+                    events.push(DgramEvent::Error {
+                        id,
+                        error: e.to_string(),
+                    });
+                    break;
+                }
             }
         }
     }

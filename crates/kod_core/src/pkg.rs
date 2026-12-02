@@ -422,6 +422,42 @@ fn installed_matching_version(
     Some((ver, deps))
 }
 
+type InstalledPackageInfo = (Version, BTreeMap<String, String>);
+type InstallTarget = (PathBuf, Option<InstalledPackageInfo>);
+
+fn resolve_install_target(
+    root_node_modules: &Path,
+    parent_pkg_dir: Option<&Path>,
+    name: &str,
+    range: Option<&str>,
+) -> Result<InstallTarget, String> {
+    if let Some((ver, deps)) = installed_matching_version(root_node_modules, name, range) {
+        return Ok((root_node_modules.join(name), Some((ver, deps))));
+    }
+
+    let root_dest = root_node_modules.join(name);
+    if !root_dest.join("package.json").is_file() {
+        return Ok((root_dest, None));
+    }
+
+    // Version conflict: root `node_modules/<name>` already exists with an incompatible version.
+    // Nest inside `<parent_pkg_dir>/node_modules/<name>` when installing a transitive dependency,
+    // or error explicitly if two incompatible direct root dependencies conflict.
+    if let Some(parent_dir) = parent_pkg_dir {
+        let nested_nm = parent_dir.join("node_modules");
+        if let Some((ver, deps)) = installed_matching_version(&nested_nm, name, range) {
+            return Ok((nested_nm.join(name), Some((ver, deps))));
+        }
+        return Ok((nested_nm.join(name), None));
+    }
+
+    Err(format!(
+        "Version conflict for root dependency '{}' (satisfies '{}' conflicts with existing installation)",
+        name,
+        range.unwrap_or("*")
+    ))
+}
+
 fn install_graph(
     project_dir: &Path,
     roots: Vec<(String, Option<String>)>,
@@ -435,35 +471,55 @@ fn install_graph(
         packages: BTreeMap::new(),
     });
 
-    let mut queue: VecDeque<(String, Option<String>)> = roots.into_iter().collect();
-    let mut visited: HashSet<String> = HashSet::new();
+    // Queue entries: (parent_pkg_dir_for_nesting, name, range)
+    let mut queue: VecDeque<(Option<PathBuf>, String, Option<String>)> =
+        roots.into_iter().map(|(n, r)| (None, n, r)).collect();
+    let mut visited: HashSet<(PathBuf, String)> = HashSet::new();
     let mut installed_summary: Vec<(String, String)> = Vec::new();
 
-    while let Some((name, range)) = queue.pop_front() {
+    while let Some((parent_pkg_dir, name, range)) = queue.pop_front() {
         validate_package_name(&name)?;
-        if !visited.insert(name.clone()) {
+        let (dest, already_matching) = resolve_install_target(
+            &node_modules,
+            parent_pkg_dir.as_deref(),
+            &name,
+            range.as_deref(),
+        )?;
+        if !visited.insert((dest.clone(), name.clone())) {
             continue;
         }
 
-        if let Some((ver, deps)) =
-            installed_matching_version(&node_modules, &name, range.as_deref())
-        {
+        if let Some((ver, deps)) = already_matching {
             for (dep_name, dep_range) in &deps {
                 validate_package_name(dep_name)?;
-                if !visited.contains(dep_name) {
-                    queue.push_back((dep_name.clone(), Some(dep_range.clone())));
-                }
+                queue.push_back((
+                    Some(dest.clone()),
+                    dep_name.clone(),
+                    Some(dep_range.clone()),
+                ));
             }
-            lock.packages
-                .entry(name.clone())
-                .or_insert_with(|| LockedPackage {
-                    version: ver.to_string(),
-                    resolved: String::new(),
-                    integrity: None,
-                    dependencies: deps,
-                });
+            if parent_pkg_dir.is_none() {
+                lock.packages
+                    .entry(name.clone())
+                    .or_insert_with(|| LockedPackage {
+                        version: ver.to_string(),
+                        resolved: String::new(),
+                        integrity: None,
+                        dependencies: deps,
+                    });
+            }
             installed_summary.push((name, ver.to_string()));
             continue;
+        }
+
+        if let Some(parent_nm) = dest.parent() {
+            fs::create_dir_all(parent_nm).map_err(|e| {
+                format!(
+                    "Failed to create nested node_modules '{}': {}",
+                    parent_nm.display(),
+                    e
+                )
+            })?;
         }
 
         let meta = fetch_registry_metadata(&name)?;
@@ -474,26 +530,29 @@ fn install_graph(
             resolved.integrity.as_deref(),
             resolved.shasum.as_deref(),
         )?;
-        let dest = node_modules.join(&name);
         extract_tgz_to_dir(&tgz_bytes, &dest)?;
 
         for (dep_name, dep_range) in &resolved.dependencies {
             validate_package_name(dep_name)?;
-            if !visited.contains(dep_name) {
-                queue.push_back((dep_name.clone(), Some(dep_range.clone())));
-            }
+            queue.push_back((
+                Some(dest.clone()),
+                dep_name.clone(),
+                Some(dep_range.clone()),
+            ));
         }
 
         let ver_str = resolved.version.to_string();
-        lock.packages.insert(
-            name.clone(),
-            LockedPackage {
-                version: ver_str.clone(),
-                resolved: resolved.tarball_url,
-                integrity: Some(verified_integrity),
-                dependencies: resolved.dependencies,
-            },
-        );
+        if dest.parent() == Some(node_modules.as_path()) {
+            lock.packages.insert(
+                name.clone(),
+                LockedPackage {
+                    version: ver_str.clone(),
+                    resolved: resolved.tarball_url,
+                    integrity: Some(verified_integrity),
+                    dependencies: resolved.dependencies,
+                },
+            );
+        }
         installed_summary.push((name, ver_str));
     }
 
@@ -771,5 +830,39 @@ mod tests {
         assert!(verify_tarball_integrity(b"tampered", Some(&sha512_sri), None).is_err());
         assert!(verify_tarball_integrity(b"tampered", None, Some(&sha1_hex)).is_err());
         assert!(verify_tarball_integrity(payload, None, None).is_err());
+    }
+
+    #[test]
+    fn version_conflict_nests_transitive_and_rejects_conflicting_root() {
+        let tmp = std::env::temp_dir().join(format!("kod_pkg_conflict_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let nm = tmp.join("node_modules");
+        let existing = nm.join("shared");
+        let parent_pkg = nm.join("consumer-b");
+        fs::create_dir_all(&existing).unwrap();
+        fs::create_dir_all(&parent_pkg).unwrap();
+        fs::write(
+            existing.join("package.json"),
+            r#"{"name":"shared","version":"2.0.0"}"#,
+        )
+        .unwrap();
+
+        // Matching version reuses root
+        let (reused_dest, reused) =
+            resolve_install_target(&nm, Some(&parent_pkg), "shared", Some("^2.0.0")).unwrap();
+        assert_eq!(reused_dest, existing);
+        assert!(reused.is_some());
+
+        // Incompatible transitive version nests inside parent's node_modules
+        let (nested_dest, nested) =
+            resolve_install_target(&nm, Some(&parent_pkg), "shared", Some("^1.0.0")).unwrap();
+        assert_eq!(nested_dest, parent_pkg.join("node_modules").join("shared"));
+        assert!(nested.is_none());
+
+        // Incompatible root conflict returns explicit error
+        let root_err = resolve_install_target(&nm, None, "shared", Some("^1.0.0")).unwrap_err();
+        assert!(root_err.contains("Version conflict"));
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

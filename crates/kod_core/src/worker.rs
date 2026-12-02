@@ -19,6 +19,7 @@ pub enum WorkerEvent {
 struct WorkerHandle {
     inbox: Arc<Mutex<VecDeque<String>>>,
     terminated: Arc<AtomicBool>,
+    cx_ptr: Option<usize>,
 }
 
 struct WorkerThreadContext {
@@ -94,6 +95,7 @@ pub fn spawn_worker(script_or_code: &str, options_json: &str) -> Result<u64, Str
             WorkerHandle {
                 inbox: Arc::clone(&inbox),
                 terminated: Arc::clone(&terminated),
+                cx_ptr: None,
             },
         );
     }
@@ -129,15 +131,23 @@ pub fn spawn_worker(script_or_code: &str, options_json: &str) -> Result<u64, Str
 
                     match source {
                         Ok(code) => match rt.execute_script(&code, &filename) {
-                            Ok(_) => 0,
+                            Ok(_) => {
+                                if terminated_clone.load(Ordering::SeqCst) {
+                                    1
+                                } else {
+                                    0
+                                }
+                            }
                             Err(e) => {
-                                push_parent_event(
-                                    parent_id,
-                                    WorkerEvent::Error {
-                                        id: worker_id,
-                                        error: e.to_string(),
-                                    },
-                                );
+                                if !terminated_clone.load(Ordering::SeqCst) {
+                                    push_parent_event(
+                                        parent_id,
+                                        WorkerEvent::Error {
+                                            id: worker_id,
+                                            error: e.to_string(),
+                                        },
+                                    );
+                                }
                                 1
                             }
                         },
@@ -242,11 +252,53 @@ pub fn poll_worker_inbox() -> String {
     })
 }
 
-/// Signals a worker thread to terminate.
+/// Registers the active SpiderMonkey JSContext pointer for the current worker thread.
+pub fn register_worker_cx(raw_cx: *mut mozjs::jsapi::JSContext) {
+    let my_id = WORKER_CONTEXT.with(|c| {
+        let ctx = c.borrow();
+        if ctx.is_main_thread {
+            None
+        } else {
+            Some(ctx.thread_id)
+        }
+    });
+    if let Some(id) = my_id {
+        let mut handles = WORKER_HANDLES.lock().unwrap();
+        if let Some(handle) = handles.get_mut(&id) {
+            handle.cx_ptr = Some(raw_cx as usize);
+        }
+    }
+}
+
+/// Clears the active SpiderMonkey JSContext pointer for the current worker thread before drop.
+pub fn clear_worker_cx() {
+    let my_id = WORKER_CONTEXT.with(|c| {
+        let ctx = c.borrow();
+        if ctx.is_main_thread {
+            None
+        } else {
+            Some(ctx.thread_id)
+        }
+    });
+    if let Some(id) = my_id {
+        let mut handles = WORKER_HANDLES.lock().unwrap();
+        if let Some(handle) = handles.get_mut(&id) {
+            handle.cx_ptr = None;
+        }
+    }
+}
+
+/// Signals a worker thread to terminate (and interrupts any busy JS loop via SpiderMonkey interrupt).
 pub fn terminate_worker(worker_id: u64) -> bool {
     let handles = WORKER_HANDLES.lock().unwrap();
     if let Some(handle) = handles.get(&worker_id) {
         handle.terminated.store(true, Ordering::SeqCst);
+        if let Some(ptr_val) = handle.cx_ptr {
+            // SAFETY: `cx_ptr` is cleared under `WORKER_HANDLES` before `MozRuntime` drops.
+            unsafe {
+                mozjs::jsapi::JS_RequestInterruptCallback(ptr_val as *mut mozjs::jsapi::JSContext);
+            }
+        }
         true
     } else {
         false

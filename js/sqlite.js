@@ -1,16 +1,58 @@
-function normalizeParams(params) {
-  if (params.length === 1 && Array.isArray(params[0])) {
-    return params[0];
+function encodeSqliteValue(v) {
+  if (typeof v === 'bigint') {
+    return { __kod_sqlite_type: 'bigint', value: v.toString() };
   }
-  return params;
+  if (typeof Buffer !== 'undefined' && Buffer.isBuffer(v)) {
+    return { __kod_sqlite_type: 'blob', hex: v.toString('hex') };
+  }
+  if (v instanceof Uint8Array) {
+    return { __kod_sqlite_type: 'blob', hex: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('hex') };
+  }
+  if (ArrayBuffer.isView(v)) {
+    return { __kod_sqlite_type: 'blob', hex: Buffer.from(v.buffer, v.byteOffset, v.byteLength).toString('hex') };
+  }
+  if (v instanceof ArrayBuffer) {
+    return { __kod_sqlite_type: 'blob', hex: Buffer.from(v).toString('hex') };
+  }
+  return v;
 }
 
-function checkResult(raw) {
+function decodeSqliteValue(v, readBigInts) {
+  if (v && typeof v === 'object' && !Array.isArray(v)) {
+    if (v.__kod_sqlite_type === 'blob') {
+      const hexStr = typeof v.hex === 'string' ? v.hex : '';
+      const buf = Buffer.from(hexStr, 'hex');
+      return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+    }
+    if (v.__kod_sqlite_type === 'bigint') {
+      return BigInt(v.value);
+    }
+    const out = {};
+    for (const [k, val] of Object.entries(v)) {
+      out[k] = decodeSqliteValue(val, readBigInts);
+    }
+    return out;
+  }
+  if (Array.isArray(v)) {
+    return v.map((item) => decodeSqliteValue(item, readBigInts));
+  }
+  if (readBigInts && typeof v === 'number' && Number.isInteger(v)) {
+    return BigInt(v);
+  }
+  return v;
+}
+
+function normalizeParams(params) {
+  const list = params.length === 1 && Array.isArray(params[0]) ? params[0] : params;
+  return list.map(encodeSqliteValue);
+}
+
+function checkResult(raw, readBigInts = false) {
   const res = JSON.parse(raw);
   if (res && res.__error) {
     throw new Error(res.__error);
   }
-  return res;
+  return decodeSqliteValue(res, readBigInts);
 }
 
 class Statement {
@@ -18,6 +60,11 @@ class Statement {
     this._db = db;
     this._sql = String(sql);
     this._closed = false;
+    this._readBigInts = Boolean(db && db._readBigInts);
+  }
+
+  setReadBigInts(readBigInts) {
+    this._readBigInts = Boolean(readBigInts);
   }
 
   _ensureOpen() {
@@ -29,19 +76,19 @@ class Statement {
   run(...params) {
     this._ensureOpen();
     const p = JSON.stringify(normalizeParams(params));
-    return checkResult(__kod_sqlite_run(this._db._id, this._sql, p));
+    return checkResult(__kod_sqlite_run(this._db._id, this._sql, p), this._readBigInts);
   }
 
   get(...params) {
     this._ensureOpen();
     const p = JSON.stringify(normalizeParams(params));
-    return checkResult(__kod_sqlite_get(this._db._id, this._sql, p));
+    return checkResult(__kod_sqlite_get(this._db._id, this._sql, p), this._readBigInts);
   }
 
   all(...params) {
     this._ensureOpen();
     const p = JSON.stringify(normalizeParams(params));
-    return checkResult(__kod_sqlite_all(this._db._id, this._sql, p));
+    return checkResult(__kod_sqlite_all(this._db._id, this._sql, p), this._readBigInts);
   }
 
   finalize() {
@@ -54,11 +101,12 @@ class Statement {
 }
 
 class Database {
-  constructor(filename = ':memory:') {
+  constructor(filename = ':memory:', options = {}) {
     const res = checkResult(__kod_sqlite_open(String(filename)));
     this._id = res.id;
     this._closed = false;
     this.filename = String(filename);
+    this._readBigInts = Boolean(options && options.readBigInts);
   }
 
   _ensureOpen() {

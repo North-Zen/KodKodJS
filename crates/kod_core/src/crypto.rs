@@ -2,7 +2,10 @@
 
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes128Gcm, Aes256Gcm, Nonce};
-use cbc::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
+use cbc::cipher::{
+    block_padding::{NoPadding, Pkcs7},
+    BlockDecryptMut, BlockEncryptMut, KeyIvInit,
+};
 use hmac::{Hmac, Mac};
 use md5::Md5;
 use sha1::Sha1;
@@ -95,7 +98,10 @@ pub fn timing_safe_equal_hex(a_hex: &str, b_hex: &str) -> Result<bool, String> {
     let a = hex::decode(a_hex).map_err(|e| format!("Invalid hex a: {}", e))?;
     let b = hex::decode(b_hex).map_err(|e| format!("Invalid hex b: {}", e))?;
     if a.len() != b.len() {
-        return Ok(false);
+        return Err(
+            "ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH: Input buffers must have the same byte length"
+                .to_string(),
+        );
     }
     let mut diff: u8 = 0;
     for (x, y) in a.iter().zip(b.iter()) {
@@ -124,8 +130,24 @@ pub fn cipher_op(
     tag_hex: &str,
     is_encrypt: bool,
 ) -> String {
+    cipher_op_with_padding(
+        algo, key_hex, iv_hex, data_hex, aad_hex, tag_hex, is_encrypt, true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cipher_op_with_padding(
+    algo: &str,
+    key_hex: &str,
+    iv_hex: &str,
+    data_hex: &str,
+    aad_hex: &str,
+    tag_hex: &str,
+    is_encrypt: bool,
+    padded: bool,
+) -> String {
     let res = cipher_op_inner(
-        algo, key_hex, iv_hex, data_hex, aad_hex, tag_hex, is_encrypt,
+        algo, key_hex, iv_hex, data_hex, aad_hex, tag_hex, is_encrypt, padded,
     );
     let payload = match res {
         Ok((data, tag)) => CipherResult {
@@ -145,6 +167,7 @@ pub fn cipher_op(
         .unwrap_or_else(|_| r#"{"ok":false,"error":"Serialization error"}"#.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cipher_op_inner(
     algo: &str,
     key_hex: &str,
@@ -153,6 +176,7 @@ fn cipher_op_inner(
     aad_hex: &str,
     tag_hex: &str,
     is_encrypt: bool,
+    padded: bool,
 ) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
     let key = hex::decode(key_hex).map_err(|e| format!("Invalid key hex: {}", e))?;
     let iv = hex::decode(iv_hex).map_err(|e| format!("Invalid iv hex: {}", e))?;
@@ -279,19 +303,35 @@ fn cipher_op_inner(
             }
             if is_encrypt {
                 let enc = Aes256CbcEnc::new_from_slices(&key, &iv).map_err(|e| e.to_string())?;
-                let mut buf = vec![0u8; data.len() + 16];
-                buf[..data.len()].copy_from_slice(&data);
-                let ct = enc
-                    .encrypt_padded_mut::<Pkcs7>(&mut buf, data.len())
-                    .map_err(|e| format!("AES-256-CBC encrypt failed: {:?}", e))?;
-                Ok((ct.to_vec(), None))
+                if padded {
+                    let mut buf = vec![0u8; data.len() + 16];
+                    buf[..data.len()].copy_from_slice(&data);
+                    let ct = enc
+                        .encrypt_padded_mut::<Pkcs7>(&mut buf, data.len())
+                        .map_err(|e| format!("AES-256-CBC encrypt failed: {:?}", e))?;
+                    Ok((ct.to_vec(), None))
+                } else {
+                    let mut buf = data;
+                    let len = buf.len();
+                    let ct = enc
+                        .encrypt_padded_mut::<NoPadding>(&mut buf, len)
+                        .map_err(|e| format!("AES-256-CBC block encrypt failed: {:?}", e))?;
+                    Ok((ct.to_vec(), None))
+                }
             } else {
                 let dec = Aes256CbcDec::new_from_slices(&key, &iv).map_err(|e| e.to_string())?;
                 let mut buf = data;
-                let pt = dec
-                    .decrypt_padded_mut::<Pkcs7>(&mut buf)
-                    .map_err(|e| format!("AES-256-CBC decrypt failed: {:?}", e))?;
-                Ok((pt.to_vec(), None))
+                if padded {
+                    let pt = dec
+                        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+                        .map_err(|e| format!("AES-256-CBC decrypt failed: {:?}", e))?;
+                    Ok((pt.to_vec(), None))
+                } else {
+                    let pt = dec
+                        .decrypt_padded_mut::<NoPadding>(&mut buf)
+                        .map_err(|e| format!("AES-256-CBC block decrypt failed: {:?}", e))?;
+                    Ok((pt.to_vec(), None))
+                }
             }
         }
         "aes-128-cbc" => {
@@ -309,19 +349,35 @@ fn cipher_op_inner(
             }
             if is_encrypt {
                 let enc = Aes128CbcEnc::new_from_slices(&key, &iv).map_err(|e| e.to_string())?;
-                let mut buf = vec![0u8; data.len() + 16];
-                buf[..data.len()].copy_from_slice(&data);
-                let ct = enc
-                    .encrypt_padded_mut::<Pkcs7>(&mut buf, data.len())
-                    .map_err(|e| format!("AES-128-CBC encrypt failed: {:?}", e))?;
-                Ok((ct.to_vec(), None))
+                if padded {
+                    let mut buf = vec![0u8; data.len() + 16];
+                    buf[..data.len()].copy_from_slice(&data);
+                    let ct = enc
+                        .encrypt_padded_mut::<Pkcs7>(&mut buf, data.len())
+                        .map_err(|e| format!("AES-128-CBC encrypt failed: {:?}", e))?;
+                    Ok((ct.to_vec(), None))
+                } else {
+                    let mut buf = data;
+                    let len = buf.len();
+                    let ct = enc
+                        .encrypt_padded_mut::<NoPadding>(&mut buf, len)
+                        .map_err(|e| format!("AES-128-CBC block encrypt failed: {:?}", e))?;
+                    Ok((ct.to_vec(), None))
+                }
             } else {
                 let dec = Aes128CbcDec::new_from_slices(&key, &iv).map_err(|e| e.to_string())?;
                 let mut buf = data;
-                let pt = dec
-                    .decrypt_padded_mut::<Pkcs7>(&mut buf)
-                    .map_err(|e| format!("AES-128-CBC decrypt failed: {:?}", e))?;
-                Ok((pt.to_vec(), None))
+                if padded {
+                    let pt = dec
+                        .decrypt_padded_mut::<Pkcs7>(&mut buf)
+                        .map_err(|e| format!("AES-128-CBC decrypt failed: {:?}", e))?;
+                    Ok((pt.to_vec(), None))
+                } else {
+                    let pt = dec
+                        .decrypt_padded_mut::<NoPadding>(&mut buf)
+                        .map_err(|e| format!("AES-128-CBC block decrypt failed: {:?}", e))?;
+                    Ok((pt.to_vec(), None))
+                }
             }
         }
         other => Err(format!("Unsupported cipher algorithm: {}", other)),
@@ -357,7 +413,8 @@ mod tests {
     fn timing_safe_equal_checks_length_and_content() {
         assert!(timing_safe_equal_hex("aabb", "aabb").unwrap());
         assert!(!timing_safe_equal_hex("aabb", "aacc").unwrap());
-        assert!(!timing_safe_equal_hex("aabb", "aa").unwrap());
+        let err = timing_safe_equal_hex("aabb", "aa").unwrap_err();
+        assert!(err.contains("ERR_CRYPTO_TIMING_SAFE_EQUAL_LENGTH"));
     }
 
     #[test]
@@ -365,8 +422,17 @@ mod tests {
         let key_hex = "00".repeat(32);
         let iv_hex = "11".repeat(12);
         let pt_hex = hex::encode(b"KodKodJS secret payload");
-        let (ct, tag) = cipher_op_inner("aes-256-gcm", &key_hex, &iv_hex, &pt_hex, "", "", true)
-            .expect("encrypt should succeed");
+        let (ct, tag) = cipher_op_inner(
+            "aes-256-gcm",
+            &key_hex,
+            &iv_hex,
+            &pt_hex,
+            "",
+            "",
+            true,
+            true,
+        )
+        .expect("encrypt should succeed");
         let ct_hex = hex::encode(&ct);
         let tag_hex = hex::encode(tag.expect("gcm tag"));
         let (dec, _) = cipher_op_inner(
@@ -377,6 +443,7 @@ mod tests {
             "",
             &tag_hex,
             false,
+            true,
         )
         .expect("decrypt should succeed");
         assert_eq!(dec, b"KodKodJS secret payload");
