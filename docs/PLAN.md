@@ -160,7 +160,7 @@ Setiap task disertai test differential (Fase 4).
 
 ### Fase 7 — Arsitektur & Refactor
 
-- [ ] **7.1 Pecah `lib.rs` (3588 baris):** pisahkan per domain (`console`, `fs`, `timers`, `process`, `event_loop`, `globals`, dispatch net/tls). `execute_script` (~800 baris, `lib.rs:2742-3542`) dipecah; prelude JS dipindah ke file `js/` yang di-`include_str!`, bukan `format!` dengan 35 argumen posisional (`lib.rs:3409`). Refactor murni — tanpa perubahan perilaku, test Fase 3–4 harus tetap hijau.
+- [x] **7.1 Pecah `lib.rs` (3588 baris):** pisahkan per domain (`console`, `fs`, `timers`, `process`, `event_loop`, `globals`, dispatch net/tls). `execute_script` (~800 baris, `lib.rs:2742-3542`) dipecah; prelude JS dipindah ke file `js/` yang di-`include_str!`, bukan `format!` dengan 35 argumen posisional (`lib.rs:3409`). Refactor murni — tanpa perubahan perilaku, test Fase 3–4 harus tetap hijau.
 - [ ] **7.2 Pecah `napi.rs` (3105 baris)** per kelompok API (values, objects, functions, references/scopes, async, tsfn, buffers).
 - [ ] **7.3 Abstraksi listener/accept/shutdown bersama** untuk http/net/tls/ws (A11).
 - [ ] **7.4 State global per-isolate** — antrean event di `http.rs:72-73, 692`, `net.rs`, `tls.rs`, `child_process.rs`, `ws.rs` adalah static global yang dikuras oleh runtime mana pun yang poll duluan; worker (`worker.rs:119`) punya runtime sendiri → hasil I/O bisa nyasar *(unverified end-to-end)*. Jadikan state per-runtime. Tulis ADR di `docs/adr/` dulu.
