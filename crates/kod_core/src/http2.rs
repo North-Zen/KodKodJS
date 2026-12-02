@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::http::get_runtime;
@@ -91,7 +91,7 @@ static H2_SERVER_REQUESTS: crate::runtime_state::ScopedEventQueue<H2ServerReques
     crate::runtime_state::ScopedEventQueue::new();
 static PENDING_H2_RESPONSES: LazyLock<Mutex<HashMap<u64, oneshot::Sender<H2ResponsePayload>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static H2_SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, broadcast::Sender<()>>>> =
+static H2_SERVER_SHUTDOWNS: LazyLock<crate::net_common::ServerShutdownMap> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static H2_SERVER_OWNERS: LazyLock<Mutex<HashMap<u64, crate::runtime_state::RuntimeId>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));

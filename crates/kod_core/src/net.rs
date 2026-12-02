@@ -135,7 +135,7 @@ static NET_EVENTS_QUEUE: crate::runtime_state::ScopedEventQueue<NetEvent> =
     crate::runtime_state::ScopedEventQueue::new();
 static SOCKET_WRITERS: LazyLock<Mutex<HashMap<u64, SocketWriter>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static NET_SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, tokio::sync::broadcast::Sender<()>>>> =
+static NET_SERVER_SHUTDOWNS: LazyLock<crate::net_common::ServerShutdownMap> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NET_SERVER_OWNERS: LazyLock<Mutex<HashMap<u64, crate::runtime_state::RuntimeId>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));

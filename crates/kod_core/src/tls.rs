@@ -208,7 +208,7 @@ static TLS_EVENTS_QUEUE: crate::runtime_state::ScopedEventQueue<TlsEvent> =
     crate::runtime_state::ScopedEventQueue::new();
 static TLS_SOCKET_WRITERS: LazyLock<Mutex<HashMap<u64, crate::net::SocketWriter>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static TLS_SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, tokio::sync::broadcast::Sender<()>>>> =
+static TLS_SERVER_SHUTDOWNS: LazyLock<crate::net_common::ServerShutdownMap> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static TLS_SERVER_OWNERS: LazyLock<Mutex<HashMap<u64, crate::runtime_state::RuntimeId>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));

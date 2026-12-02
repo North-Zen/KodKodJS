@@ -53,7 +53,7 @@ static ACTIVE_WS_SERVERS: ScopedCounter = ScopedCounter::new();
 static WS_EVENTS_QUEUE: ScopedEventQueue<WsEvent> = ScopedEventQueue::new();
 static WS_WRITERS: LazyLock<Mutex<HashMap<u64, mpsc::Sender<WsOutgoing>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static WS_SERVER_SHUTDOWNS: LazyLock<Mutex<HashMap<u64, tokio::sync::broadcast::Sender<()>>>> =
+static WS_SERVER_SHUTDOWNS: LazyLock<crate::net_common::ServerShutdownMap> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static WS_SERVER_OWNERS: LazyLock<Mutex<HashMap<u64, RuntimeId>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));

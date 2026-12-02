@@ -4,9 +4,17 @@
 use socket2::{Domain, Protocol, Socket, Type};
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::broadcast;
+
+pub struct ServerShutdown {
+    tx: broadcast::Sender<()>,
+    closed: Arc<(Mutex<bool>, Condvar)>,
+}
+
+pub type ServerShutdownMap = Mutex<HashMap<u64, ServerShutdown>>;
 
 /// Parse a host and port into a `SocketAddr`, mapping empty/`localhost` to `127.0.0.1`.
 pub fn parse_bind_addr(host: &str, port: u16) -> Result<SocketAddr, String> {
@@ -76,25 +84,40 @@ pub struct BoundServer {
     pub std_listener: std::net::TcpListener,
     pub bound_addr: SocketAddr,
     pub shutdown_rx: broadcast::Receiver<()>,
+    pub closed: Arc<(Mutex<bool>, Condvar)>,
 }
 
-/// Bind a TCP server socket, record its shutdown sender under `server_id`, and return `BoundServer`.
+/// Bind a TCP server socket, record its shutdown handle under `server_id`, and return `BoundServer`.
 pub fn prepare_tcp_server(
     port: u16,
     host: &str,
     server_id: u64,
-    shutdowns: &Mutex<HashMap<u64, broadcast::Sender<()>>>,
+    shutdowns: &ServerShutdownMap,
 ) -> Result<BoundServer, String> {
     let socket_addr = parse_bind_addr(host, port)?;
     let std_listener = bind_reuseport_listener(socket_addr).map_err(|e| e.to_string())?;
     let bound_addr = std_listener.local_addr().map_err(|e| e.to_string())?;
     let (shutdown_tx, shutdown_rx) = broadcast::channel(1);
-    shutdowns.lock().unwrap().insert(server_id, shutdown_tx);
+    let closed = Arc::new((Mutex::new(false), Condvar::new()));
+    shutdowns.lock().unwrap().insert(
+        server_id,
+        ServerShutdown {
+            tx: shutdown_tx,
+            closed: Arc::clone(&closed),
+        },
+    );
     Ok(BoundServer {
         std_listener,
         bound_addr,
         shutdown_rx,
+        closed,
     })
+}
+
+fn mark_listener_closed(closed: &(Mutex<bool>, Condvar)) {
+    let (lock, cv) = closed;
+    *lock.lock().unwrap() = true;
+    cv.notify_all();
 }
 
 /// Spawn a shared async accept + shutdown loop on `rt`.
@@ -112,6 +135,7 @@ pub fn spawn_tcp_accept_loop<F, E>(
     let BoundServer {
         std_listener,
         mut shutdown_rx,
+        closed,
         ..
     } = bound;
     rt.spawn(async move {
@@ -120,6 +144,7 @@ pub fn spawn_tcp_accept_loop<F, E>(
             Err(e) => {
                 tracing::error!("Failed to convert {} std listener to tokio: {}", label, e);
                 on_exit();
+                mark_listener_closed(&closed);
                 return;
             }
         };
@@ -142,21 +167,25 @@ pub fn spawn_tcp_accept_loop<F, E>(
                 }
             }
         }
+        drop(listener);
         on_exit();
+        mark_listener_closed(&closed);
     });
 }
 
-/// Remove `server_id` from `shutdowns` and notify its accept loop to terminate.
-pub fn shutdown_server(
-    shutdowns: &Mutex<HashMap<u64, broadcast::Sender<()>>>,
-    server_id: u64,
-) -> bool {
-    if let Some(tx) = shutdowns.lock().unwrap().remove(&server_id) {
-        let _ = tx.send(());
-        true
-    } else {
-        false
+/// Remove `server_id` from `shutdowns`, notify its accept loop to terminate,
+/// and wait briefly until the listening socket has been dropped.
+pub fn shutdown_server(shutdowns: &ServerShutdownMap, server_id: u64) -> bool {
+    let Some(handle) = shutdowns.lock().unwrap().remove(&server_id) else {
+        return false;
+    };
+    let _ = handle.tx.send(());
+    if tokio::runtime::Handle::try_current().is_err() {
+        let (lock, cv) = &*handle.closed;
+        let guard = lock.lock().unwrap();
+        let _ = cv.wait_timeout_while(guard, Duration::from_millis(200), |&mut done| !done);
     }
+    true
 }
 
 #[cfg(test)]
@@ -168,7 +197,7 @@ mod tests {
     #[test]
     fn prepare_accept_and_shutdown_tcp_server() {
         let rt = crate::http::get_runtime();
-        let shutdowns: Mutex<HashMap<u64, broadcast::Sender<()>>> = Mutex::new(HashMap::new());
+        let shutdowns: ServerShutdownMap = Mutex::new(HashMap::new());
         let bound = prepare_tcp_server(0, "localhost", 42, &shutdowns).unwrap();
         let port = bound.bound_addr.port();
         assert_eq!(bound.bound_addr.ip().to_string(), "127.0.0.1");
@@ -198,9 +227,10 @@ mod tests {
         assert!(accepted.load(Ordering::SeqCst));
         assert!(shutdown_server(&shutdowns, 42));
         assert!(!shutdown_server(&shutdowns, 42));
-        rt.block_on(async {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        });
         assert!(exited.load(Ordering::SeqCst));
+        rt.block_on(async {
+            let err = TcpStream::connect(("127.0.0.1", port)).await.unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+        });
     }
 }
