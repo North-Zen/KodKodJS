@@ -203,7 +203,13 @@
       }
     }
 
-    if (typeof __kod_http_poll_requests === 'function' && globalThis.__kod_active_http_servers.size > 0) {
+    const hasActiveHttpReqs = Boolean(
+      globalThis.__kod_active_http_requests && globalThis.__kod_active_http_requests.size > 0
+    );
+    if (
+      typeof __kod_http_poll_requests === 'function' &&
+      (globalThis.__kod_active_http_servers.size > 0 || hasActiveHttpReqs)
+    ) {
       const raw = __kod_http_poll_requests();
       if (raw && raw !== '[]') {
         try {
@@ -599,6 +605,9 @@
 
   function __kod_has_async_work() {
     const hasServers = globalThis.__kod_active_http_servers.size > 0;
+    const hasActiveHttpReqs = Boolean(
+      globalThis.__kod_active_http_requests && globalThis.__kod_active_http_requests.size > 0
+    );
     const hasClients = globalThis.__pending_client_requests && globalThis.__pending_client_requests.size > 0;
     const hasH2Servers = globalThis.__active_h2_servers && globalThis.__active_h2_servers.size > 0;
     const hasH2Sessions = globalThis.__active_h2_sessions && globalThis.__active_h2_sessions.size > 0;
@@ -650,6 +659,7 @@
       (typeof __kod_dns_has_pending === 'function' && __kod_dns_has_pending());
     return (
       hasServers ||
+      hasActiveHttpReqs ||
       hasClients ||
       hasH2Servers ||
       hasH2Sessions ||

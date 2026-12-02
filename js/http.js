@@ -44,6 +44,16 @@ function validateRequestTarget(target) {
   return s;
 }
 
+function releaseActiveHttpRequest(reqId) {
+  if (!globalThis.__kod_active_http_requests || reqId === undefined) return;
+  const entry = globalThis.__kod_active_http_requests.get(reqId);
+  if (!entry) return;
+  globalThis.__kod_active_http_requests.delete(reqId);
+  if (entry.server && typeof entry.server._onRequestFinished === 'function') {
+    entry.server._onRequestFinished();
+  }
+}
+
 function createSocket(data = {}) {
   const socket = new EventEmitter();
   socket.readable = true;
@@ -78,9 +88,7 @@ function createSocket(data = {}) {
     if (socket._reqId !== undefined && typeof __kod_http_destroy === 'function') {
       __kod_http_destroy(socket._reqId);
     }
-    if (globalThis.__kod_active_http_requests && socket._reqId !== undefined) {
-      globalThis.__kod_active_http_requests.delete(socket._reqId);
-    }
+    releaseActiveHttpRequest(socket._reqId);
     if (err) {
       socket.emit('error', err);
     }
@@ -317,11 +325,8 @@ class ServerResponse extends EventEmitter {
     if (this.socket && typeof this.socket._clearTimer === 'function') {
       this.socket._clearTimer();
     }
-    if (globalThis.__kod_active_http_requests) {
-      globalThis.__kod_active_http_requests.delete(this.reqId);
-    }
-
-    if (typeof __kod_http_respond === 'function' && (!this.socket || !this.socket.destroyed)) {
+    const canRespond = typeof __kod_http_respond === 'function' && (!this.socket || !this.socket.destroyed);
+    if (canRespond) {
       __kod_http_respond(
         this.reqId,
         this.statusCode,
@@ -329,6 +334,7 @@ class ServerResponse extends EventEmitter {
         finalBody
       );
     }
+    releaseActiveHttpRequest(this.reqId);
 
     if (typeof callback === 'function') {
       callback();
@@ -346,6 +352,9 @@ class Server extends EventEmitter {
     }
     this.serverId = null;
     this.listening = false;
+    this._closing = false;
+    this._activeRequests = 0;
+    this._closeCallbacks = [];
   }
 
   listen(port, host = '0.0.0.0', callback) {
@@ -363,6 +372,8 @@ class Server extends EventEmitter {
 
     this.serverId = serverId;
     this.listening = true;
+    this._closing = false;
+    this._closeCallbacks = [];
     this._address = typeof __kod_http_address === 'function'
       ? JSON.parse(__kod_http_address(serverId) || 'null')
       : { address: host, family: 'IPv4', port: p };
@@ -410,7 +421,7 @@ class Server extends EventEmitter {
         entry.req.push(null);
       }
     } else if (ev.type === 'aborted') {
-      globalThis.__kod_active_http_requests.delete(ev.id);
+      releaseActiveHttpRequest(ev.id);
       if (entry) {
         entry.req.aborted = true;
         entry.socket._clearTimer();
@@ -450,6 +461,7 @@ class Server extends EventEmitter {
     if (!globalThis.__kod_active_http_requests) {
       globalThis.__kod_active_http_requests = new Map();
     }
+    this._activeRequests += 1;
     globalThis.__kod_active_http_requests.set(data.id, {
       server: this,
       req,
@@ -468,22 +480,60 @@ class Server extends EventEmitter {
     }
   }
 
+  _onRequestFinished() {
+    if (this._activeRequests > 0) {
+      this._activeRequests -= 1;
+    }
+    this._maybeFinishClose();
+  }
+
+  _maybeFinishClose() {
+    if (!this._closing || this._activeRequests > 0) {
+      return;
+    }
+    this._closing = false;
+    const callbacks = this._closeCallbacks.splice(0);
+    setTimeout(() => {
+      this.emit('close');
+      for (const cb of callbacks) {
+        cb();
+      }
+    }, 0);
+  }
+
   close(callback) {
-    if (this.listening && this.serverId !== null) {
+    if (!this.listening && !this._closing) {
+      setTimeout(() => {
+        const err = new Error('Server is not running.');
+        err.code = 'ERR_SERVER_NOT_RUNNING';
+        this.emit('close');
+        if (typeof callback === 'function') {
+          callback(err);
+        }
+      }, 0);
+      return this;
+    }
+
+    if (typeof callback === 'function') {
+      this._closeCallbacks.push(callback);
+    }
+
+    if (this._closing) {
+      return this;
+    }
+
+    if (this.serverId !== null) {
       if (typeof __kod_http_close === 'function') {
         __kod_http_close(this.serverId);
       }
       if (typeof globalThis.__kod_unregister_http_server === 'function') {
         globalThis.__kod_unregister_http_server(this.serverId);
       }
-      this.listening = false;
-      this.serverId = null;
-
-      if (typeof callback === 'function') {
-        setTimeout(callback, 0);
-      }
-      this.emit('close');
     }
+    this.listening = false;
+    this.serverId = null;
+    this._closing = true;
+    this._maybeFinishClose();
     return this;
   }
 }
