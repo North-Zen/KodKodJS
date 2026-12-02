@@ -20,7 +20,7 @@
 
 KodKodJS (`kod`) is a runtime for JavaScript and TypeScript services, designed around one priority: **a small, predictable memory footprint**, so that many services can share a host or run in tightly limited containers.
 
-- **Lean by design:** memory footprint is the primary design target. Early, unaudited measurements put an idle HTTP server in the low tens of megabytes; a reproducible benchmark is still pending.
+- **Lean by design:** memory footprint is the primary design target. See [benchmarks/README.md](benchmarks/README.md) for reproducible startup, S1, S2 container, and HTTP keep-alive measurements.
 - **Memory-safe host:** networking, TLS (`rustls`), and cryptography (RustCrypto) build on Rust implementations; `unsafe` code is concentrated at the engine and native-addon boundary.
 - **Independent engine:** runs on SpiderMonkey, a mature, standards-focused engine that rarely appears in server-side runtimes.
 - **Container-aware:** reads cgroup v1/v2 limits and can shed load with HTTP 503 when the event loop falls behind. The detected memory limit is applied to the JavaScript GC heap.
@@ -169,33 +169,34 @@ kod add <package>
 
 ## Runtime Capabilities & Status
 
-> **Status notice:** KodKodJS is **experimental / pre-1.0**. Do not treat it as drop-in Node.js or Bun parity yet. Windows support is **experimental**.
+> **Status notice:** KodKodJS is **pre-1.0 (`v0.2.x`)**. Core HTTP/runtime modules verified against Node.js in `tests/compat/` are marked `stable`; do not assume drop-in parity for modules still marked `partial` or `experimental`. Windows support is **experimental**.
 
-- **Module & Language Support (`partial`)**: CommonJS (`require`, `node_modules`, `exports`), ES Modules (`.mjs`, `"type": "module"`, `import.meta.url`, dynamic `import()`, top-level `await`), and TypeScript/JSX transpilation (`.ts`, `.tsx`, `.mts`, `.cts` via `oxc`).
-- **Node.js & Native Addons (`partial` / `experimental`)**: Subset of `node:*` modules (`fs`, `path`, `events`, `buffer`, `http`, `https`, `tls`, `net`, `dgram`, `http2`, `dns`, `crypto`, `zlib`, `stream`, `url`, `child_process`, `worker_threads`, `cluster`, `async_hooks`/`AsyncLocalStorage`, `vm`, `readline`, `perf_hooks`) plus experimental N-API `.node` addon loading (`process.dlopen`).
-- **Web / WinterTC & Built-in Tooling (`partial` / `experimental`)**: `fetch`, `WebSocket`, `AbortController`, `Headers`/`Request`/`Response`, `FormData`, `Blob`/`File`, WHATWG Streams, `crypto.subtle` (subset), `bun:sqlite`/`node:sqlite`, `kod test`, `kod build`, and `kod install` / `kod add`.
-- **Concurrency (experimental)**: `SO_REUSEPORT` multi-worker clustering (`--workers [N|auto]`), cgroup v1/v2 memory limit enforcement (`JSGC_MAX_BYTES`), CPU/cgroup-aware Tokio worker sizing, and HTTP/1 event-loop scheduling-lag load shedding (HTTP 503 with hysteresis).
+- **Module & Language Support (`stable` core / `partial` edge cases)**: CommonJS (`require`, `node_modules`, `exports`), ES Modules (`.mjs`, `"type": "module"`, `import.meta.url`, dynamic `import()`, top-level `await`), TypeScript/JSX transpilation (`.ts`, `.tsx`, `.mts`, `.cts` via `oxc`), and process lifecycle (`process.on('SIGINT'/'SIGTERM')`, `process.kill()`, clean `process.exit()`).
+- **Node.js & Native Addons**: Tested `node:*` built-ins (`events`, `path`, `fs`, `buffer`, `http`, `net`, `dns`, `zlib`, `stream`, `url`, `assert`, `child_process`, `worker_threads`, timers) plus partial/experimental modules (`https`, `tls`, `http2`, `dgram`, `crypto`, `sqlite`, `cluster`, `async_hooks`/`AsyncLocalStorage`, `vm`, `readline`, `perf_hooks`) and N-API `.node` addon loading (`process.dlopen`).
+- **Web / WinterTC & Built-in Tooling**: `fetch`, `AbortController`, `Headers`/`Request`/`Response`, `FormData`, `Blob`/`File`, WHATWG Streams, `WebSocket`, `crypto.subtle` (subset), `bun:sqlite`/`node:sqlite`, `kod test`, `kod build`, and `kod install` / `kod add`.
+- **Concurrency (`experimental`)**: `SO_REUSEPORT` multi-worker clustering (`--workers [N|auto]`) with concurrent crash fail-fast & graceful `SIGTERM` forwarding, cgroup v1/v2 memory limit enforcement (`JSGC_MAX_BYTES`), CPU/cgroup-aware Tokio worker sizing, and HTTP/1 event-loop scheduling-lag load shedding (HTTP 503 with hysteresis).
 
 ### Module Status
 
-Status legend: `stable` = backed by passing differential tests against Node.js; `partial` = works for common cases with known gaps; `experimental` = may be unsafe or incomplete; `stub` = not reliable. **No module is `stable` yet**, because the differential test harness does not exist yet.
+Status legend: `stable` = backed by passing differential tests against Node.js (`tests/compat/`); `partial` = works for common cases with known gaps or unit/integration tests only; `experimental` = may be incomplete on edge cases; `stub` = not reliable.
 
-| Area | Status | Known Gaps |
+| Area | Status | Verification & Known Gaps |
 | :--- | :--- | :--- |
-| JS / ESM / CJS / TS execution | `partial` | Error propagation, uncaught exceptions, and exit codes are incomplete; differential tests pending |
-| `node:events`, `node:path` (POSIX) | `partial` | Listener exception handling; `path.win32` is a stub |
-| `node:fs` | `partial` | Async methods wrap sync calls; missing several fd/stream APIs; Windows path handling |
-| `node:buffer` | `partial` | Missing several typed read/write methods and encodings (`utf16le`, `base64url`) |
-| `node:stream` | `partial` | Byte-based `highWaterMark` backpressure not yet enforced |
-| `node:http` / `node:https` | `partial` | Hardening in progress (bounds, header validation, streaming bodies, real `remoteAddress`) |
-| `node:http2` | `experimental` | Missing per-stream buffer bounds and full flow control |
-| `node:crypto` / WebCrypto | `partial` | Missing `sign`/`verify` asymmetric keys, `generateKeyPair`, `scrypt`, `ECDH` |
-| `node:child_process` | `partial` | `spawnSync` concurrency/bounds and Windows `.cmd`/`.bat` handling need fixes |
-| `node:assert` | `stub` | `deepStrictEqual` currently uses `JSON.stringify` (unreliable for Map/Set/NaN/prototypes) |
-| N-API (`process.dlopen`) | `partial` | Core N-API v8 surface (90 functions) hardened with GC finalizers, weak refs, out-of-line views, per-TSFN queues, and bounded async pool; 56 Node v24 functions not yet implemented (see [Node-API Coverage](#node-api-n-api-coverage)) |
-| Package manager (`kod install` / `add`) | `experimental` | Integrity verification (`shasum`/`sha512`) and conflict resolution incomplete |
-| Auto-tuner (`kod_tuner`) | `experimental` | cgroup/config heap limit (`JSGC_MAX_BYTES`), CPU/cgroup Tokio worker sizing, scheduling-delay telemetry (`--stats`), and load shedding with hysteresis |
-| Windows support | `experimental` | Path handling, `.cmd` spawning, and socket options need hardening |
+| JS / CJS / TS / CLI lifecycle | `stable` | Verified in `tests/compat/loader/`, `tests/compat/process/signals.js`, and `cli_exit_codes.rs`; complex ESM cycle edge cases ongoing |
+| `node:events`, `node:path`, `node:url`, `node:assert`, `stdio` | `stable` | Backed by `tests/compat/` (`events`, `path/basic`, `path/win32`, `url`, `assert`, `stdio`) |
+| `node:fs` / `node:fs/promises` | `stable` | Backed by `tests/compat/fs/basic.js` (POSIX ops, async threadpool, binary streams); Windows path edge cases `experimental` |
+| `node:buffer`, `node:stream`, `node:zlib` | `stable` | Backed by `tests/compat/buffer/`, `tests/compat/stream/`, `tests/compat/zlib/` |
+| Timers (`setTimeout`/`setInterval`/`setImmediate`/`.unref()`) | `stable` | Backed by `tests/compat/timers/basic.js` and `timers/promises` |
+| `node:http` & `fetch` / `AbortController` | `stable` | Backed by `tests/compat/http/` (`basic`, `close_drain`, `keepalive`) and `tests/compat/fetch/basic.js`; streaming `fetch` response bodies still `partial` |
+| `node:net` & `node:dns` | `stable` | Backed by `tests/compat/net/basic.js`; half-open socket (`allowHalfOpen`) & DNS SRV/TXT still `partial` |
+| `node:child_process`, `worker_threads` | `stable` | Backed by `tests/compat/child_process/basic.js` and `tests/compat/misc/task_6_10.js`; Windows `.cmd`/`.bat` needs native Windows verification |
+| `node:crypto` / WebCrypto | `partial` | `tests/compat/crypto/hash_hmac.js` passes; missing `sign`/`verify` asymmetric keys, `generateKeyPair`, `scrypt`, `ECDH` |
+| `node:https` / `node:tls` | `partial` | Tested in `integration_scripts` & Rust unit tests; differential `tests/compat/` pending |
+| `node:http2`, `node:sqlite`, `vm`, `cluster`, `perf_hooks`, `readline` | `experimental` | Tested by Rust unit & `tests/integration/` suites, not yet in differential `tests/compat/` |
+| N-API (`process.dlopen`) | `partial` | Core N-API v8 C surface (`tests/napi/test_napi.js`) hardened & passing; real `napi-rs` addon test & 56 remaining Node v24 functions pending |
+| Package manager (`kod install` / `add`) | `experimental` | Sha512/shasum integrity verified in Rust unit tests; registry/lockfile edge cases ongoing |
+| Auto-tuner (`kod_tuner`) | `experimental` | cgroup/config heap limit (`JSGC_MAX_BYTES`), 4 MiB GC malloc threshold, CPU/cgroup Tokio sizing, lag shedding with hysteresis |
+| Windows support | `experimental` | Release binary builds & Win32 path/socket guards present; full native Windows CI/compat run pending |
 
 ### Node-API (N-API) Coverage
 
