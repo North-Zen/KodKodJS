@@ -12,7 +12,7 @@ use mozjs::jsapi::{self, JS_CallArgsFromVp};
 use mozjs::jsval::UndefinedValue;
 use mozjs::jsval::{BooleanValue, DoubleValue, Int32Value, JSVal, NullValue};
 
-use super::{set_string_rval, NativeBinding};
+use super::{get_string_arg, set_string_rval, NativeBinding};
 
 static START_TIME: OnceLock<Instant> = OnceLock::new();
 
@@ -39,6 +39,11 @@ pub(super) fn native_bindings() -> Vec<NativeBinding> {
         ("__kod_pid", native_pid, 0),
         ("__kod_read_line", native_read_line, 0),
         ("__kod_exit", native_exit, 1),
+        ("__kod_exec_path", native_exec_path, 0),
+        ("__kod_signal_subscribe", native_signal_subscribe, 1),
+        ("__kod_signal_unsubscribe", native_signal_unsubscribe, 1),
+        ("__kod_signal_poll", native_signal_poll, 0),
+        ("__kod_process_kill", native_process_kill, 2),
         ("__kod_get_env", native_get_env, 0),
         ("__kod_get_argv", native_get_argv, 0),
         ("__kod_platform", native_platform, 0),
@@ -112,6 +117,88 @@ unsafe extern "C" fn native_exit(
         0
     };
     std::process::exit(code);
+}
+
+unsafe extern "C" fn native_exec_path(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let exe = std::env::current_exe()
+        .map(|p| p.display().to_string())
+        .unwrap_or_default();
+    set_string_rval(cx, vp, &exe);
+    true
+}
+
+unsafe extern "C" fn native_signal_subscribe(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let signal_name = get_string_arg(cx, &args, 0);
+    let ok = crate::signals::subscribe(&signal_name);
+    args.rval().set(BooleanValue(ok));
+    true
+}
+
+unsafe extern "C" fn native_signal_unsubscribe(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let signal_name = get_string_arg(cx, &args, 0);
+    crate::signals::unsubscribe(&signal_name);
+    args.rval().set(BooleanValue(true));
+    true
+}
+
+unsafe extern "C" fn native_signal_poll(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let json = crate::signals::poll_signals();
+    set_string_rval(cx, vp, &json);
+    true
+}
+
+unsafe extern "C" fn native_process_kill(
+    cx: *mut jsapi::JSContext,
+    argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    let args = JS_CallArgsFromVp(argc, vp);
+    let pid = if args.argc_ >= 1 {
+        let arg = *args.argv_.add(0);
+        if arg.is_int32() {
+            arg.to_int32()
+        } else if arg.is_double() {
+            arg.to_double() as i32
+        } else {
+            0
+        }
+    } else {
+        0
+    };
+    let signal_str = if args.argc_ >= 2 {
+        get_string_arg(cx, &args, 1)
+    } else {
+        "SIGTERM".to_string()
+    };
+    let payload = match crate::signals::kill_process(pid, &signal_str) {
+        Ok(()) => serde_json::json!({ "ok": true }).to_string(),
+        Err((code, message)) => serde_json::json!({
+            "ok": false,
+            "code": code,
+            "message": message,
+        })
+        .to_string(),
+    };
+    set_string_rval(cx, vp, &payload);
+    true
 }
 
 unsafe extern "C" fn native_get_env(

@@ -159,6 +159,24 @@
       }
     }
 
+    if (
+      globalThis.process &&
+      globalThis.process._kodSignalCount > 0 &&
+      typeof __kod_signal_poll === 'function'
+    ) {
+      const rawSig = __kod_signal_poll();
+      if (rawSig && rawSig !== '[]') {
+        const sigEvents = JSON.parse(rawSig);
+        for (const sig of sigEvents) {
+          try {
+            globalThis.process.emit(sig.name, sig.name, sig.code);
+          } catch (err) {
+            dispatchUncaught(err);
+          }
+        }
+      }
+    }
+
     if (typeof __kod_napi_poll_async_work === 'function') {
       try {
         __kod_napi_poll_async_work();

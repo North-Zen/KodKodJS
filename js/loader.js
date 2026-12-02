@@ -30,9 +30,47 @@
   global.process = {
     argv: argvArr,
     env: envObj,
+    execPath: typeof __kod_exec_path === 'function' ? __kod_exec_path() : (argvArr[0] || ''),
     cwd: () => __kod_cwd(),
     pid: typeof __kod_pid === 'function' ? __kod_pid() : 0,
     exit: (code = 0) => __kod_exit(Number(code) || 0),
+    kill: function(pid, signal) {
+      if (typeof pid !== 'number' || Number.isNaN(pid) || !Number.isFinite(pid)) {
+        const err = new TypeError(
+          `The "pid" argument must be of type number. Received type ${typeof pid} (${JSON.stringify(pid)})`
+        );
+        err.code = 'ERR_INVALID_ARG_TYPE';
+        throw err;
+      }
+      let sigArg;
+      if (signal === undefined) {
+        sigArg = 'SIGTERM';
+      } else if (typeof signal === 'number') {
+        sigArg = String(Math.trunc(signal));
+      } else if (typeof signal === 'string') {
+        sigArg = signal;
+      } else {
+        const err = new TypeError('The "signal" argument must be of type string or number');
+        err.code = 'ERR_INVALID_ARG_TYPE';
+        throw err;
+      }
+      const raw = typeof __kod_process_kill === 'function' ? __kod_process_kill(Math.trunc(pid), sigArg) : null;
+      if (raw) {
+        const res = JSON.parse(raw);
+        if (!res.ok) {
+          if (res.code === 'ERR_UNKNOWN_SIGNAL') {
+            const err = new TypeError(res.message || `Unknown signal: ${sigArg}`);
+            err.code = 'ERR_UNKNOWN_SIGNAL';
+            throw err;
+          }
+          const err = new Error(res.message || `kill ${res.code || 'ERROR'}`);
+          err.code = res.code || 'EINVAL';
+          err.syscall = 'kill';
+          throw err;
+        }
+      }
+      return true;
+    },
     platform: typeof __kod_platform === 'function' ? __kod_platform() : 'linux',
     arch: typeof __kod_arch === 'function' ? __kod_arch() : 'x64',
     version: 'v' + kodVersion,
@@ -834,6 +872,71 @@
     if (eventsMod) {
       Object.setPrototypeOf(global.process, eventsMod.prototype);
       global.process._events = Object.create(null);
+
+      const SIGNAL_EVENTS = new Set([
+        'SIGHUP',
+        'SIGINT',
+        'SIGQUIT',
+        'SIGTERM',
+        'SIGUSR1',
+        'SIGUSR2',
+      ]);
+      const activeSignals = new Set();
+      global.process._kodSignalCount = 0;
+
+      const syncSignalAdd = (event) => {
+        if (
+          typeof event === 'string' &&
+          SIGNAL_EVENTS.has(event) &&
+          !activeSignals.has(event) &&
+          typeof __kod_signal_subscribe === 'function' &&
+          __kod_signal_subscribe(event)
+        ) {
+          activeSignals.add(event);
+          global.process._kodSignalCount = activeSignals.size;
+        }
+      };
+
+      const syncSignalRemove = (event) => {
+        if (
+          typeof event === 'string' &&
+          activeSignals.has(event) &&
+          global.process.listenerCount(event) === 0
+        ) {
+          activeSignals.delete(event);
+          global.process._kodSignalCount = activeSignals.size;
+          if (typeof __kod_signal_unsubscribe === 'function') {
+            __kod_signal_unsubscribe(event);
+          }
+        }
+      };
+
+      const origAdd = eventsMod.prototype._addListener;
+      const origOff = eventsMod.prototype.off;
+      const origRemoveAll = eventsMod.prototype.removeAllListeners;
+
+      global.process._addListener = function(event, listener, prepend) {
+        const res = origAdd.call(this, event, listener, prepend);
+        syncSignalAdd(event);
+        return res;
+      };
+      global.process.off = function(event, listener) {
+        const res = origOff.call(this, event, listener);
+        syncSignalRemove(event);
+        return res;
+      };
+      global.process.removeListener = global.process.off;
+      global.process.removeAllListeners = function(event) {
+        const res = origRemoveAll.call(this, event);
+        if (event !== undefined) {
+          syncSignalRemove(event);
+        } else {
+          for (const sig of [...activeSignals]) {
+            syncSignalRemove(sig);
+          }
+        }
+        return res;
+      };
     }
   }
   if (typeof __kod_builtin_fs === 'string') {

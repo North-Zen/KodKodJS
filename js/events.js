@@ -106,10 +106,30 @@ class EventEmitter {
 
   removeAllListeners(event) {
     if (!this._events) return this;
-    if (event) {
-      delete this._events[event];
-    } else {
+    if (!this._events['removeListener']) {
+      if (event) {
+        delete this._events[event];
+      } else {
+        this._events = Object.create(null);
+      }
+      return this;
+    }
+    if (!event) {
+      for (const key of Object.keys(this._events)) {
+        if (key === 'removeListener') continue;
+        this.removeAllListeners(key);
+      }
+      this.removeAllListeners('removeListener');
       this._events = Object.create(null);
+      return this;
+    }
+    const listeners = this._events[event];
+    if (listeners) {
+      const list = [...listeners];
+      for (let i = list.length - 1; i >= 0; i--) {
+        this.off(event, list[i]);
+      }
+      delete this._events[event];
     }
     return this;
   }

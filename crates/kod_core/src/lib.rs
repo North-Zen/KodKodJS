@@ -51,6 +51,7 @@ pub(crate) mod net_common;
 pub mod pkg;
 pub mod resolver;
 pub(crate) mod runtime_state;
+pub mod signals;
 #[cfg(feature = "sqlite")]
 pub mod sqlite;
 pub mod tls;
@@ -416,6 +417,7 @@ impl Drop for Runtime {
         dgram::cleanup_runtime(self.runtime_id);
         dns::cleanup_runtime(self.runtime_id);
         worker::cleanup_runtime(self.runtime_id);
+        signals::cleanup_runtime(self.runtime_id);
         unsafe {
             ManuallyDrop::drop(&mut self.moz_runtime);
             if !self.job_queue.is_null() {
