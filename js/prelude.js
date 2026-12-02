@@ -525,6 +525,19 @@
     return Math.max(0, cappedDelay);
   };
 
+  // Signed delay (ms) until earliest user timer deadline, or NaN if no timers are armed.
+  // Negative values mean a timer is already overdue (scheduling lag).
+  globalThis.__kod_next_timer_offset_ms = () => {
+    if (__active_timers.size === 0) return NaN;
+    const now = __kod_now();
+    let minDelay = Infinity;
+    for (const timer of __active_timers.values()) {
+      const d = timer.targetTime - now;
+      if (d < minDelay) minDelay = d;
+    }
+    return minDelay;
+  };
+
   function __kod_has_async_work() {
     const hasServers = globalThis.__kod_active_http_servers.size > 0;
     const hasClients = globalThis.__pending_client_requests && globalThis.__pending_client_requests.size > 0;

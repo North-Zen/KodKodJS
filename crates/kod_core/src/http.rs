@@ -3,11 +3,10 @@
 //! Provides Tokio-based async TCP listening, HTTP/1.1 request/response parsing,
 //! response dispatching for `node:http`, and outbound client HTTP requests (`fetch`).
 
-use kod_tuner::{ConcurrencySupervisor, HeapGovernor, LoadShedder};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::oneshot;
@@ -80,24 +79,6 @@ static CLIENT_RESPONSES: crate::runtime_state::ScopedEventQueue<HttpClientRespon
     crate::runtime_state::ScopedEventQueue::new();
 static ACTIVE_CLIENT_REQUESTS: crate::runtime_state::ScopedCounter =
     crate::runtime_state::ScopedCounter::new();
-static TUNER_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-
-pub fn set_tuner_enabled(enabled: bool) {
-    TUNER_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
-}
-
-pub fn is_tuner_enabled() -> bool {
-    TUNER_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
-}
-
-pub static SUPERVISOR: LazyLock<ConcurrencySupervisor> = LazyLock::new(|| {
-    let gov = HeapGovernor::detect();
-    ConcurrencySupervisor::new(gov.recommended_max_old_space())
-});
-
-pub static LOAD_SHEDDER: LazyLock<LoadShedder> = LazyLock::new(|| {
-    LoadShedder::new(Duration::from_millis(200)) // 200ms lag threshold for load shedding
-});
 
 static TOKIO_RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 
@@ -204,11 +185,11 @@ fn configured_max_body_bytes() -> usize {
         .unwrap_or(DEFAULT_MAX_BODY_BYTES)
 }
 
-struct RequestGuard;
+struct RequestGuard(Arc<crate::runtime_state::RuntimeTuner>);
 
 impl Drop for RequestGuard {
     fn drop(&mut self) {
-        SUPERVISOR.record_request_end();
+        self.0.supervisor.record_request_end();
     }
 }
 
@@ -305,14 +286,18 @@ async fn handle_connection_with_limits<S: AsyncReadExt + AsyncWriteExt + Unpin>(
     max_body_bytes: usize,
     header_timeout: Duration,
 ) {
-    SUPERVISOR.record_request_start();
-    let _guard = RequestGuard;
+    let tuner = crate::runtime_state::runtime_tuner(runtime_id);
+    tuner.supervisor.record_request_start();
+    let _guard = RequestGuard(Arc::clone(&tuner));
 
-    // Check load shedder against current moving average lag when auto-tuner is enabled
-    if is_tuner_enabled() {
-        let metrics = SUPERVISOR.metrics();
-        if LOAD_SHEDDER.should_shed(Duration::from_secs_f64(metrics.event_loop_lag_ms / 1000.0)) {
-            SUPERVISOR.record_request_shed();
+    // Check load shedder against this runtime's moving-average lag when auto-tuner is enabled
+    if tuner.enabled {
+        let metrics = tuner.supervisor.metrics();
+        if tuner
+            .load_shedder
+            .should_shed(Duration::from_secs_f64(metrics.event_loop_lag_ms / 1000.0))
+        {
+            tuner.supervisor.record_request_shed();
             let body = "Service Overloaded (KodKodJS Load Shedding)\n";
             let wire = format!(
                 "HTTP/1.1 503 Service Unavailable\r\nContent-Type: text/plain\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",

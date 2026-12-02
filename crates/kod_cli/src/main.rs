@@ -659,7 +659,7 @@ fn main() -> anyhow::Result<()> {
         tracing::debug!("Execution finished with result: {:?}", result);
 
         if args.stats {
-            let metrics = kod_core::http::SUPERVISOR.metrics();
+            let metrics = runtime.tuner_metrics();
             println!("\n==================================================");
             println!("  KodKodJS Auto-Tuning Concurrency Telemetry");
             println!("==================================================");

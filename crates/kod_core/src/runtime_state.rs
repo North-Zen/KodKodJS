@@ -4,48 +4,115 @@ use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use kod_tuner::{ConcurrencySupervisor, HeapGovernor, LoadShedder};
 
 pub type RuntimeId = u64;
+
+const DEFAULT_LOAD_SHED_THRESHOLD: Duration = Duration::from_millis(200);
 
 static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_AMBIENT_ID: AtomicU64 = AtomicU64::new(1u64 << 62);
 static REACTOR_WAKEUPS: Mutex<Option<HashMap<RuntimeId, Arc<ReactorWakeup>>>> = Mutex::new(None);
+static RUNTIME_TUNERS: Mutex<Option<HashMap<RuntimeId, Arc<RuntimeTuner>>>> = Mutex::new(None);
+
+/// Per-runtime auto-tuner state isolated per `RuntimeId` so workers and concurrent
+/// runtimes never pollute each other's metrics or load-shedding decisions.
+pub struct RuntimeTuner {
+    pub enabled: bool,
+    pub supervisor: ConcurrencySupervisor,
+    pub load_shedder: LoadShedder,
+}
+
+impl RuntimeTuner {
+    pub fn new(enabled: bool, heap_limit_bytes: usize) -> Self {
+        Self {
+            enabled,
+            supervisor: ConcurrencySupervisor::new(heap_limit_bytes),
+            load_shedder: LoadShedder::new(DEFAULT_LOAD_SHED_THRESHOLD),
+        }
+    }
+}
+
+pub fn register_runtime_tuner(runtime_id: RuntimeId, enabled: bool, heap_limit_bytes: usize) {
+    let mut guard = RUNTIME_TUNERS.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert(
+        runtime_id,
+        Arc::new(RuntimeTuner::new(enabled, heap_limit_bytes)),
+    );
+}
+
+pub fn runtime_tuner(runtime_id: RuntimeId) -> Arc<RuntimeTuner> {
+    let mut guard = RUNTIME_TUNERS.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    Arc::clone(map.entry(runtime_id).or_insert_with(|| {
+        let heap_limit = HeapGovernor::detect().recommended_max_old_space();
+        Arc::new(RuntimeTuner::new(true, heap_limit))
+    }))
+}
+
+pub fn current_runtime_tuner() -> Arc<RuntimeTuner> {
+    runtime_tuner(current_runtime_id())
+}
+
+pub fn remove_runtime_tuner(runtime_id: RuntimeId) {
+    let mut guard = RUNTIME_TUNERS.lock().unwrap();
+    if let Some(map) = guard.as_mut() {
+        map.remove(&runtime_id);
+    }
+}
+
+struct WakeupState {
+    signaled: bool,
+    first_signaled_at: Option<Instant>,
+}
 
 /// Per-runtime condvar wakeup signal for event-driven sleeping without 5ms/50ms polling.
 pub struct ReactorWakeup {
-    signaled: Mutex<bool>,
+    state: Mutex<WakeupState>,
     cv: Condvar,
 }
 
 impl ReactorWakeup {
     pub fn new() -> Self {
         Self {
-            signaled: Mutex::new(false),
+            state: Mutex::new(WakeupState {
+                signaled: false,
+                first_signaled_at: None,
+            }),
             cv: Condvar::new(),
         }
     }
 
-    pub fn take_pending(&self) {
-        *self.signaled.lock().unwrap() = false;
+    pub fn take_pending(&self) -> Option<Instant> {
+        let mut guard = self.state.lock().unwrap();
+        guard.signaled = false;
+        guard.first_signaled_at.take()
     }
 
     pub fn notify(&self) {
-        *self.signaled.lock().unwrap() = true;
+        let mut guard = self.state.lock().unwrap();
+        guard.signaled = true;
+        if guard.first_signaled_at.is_none() {
+            guard.first_signaled_at = Some(Instant::now());
+        }
         self.cv.notify_one();
     }
 
-    pub fn wait_timeout(&self, timeout: Duration) {
-        let mut guard = self.signaled.lock().unwrap();
-        if *guard {
-            *guard = false;
-            return;
+    pub fn wait_timeout(&self, timeout: Duration) -> Option<Instant> {
+        let mut guard = self.state.lock().unwrap();
+        if guard.signaled {
+            guard.signaled = false;
+            return guard.first_signaled_at.take();
         }
         let (mut waited, _) = self
             .cv
-            .wait_timeout_while(guard, timeout, |signaled| !*signaled)
+            .wait_timeout_while(guard, timeout, |state| !state.signaled)
             .unwrap();
-        *waited = false;
+        waited.signaled = false;
+        waited.first_signaled_at.take()
     }
 }
 

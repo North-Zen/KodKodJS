@@ -358,6 +358,7 @@ fn get_shared_engine() -> Result<&'static SyncJsEngine, CoreError> {
 impl Drop for Runtime {
     fn drop(&mut self) {
         runtime_state::remove_wakeup(self.runtime_id);
+        runtime_state::remove_runtime_tuner(self.runtime_id);
         http::cleanup_runtime(self.runtime_id);
         http2::cleanup_runtime(self.runtime_id);
         net::cleanup_runtime(self.runtime_id);
@@ -732,10 +733,14 @@ impl Runtime {
         };
         let job_queue = unsafe { CreateJobQueue(&traps) };
         unsafe { SetJobQueue(moz_runtime.cx_no_gc(), job_queue as *mut jsapi::JobQueue) };
-        http::set_tuner_enabled(config.enable_tuner);
+        let runtime_id = runtime_state::alloc_runtime_id();
+        let metrics_heap_limit = effective_heap_limit
+            .map(|bytes| bytes as usize)
+            .unwrap_or_else(|| kod_tuner::HeapGovernor::detect().recommended_max_old_space());
+        runtime_state::register_runtime_tuner(runtime_id, config.enable_tuner, metrics_heap_limit);
 
         Ok(Self {
-            runtime_id: runtime_state::alloc_runtime_id(),
+            runtime_id,
             moz_runtime: ManuallyDrop::new(moz_runtime),
             job_queue,
             _engine: engine,
@@ -934,6 +939,40 @@ impl Runtime {
         Ok(false)
     }
 
+    unsafe fn next_timer_deadline(
+        cx: &mut JSContext,
+        global: mozjs::gc::HandleObject,
+        raw_cx: *mut jsapi::JSContext,
+    ) -> Result<Option<Instant>, CoreError> {
+        rooted!(in(raw_cx) let mut timer_rval = UndefinedValue());
+        call_global_noargs_fn(
+            cx,
+            global,
+            c"__kod_next_timer_offset_ms",
+            "<timer_deadline_check>",
+            timer_rval.handle_mut(),
+        )?;
+        let val = timer_rval.get();
+        let offset_ms = if val.is_double() {
+            val.to_double()
+        } else if val.is_int32() {
+            val.to_int32() as f64
+        } else {
+            return Ok(None);
+        };
+        if !offset_ms.is_finite() {
+            return Ok(None);
+        }
+        let now = Instant::now();
+        if offset_ms >= 0.0 {
+            let wait_us = (offset_ms * 1000.0).min(86_400_000_000.0) as u64;
+            Ok(Some(now + std::time::Duration::from_micros(wait_us)))
+        } else {
+            let overdue_us = ((-offset_ms) * 1000.0).min(86_400_000_000.0) as u64;
+            Ok(now.checked_sub(std::time::Duration::from_micros(overdue_us)))
+        }
+    }
+
     unsafe fn drive_event_loop(
         cx: &mut JSContext,
         global: mozjs::gc::HandleObject,
@@ -942,14 +981,31 @@ impl Runtime {
         enable_tuner: bool,
     ) -> Result<(), CoreError> {
         let wakeup = runtime_state::register_wakeup(runtime_id);
+        let tuner = runtime_state::runtime_tuner(runtime_id);
+        let mut expected_timer_deadline = Self::next_timer_deadline(cx, global, raw_cx)?;
+        let mut pending_wakeup_at: Option<Instant> = None;
+
         loop {
-            // Clear pending wakeup BEFORE draining microtasks and event queues so any
-            // notification emitted during the tick stays visible until the sleep check.
-            wakeup.take_pending();
+            // Measure real scheduling delay against timer deadlines / async wakeup signals
+            // rather than synchronous JS step duration, and clear pending wakeup BEFORE running JS.
+            let tick_now = Instant::now();
+            let wakeup_signal_at = wakeup.take_pending().or(pending_wakeup_at.take());
+            let wake_target = match (expected_timer_deadline.take(), wakeup_signal_at) {
+                (Some(deadline), Some(sig)) => Some(deadline.min(sig)),
+                (Some(deadline), None) => Some(deadline),
+                (None, Some(sig)) => Some(sig),
+                (None, None) => None,
+            };
+            let scheduling_delay = wake_target
+                .map(|target| tick_now.saturating_duration_since(target))
+                .unwrap_or(std::time::Duration::ZERO);
+            if enable_tuner {
+                tuner.supervisor.record_tick(scheduling_delay);
+            }
+
             run_jobs_current_global(cx);
             check_microtask_and_rejections(cx, global)?;
             rooted!(in(raw_cx) let mut step_rval = UndefinedValue());
-            let tick_start = Instant::now();
             call_global_noargs_fn(
                 cx,
                 global,
@@ -959,13 +1015,10 @@ impl Runtime {
             )?;
             run_jobs_current_global(cx);
             check_microtask_and_rejections(cx, global)?;
-            let tick_lag = tick_start.elapsed();
-            if enable_tuner {
-                http::SUPERVISOR.record_tick(tick_lag);
-            }
 
             // Recompute next delay AFTER draining microtasks/nextTicks so any timers or
             // close() calls scheduled inside Promises update the sleep deadline immediately.
+            expected_timer_deadline = Self::next_timer_deadline(cx, global, raw_cx)?;
             call_global_noargs_fn(
                 cx,
                 global,
@@ -996,13 +1049,13 @@ impl Runtime {
                 if !has_more {
                     break;
                 }
-                wakeup.wait_timeout(std::time::Duration::from_millis(5));
+                pending_wakeup_at = wakeup.wait_timeout(std::time::Duration::from_millis(5));
                 continue;
             }
 
             if delay_ms > 0.0 {
                 let wait_us = (delay_ms * 1000.0).ceil().clamp(100.0, 60_000_000.0) as u64;
-                wakeup.wait_timeout(std::time::Duration::from_micros(wait_us));
+                pending_wakeup_at = wakeup.wait_timeout(std::time::Duration::from_micros(wait_us));
             }
         }
         Ok(())
@@ -1026,6 +1079,12 @@ impl Runtime {
 
     pub fn config(&self) -> &RuntimeConfig {
         &self.config
+    }
+
+    pub fn tuner_metrics(&self) -> kod_tuner::TunerMetrics {
+        runtime_state::runtime_tuner(self.runtime_id)
+            .supervisor
+            .metrics()
     }
 }
 
@@ -1454,5 +1513,81 @@ mod tests {
             .effective_max_heap_bytes(None, true)
             .expect("tuned runtime must compute JSGC_MAX_BYTES");
         assert_eq!(got_tuned, expected_tuned);
+    }
+
+    #[test]
+    fn event_loop_lag_measures_scheduling_delay_instead_of_step_duration() {
+        // 1. Standalone slow synchronous step with no overdue timer/event should NOT inflate lag.
+        let mut rt_sync = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        rt_sync
+            .execute_script(
+                r#"
+                setTimeout(() => {
+                  const start = Date.now();
+                  while (Date.now() - start < 90) {}
+                }, 0);
+                "#,
+                "test_lag_no_overdue.js",
+            )
+            .expect("sync step script runs");
+        let sync_lag_ms = rt_sync.tuner_metrics().event_loop_lag_ms;
+        assert!(
+            sync_lag_ms < 15.0,
+            "synchronous step without overdue events should have low scheduling lag, got {} ms",
+            sync_lag_ms
+        );
+        drop(rt_sync);
+
+        // 2. Blocking a pending 10ms timer by ~120ms creates real scheduling delay (~110ms -> EMA >= 15ms).
+        let mut rt_overdue = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        rt_overdue
+            .execute_script(
+                r#"
+                setTimeout(() => {}, 10);
+                setTimeout(() => {
+                  const start = Date.now();
+                  while (Date.now() - start < 120) {}
+                }, 0);
+                "#,
+                "test_lag_overdue.js",
+            )
+            .expect("overdue timer script runs");
+        let overdue_lag_ms = rt_overdue.tuner_metrics().event_loop_lag_ms;
+        assert!(
+            overdue_lag_ms >= 15.0,
+            "overdue timer scheduling delay should register in EMA lag, got {} ms",
+            overdue_lag_ms
+        );
+    }
+
+    #[test]
+    fn worker_and_parent_tuner_metrics_stay_isolated() {
+        let mut rt = Runtime::new(RuntimeConfig::default()).expect("Runtime::new");
+        rt.execute_script(
+            r#"
+            const { Worker } = require('node:worker_threads');
+            const w = new Worker(`
+              let n = 0;
+              const t = setInterval(() => {
+                n += 1;
+                if (n >= 15) clearInterval(t);
+              }, 2);
+            `, { eval: true });
+            w.on('exit', () => {
+              const m = process.tuner.getMetrics();
+              if (m.event_loop_ticks > 8) {
+                throw new Error('worker ticks leaked into parent tuner: ' + m.event_loop_ticks);
+              }
+            });
+            "#,
+            "test_worker_tuner_isolation.js",
+        )
+        .expect("worker tuner isolation script succeeds");
+        let parent_metrics = rt.tuner_metrics();
+        assert!(
+            parent_metrics.event_loop_ticks <= 8,
+            "parent event loop ticks should remain small & isolated, got {}",
+            parent_metrics.event_loop_ticks
+        );
     }
 }

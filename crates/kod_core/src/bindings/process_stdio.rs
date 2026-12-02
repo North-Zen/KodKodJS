@@ -12,8 +12,6 @@ use mozjs::jsapi::{self, JS_CallArgsFromVp};
 use mozjs::jsval::UndefinedValue;
 use mozjs::jsval::{BooleanValue, DoubleValue, Int32Value, JSVal, NullValue};
 
-use crate::http;
-
 use super::{set_string_rval, NativeBinding};
 
 static START_TIME: OnceLock<Instant> = OnceLock::new();
@@ -420,7 +418,9 @@ unsafe extern "C" fn native_tuner_get_metrics(
     _argc: std::os::raw::c_uint,
     vp: *mut JSVal,
 ) -> bool {
-    let metrics = http::SUPERVISOR.metrics();
+    let metrics = crate::runtime_state::current_runtime_tuner()
+        .supervisor
+        .metrics();
     let json = serde_json::to_string(&metrics).unwrap_or_else(|_| "{}".to_string());
     set_string_rval(cx, vp, &json);
     true

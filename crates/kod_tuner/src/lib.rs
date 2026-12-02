@@ -19,13 +19,31 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn load_shedder_sheds_above_threshold() {
+    fn load_shedder_sheds_above_threshold_with_hysteresis() {
         let shedder = LoadShedder::new(Duration::from_millis(50));
         assert_eq!(shedder.threshold(), Duration::from_millis(50));
+        assert_eq!(shedder.exit_threshold(), Duration::from_millis(25));
+        assert!(!shedder.is_shedding());
+
         assert!(!shedder.should_shed(Duration::from_millis(10)));
         assert!(!shedder.should_shed(Duration::from_millis(50)));
+
+        // Cross high watermark -> enters shedding state
         assert!(shedder.should_shed(Duration::from_millis(51)));
-        assert_eq!(shedder.rejected_requests(), 1);
+        assert!(shedder.is_shedding());
+
+        // Remains shedding inside hysteresis band [25ms, 50ms]
+        assert!(shedder.should_shed(Duration::from_millis(45)));
+        assert!(shedder.should_shed(Duration::from_millis(25)));
+        assert!(shedder.is_shedding());
+
+        // Drops below low watermark -> exits shedding state
+        assert!(!shedder.should_shed(Duration::from_millis(24)));
+        assert!(!shedder.is_shedding());
+
+        // Stays non-shedding inside band until exceeding enter threshold again
+        assert!(!shedder.should_shed(Duration::from_millis(45)));
+        assert_eq!(shedder.rejected_requests(), 3);
     }
 
     #[test]
