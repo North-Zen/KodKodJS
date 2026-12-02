@@ -72,6 +72,16 @@ pub enum CoreError {
 
     #[error("Null global object")]
     NullGlobal,
+
+    #[error("process exited with code {0}")]
+    ProcessExit(i32),
+}
+
+fn check_requested_exit() -> Result<(), CoreError> {
+    if let Some(code) = runtime_state::take_exit_code(runtime_state::current_runtime_id()) {
+        return Err(CoreError::ProcessExit(code));
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone)]
@@ -192,6 +202,10 @@ unsafe fn drain_next_ticks_for_global(cx: &mut JSContext, global: mozjs::gc::Han
         &args,
         rval.handle_mut(),
     ) {
+        if runtime_state::has_exit_requested(runtime_state::current_runtime_id()) {
+            JS_ClearPendingException(raw_cx);
+            return false;
+        }
         let err_msg = take_and_format_pending_exception(realm_cx, global)
             .unwrap_or_else(|| "Unhandled exception in process.nextTick".to_string());
         PENDING_MICROTASK_ERROR.with(|slot| {
@@ -418,6 +432,7 @@ impl Drop for Runtime {
         dns::cleanup_runtime(self.runtime_id);
         worker::cleanup_runtime(self.runtime_id);
         signals::cleanup_runtime(self.runtime_id);
+        runtime_state::take_exit_code(self.runtime_id);
         unsafe {
             ManuallyDrop::drop(&mut self.moz_runtime);
             if !self.job_queue.is_null() {
@@ -511,6 +526,7 @@ unsafe fn call_global_noargs_fn(
     rooted!(in(raw_cx) let global_val = ObjectValue(global.get()));
     let args = HandleValueArray::empty();
     if !Call(realm_cx, global_val.handle(), fn_val.handle(), &args, rval) {
+        check_requested_exit()?;
         let detail = take_and_format_pending_exception(realm_cx, global)
             .unwrap_or_else(|| format!("Unhandled exception in event loop ({})", label));
         eprintln!("{}", detail);
@@ -674,6 +690,7 @@ unsafe fn check_microtask_and_rejections(
     cx: &mut JSContext,
     global: mozjs::gc::HandleObject,
 ) -> Result<(), CoreError> {
+    check_requested_exit()?;
     if let Some(msg) = PENDING_MICROTASK_ERROR.with(|s| s.borrow_mut().take()) {
         eprintln!("{}", msg);
         return Err(CoreError::ExecutionFailed(msg));
@@ -898,6 +915,7 @@ impl Runtime {
                 if let Err(err) =
                     esm::finish_esm_evaluation(cx, global.handle(), eval_ptr, filename)
                 {
+                    check_requested_exit()?;
                     let detail = take_and_format_pending_exception(cx, global.handle())
                         .map(|ex| format!("{}\n{}", err, ex))
                         .unwrap_or_else(|| err.to_string());
@@ -969,6 +987,7 @@ impl Runtime {
                 Ok(Some(ptr)) => esm_eval_promise_root.set(ptr),
                 Ok(None) => {}
                 Err(err) => {
+                    check_requested_exit()?;
                     let detail = take_and_format_pending_exception(cx, global)
                         .map(|ex| format!("{}\n{}", err, ex))
                         .unwrap_or_else(|| err.to_string());
@@ -999,6 +1018,7 @@ impl Runtime {
         );
 
         if evaluate_script(cx, global, &wrapped_source, rval, options).is_err() {
+            check_requested_exit()?;
             if worker::is_worker_terminated() {
                 return Ok(false);
             }
@@ -1008,6 +1028,7 @@ impl Runtime {
             return Err(CoreError::ExecutionFailed(detail));
         }
         run_jobs_current_global(cx);
+        check_requested_exit()?;
         if let Some(detail) = take_and_format_pending_exception(cx, global) {
             eprintln!("{}", detail);
             return Err(CoreError::ExecutionFailed(detail));

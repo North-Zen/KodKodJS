@@ -101,7 +101,7 @@ unsafe extern "C" fn native_read_line(
 }
 
 unsafe extern "C" fn native_exit(
-    _cx: *mut jsapi::JSContext,
+    cx: *mut jsapi::JSContext,
     argc: std::os::raw::c_uint,
     vp: *mut JSVal,
 ) -> bool {
@@ -110,13 +110,19 @@ unsafe extern "C" fn native_exit(
         let arg = *args.argv_.add(0);
         if arg.is_int32() {
             arg.to_int32()
+        } else if arg.is_double() {
+            arg.to_double() as i32
         } else {
             0
         }
     } else {
         0
     };
-    std::process::exit(code);
+    crate::runtime_state::request_exit(crate::runtime_state::current_runtime_id(), code);
+    // Returning `false` without a pending JS exception raises an uncatchable termination
+    // that unwinds the JS stack so `Runtime` drops before `std::process::exit(code)`.
+    jsapi::JS_ClearPendingException(cx);
+    false
 }
 
 unsafe extern "C" fn native_exec_path(

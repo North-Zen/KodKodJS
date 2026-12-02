@@ -16,6 +16,25 @@ static NEXT_RUNTIME_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_AMBIENT_ID: AtomicU64 = AtomicU64::new(1u64 << 62);
 static REACTOR_WAKEUPS: Mutex<Option<HashMap<RuntimeId, Arc<ReactorWakeup>>>> = Mutex::new(None);
 static RUNTIME_TUNERS: Mutex<Option<HashMap<RuntimeId, Arc<RuntimeTuner>>>> = Mutex::new(None);
+static EXIT_CODES: Mutex<Option<HashMap<RuntimeId, i32>>> = Mutex::new(None);
+
+pub fn request_exit(runtime_id: RuntimeId, code: i32) {
+    let mut guard = EXIT_CODES.lock().unwrap();
+    let map = guard.get_or_insert_with(HashMap::new);
+    map.insert(runtime_id, code);
+}
+
+pub fn has_exit_requested(runtime_id: RuntimeId) -> bool {
+    let guard = EXIT_CODES.lock().unwrap();
+    guard
+        .as_ref()
+        .is_some_and(|map| map.contains_key(&runtime_id))
+}
+
+pub fn take_exit_code(runtime_id: RuntimeId) -> Option<i32> {
+    let mut guard = EXIT_CODES.lock().unwrap();
+    guard.as_mut().and_then(|map| map.remove(&runtime_id))
+}
 
 /// Per-runtime auto-tuner state isolated per `RuntimeId` so workers and concurrent
 /// runtimes never pollute each other's metrics or load-shedding decisions.

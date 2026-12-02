@@ -308,3 +308,39 @@ fn cli_workers_forwards_sigterm_for_graceful_shutdown() {
     assert_eq!(done0, "ok");
     assert_eq!(done1, "ok");
 }
+
+#[test]
+fn cli_process_exit_unwinds_cleanly_without_crash() {
+    for (expr, expected_code) in [
+        ("process.exit(0);", 0),
+        ("process.exit(7);", 7),
+        ("setTimeout(() => process.exit(42), 5);", 42),
+        ("try { process.exit(5); } catch (_) { console.log('CAUGHT_ERR'); } console.log('AFTER');", 5),
+    ] {
+        let out = Command::new(kod_bin())
+            .arg("--eval")
+            .arg(expr)
+            .output()
+            .expect("run kod");
+        assert_eq!(
+            out.status.code(),
+            Some(expected_code),
+            "expr `{}` unexpected status {:?}, stderr: {}",
+            expr,
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            !stdout.contains("CAUGHT_ERR") && !stdout.contains("AFTER"),
+            "process.exit() must not be catchable or continue: stdout={}",
+            stdout
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !stderr.contains("pthread_mutex_destroy"),
+            "clean exit must not trigger SpiderMonkey teardown crash: {}",
+            stderr
+        );
+    }
+}

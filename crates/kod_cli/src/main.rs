@@ -148,9 +148,22 @@ fn load_env_file(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn finish_cli_script(
+    runtime: Runtime,
+    res: Result<kod_core::JsResult, kod_core::CoreError>,
+) -> anyhow::Result<kod_core::JsResult> {
+    drop(runtime);
+    match res {
+        Ok(val) => Ok(val),
+        Err(kod_core::CoreError::ProcessExit(code)) => std::process::exit(code),
+        Err(e) => Err(e.into()),
+    }
+}
+
 fn run_repl(mut runtime: Runtime) -> anyhow::Result<()> {
     const REPL_JS: &str = include_str!("../../../js/repl.js");
-    let _ = runtime.execute_script(REPL_JS, "<repl>")?;
+    let res = runtime.execute_script(REPL_JS, "<repl>");
+    let _ = finish_cli_script(runtime, res)?;
     Ok(())
 }
 
@@ -400,6 +413,10 @@ fn run_tests(paths: &[PathBuf]) -> anyhow::Result<()> {
         };
 
         if let Err(e) = runtime.execute_script(&source, &filename) {
+            if let kod_core::CoreError::ProcessExit(code) = e {
+                drop(runtime);
+                std::process::exit(code);
+            }
             eprintln!("  ✗ Execution error in {}: {}", filename, e);
             file_errors += 1;
             continue;
@@ -424,6 +441,7 @@ fn run_tests(paths: &[PathBuf]) -> anyhow::Result<()> {
         elapsed_ms
     );
 
+    drop(runtime);
     if total_failed > 0 || file_errors > 0 {
         std::process::exit(1);
     }
@@ -718,7 +736,8 @@ fn main() -> anyhow::Result<()> {
     let mut runtime = Runtime::new(config)?;
 
     if let Some(eval_code) = &args.eval {
-        let result = runtime.execute_script(eval_code, "[eval]")?;
+        let res = runtime.execute_script(eval_code, "[eval]");
+        let result = finish_cli_script(runtime, res)?;
         tracing::debug!("Eval finished with result: {:?}", result);
         return Ok(());
     }
@@ -727,11 +746,20 @@ fn main() -> anyhow::Result<()> {
         let filename = script_path_to_utf8_str(script_path)?;
 
         let source = fs::read_to_string(script_path)?;
-        let result = runtime.execute_script(&source, filename)?;
-
-        tracing::debug!("Execution finished with result: {:?}", result);
-
+        let res = runtime.execute_script(&source, filename);
         if args.stats {
+            let result = match res {
+                Ok(result) => result,
+                Err(kod_core::CoreError::ProcessExit(code)) => {
+                    drop(runtime);
+                    std::process::exit(code);
+                }
+                Err(e) => {
+                    drop(runtime);
+                    return Err(e.into());
+                }
+            };
+            tracing::debug!("Execution finished with result: {:?}", result);
             let metrics = runtime.tuner_metrics();
             println!("\n==================================================");
             println!("  KodKodJS Auto-Tuning Concurrency Telemetry");
@@ -749,6 +777,9 @@ fn main() -> anyhow::Result<()> {
                 metrics.heap_limit_bytes / (1024 * 1024)
             );
             println!("==================================================");
+        } else {
+            let result = finish_cli_script(runtime, res)?;
+            tracing::debug!("Execution finished with result: {:?}", result);
         }
     } else {
         run_repl(runtime)?;

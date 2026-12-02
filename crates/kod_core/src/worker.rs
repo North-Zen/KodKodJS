@@ -142,6 +142,7 @@ pub fn spawn_worker(script_or_code: &str, options_json: &str) -> Result<u64, Str
                                     0
                                 }
                             }
+                            Err(crate::CoreError::ProcessExit(code)) => code,
                             Err(e) => {
                                 if !terminated_clone.load(Ordering::SeqCst) {
                                     push_parent_event(
