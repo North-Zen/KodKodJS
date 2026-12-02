@@ -31,6 +31,10 @@ pub(super) fn native_bindings() -> Vec<NativeBinding> {
         ("__kod_bench_noop", native_bench_noop, 0),
         #[cfg(feature = "bench")]
         ("__kod_bench_add", native_bench_add, 2),
+        #[cfg(feature = "bench")]
+        ("__kod_gc", native_gc, 0),
+        #[cfg(feature = "bench")]
+        ("__kod_heap_stats", native_heap_stats, 0),
         ("__kod_cwd", native_cwd, 0),
         ("__kod_pid", native_pid, 0),
         ("__kod_read_line", native_read_line, 0),
@@ -176,6 +180,41 @@ unsafe extern "C" fn native_bench_noop(
     vp: *mut JSVal,
 ) -> bool {
     *vp = UndefinedValue();
+    true
+}
+
+/// Benchmark-only: force a full GC and return nothing.
+#[cfg(feature = "bench")]
+unsafe extern "C" fn native_gc(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    jsapi::JS_GC(cx, jsapi::JS::GCReason::API);
+    *vp = UndefinedValue();
+    true
+}
+
+/// Benchmark-only: SpiderMonkey GC heap counters as a JSON string.
+#[cfg(feature = "bench")]
+unsafe extern "C" fn native_heap_stats(
+    cx: *mut jsapi::JSContext,
+    _argc: std::os::raw::c_uint,
+    vp: *mut JSVal,
+) -> bool {
+    use jsapi::JSGCParamKey as K;
+    let g = |k: K| jsapi::JS_GetGCParameter(cx, k);
+    let json = format!(
+        "{{\"gcBytes\":{},\"totalChunks\":{},\"unusedChunks\":{},\"majorGC\":{},\"minorGC\":{},\"nurseryBytes\":{},\"maxNurseryBytes\":{}}}",
+        g(K::JSGC_BYTES),
+        g(K::JSGC_TOTAL_CHUNKS),
+        g(K::JSGC_UNUSED_CHUNKS),
+        g(K::JSGC_MAJOR_GC_NUMBER),
+        g(K::JSGC_MINOR_GC_NUMBER),
+        g(K::JSGC_NURSERY_BYTES),
+        g(K::JSGC_MAX_NURSERY_BYTES),
+    );
+    set_string_rval(cx, vp, &json);
     true
 }
 

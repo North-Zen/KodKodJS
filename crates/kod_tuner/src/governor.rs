@@ -5,6 +5,26 @@ use std::path::Path;
 
 const ONE_MIB: usize = 1024 * 1024;
 
+/// Default `JSGC_MALLOC_THRESHOLD_BASE` (MiB) applied while the tuner is enabled.
+///
+/// SpiderMonkey's own default (tens of MiB) lets malloc-backed memory owned by garbage
+/// JS values (strings, buffers) pile up between collections. Measured on a simple HTTP
+/// service this raised peak RSS to ~75-90 MiB; 4 MiB brought it to ~40 MiB with no
+/// throughput or p99 change on that workload (see `docs/PLAN.md` 9.j).
+pub const DEFAULT_GC_MALLOC_THRESHOLD_MB: u32 = 4;
+
+/// Resolve the malloc-triggered GC threshold in MiB.
+///
+/// An explicit value always wins (clamped to at least 1); otherwise the lean default
+/// is used when `tuner_enabled`, and `None` keeps the engine default.
+pub fn effective_gc_malloc_threshold_mb(explicit: Option<u32>, tuner_enabled: bool) -> Option<u32> {
+    match explicit {
+        Some(v) => Some(v.max(1)),
+        None if tuner_enabled => Some(DEFAULT_GC_MALLOC_THRESHOLD_MB),
+        None => None,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct HeapGovernor {
     pub container_limit_bytes: Option<usize>,

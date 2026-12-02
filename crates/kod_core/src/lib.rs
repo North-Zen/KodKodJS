@@ -87,6 +87,9 @@ pub struct RuntimeConfig {
     pub max_heap_bytes: Option<usize>,
     pub enable_jit: bool,
     pub enable_tuner: bool,
+    /// Malloc-triggered GC threshold in MiB (`JSGC_MALLOC_THRESHOLD_BASE`).
+    /// `None` = auto: `KOD_GC_MALLOC_THRESHOLD_MB` if set, else the tuner default.
+    pub gc_malloc_threshold_mb: Option<u32>,
 }
 
 impl Default for RuntimeConfig {
@@ -95,6 +98,7 @@ impl Default for RuntimeConfig {
             max_heap_bytes: None,
             enable_jit: true,
             enable_tuner: true,
+            gc_malloc_threshold_mb: None,
         }
     }
 }
@@ -723,6 +727,28 @@ impl Runtime {
                 configured_max_heap_bytes = ?config.max_heap_bytes,
                 enable_tuner = config.enable_tuner,
                 "Applied SpiderMonkey JSGC_MAX_BYTES"
+            );
+        }
+        let gc_malloc_threshold_mb = kod_tuner::effective_gc_malloc_threshold_mb(
+            config.gc_malloc_threshold_mb.or_else(|| {
+                std::env::var("KOD_GC_MALLOC_THRESHOLD_MB")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+            }),
+            config.enable_tuner,
+        );
+        if let Some(mb) = gc_malloc_threshold_mb {
+            // SAFETY: `moz_runtime.cx()` is the live context of the runtime created above.
+            unsafe {
+                JS_SetGCParameter(
+                    moz_runtime.cx(),
+                    jsapi::JSGCParamKey::JSGC_MALLOC_THRESHOLD_BASE,
+                    mb,
+                );
+            }
+            tracing::debug!(
+                gc_malloc_threshold_mb = mb,
+                "Applied JSGC_MALLOC_THRESHOLD_BASE"
             );
         }
         let traps = JobQueueTraps {
@@ -1513,6 +1539,42 @@ mod tests {
             .effective_max_heap_bytes(None, true)
             .expect("tuned runtime must compute JSGC_MAX_BYTES");
         assert_eq!(got_tuned, expected_tuned);
+    }
+
+    #[test]
+    fn gc_malloc_threshold_is_applied_per_policy() {
+        use mozjs::rust::wrappers2::JS_GetGCParameter;
+        let read = |cfg: RuntimeConfig| {
+            let mut rt = Runtime::new(cfg).expect("Runtime::new");
+            unsafe {
+                JS_GetGCParameter(
+                    rt.moz_runtime.cx(),
+                    jsapi::JSGCParamKey::JSGC_MALLOC_THRESHOLD_BASE,
+                )
+            }
+        };
+        // Tuner on (default): lean default.
+        assert_eq!(
+            read(RuntimeConfig::default()),
+            kod_tuner::DEFAULT_GC_MALLOC_THRESHOLD_MB
+        );
+        // Explicit value wins even with the tuner off.
+        assert_eq!(
+            read(RuntimeConfig {
+                gc_malloc_threshold_mb: Some(16),
+                enable_tuner: false,
+                ..RuntimeConfig::default()
+            }),
+            16
+        );
+        // Tuner off, no explicit value: engine default is left untouched.
+        assert_ne!(
+            read(RuntimeConfig {
+                enable_tuner: false,
+                ..RuntimeConfig::default()
+            }),
+            kod_tuner::DEFAULT_GC_MALLOC_THRESHOLD_MB
+        );
     }
 
     #[test]

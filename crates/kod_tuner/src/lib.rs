@@ -8,7 +8,9 @@ pub mod load_shedder;
 pub mod pools;
 pub mod supervisor;
 
-pub use governor::HeapGovernor;
+pub use governor::{
+    effective_gc_malloc_threshold_mb, HeapGovernor, DEFAULT_GC_MALLOC_THRESHOLD_MB,
+};
 pub use load_shedder::LoadShedder;
 pub use pools::PoolSizing;
 pub use supervisor::{ConcurrencySupervisor, TunerMetrics};
@@ -17,6 +19,17 @@ pub use supervisor::{ConcurrencySupervisor, TunerMetrics};
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn gc_malloc_threshold_policy() {
+        assert_eq!(
+            effective_gc_malloc_threshold_mb(None, true),
+            Some(DEFAULT_GC_MALLOC_THRESHOLD_MB)
+        );
+        assert_eq!(effective_gc_malloc_threshold_mb(None, false), None);
+        assert_eq!(effective_gc_malloc_threshold_mb(Some(16), false), Some(16));
+        assert_eq!(effective_gc_malloc_threshold_mb(Some(0), true), Some(1));
+    }
 
     #[test]
     fn load_shedder_sheds_above_threshold_with_hysteresis() {
