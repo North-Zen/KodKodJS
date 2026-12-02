@@ -2202,6 +2202,15 @@ pub unsafe extern "C" fn napi_get_and_clear_last_exception(
 /// # Safety
 /// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
 #[no_mangle]
+pub unsafe extern "C" fn napi_get_version(env: napi_env, result: *mut u32) -> napi_status {
+    check_args!(env, result.is_null());
+    *result = 8;
+    (*env).clear_error()
+}
+
+/// # Safety
+/// Caller must pass a valid `napi_env` (when required) and valid, properly aligned C ABI pointers for all non-null arguments.
+#[no_mangle]
 pub unsafe extern "C" fn napi_get_last_error_info(
     env: napi_env,
     result: *mut *const napi_extended_error_info,
@@ -4188,8 +4197,9 @@ unsafe impl Sync for SyncPtr {}
 /// Keeps all N-API symbols referenced so the linker preserves them in `.dynsym`
 /// when `-Wl,--export-dynamic` is enabled.
 #[used]
-static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 89] = [
+static NAPI_EXPORT_KEEPALIVE: [SyncPtr; 90] = [
     SyncPtr(napi_module_register as *const ()),
+    SyncPtr(napi_get_version as *const ()),
     SyncPtr(napi_open_handle_scope as *const ()),
     SyncPtr(napi_close_handle_scope as *const ()),
     SyncPtr(napi_open_escapable_handle_scope as *const ()),
@@ -5462,6 +5472,16 @@ mod tests {
             }
 
             assert_eq!(collected, vec!["0", "a", "inherited"]);
+        });
+    }
+
+    #[test]
+    fn napi_get_version_returns_supported_version() {
+        run_with_napi_env(|env, _cx, _global| unsafe {
+            let mut version = 0u32;
+            assert_eq!(napi_get_version(env, &mut version), napi_ok);
+            assert_eq!(version, 8);
+            assert_eq!(napi_get_version(env, ptr::null_mut()), napi_invalid_arg);
         });
     }
 }

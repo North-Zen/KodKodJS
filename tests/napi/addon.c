@@ -422,6 +422,18 @@ static napi_value ThreadsafeAbortTest(napi_env env, napi_callback_info info) {
     return res;
 }
 
+static napi_value GetVersion(napi_env env, napi_callback_info info) {
+    (void)info;
+    uint32_t version = 0;
+    if (napi_get_version(env, &version) != napi_ok) {
+        napi_throw_error(env, "ERR_VERSION", "napi_get_version failed");
+        return NULL;
+    }
+    napi_value res;
+    napi_create_uint32(env, version, &res);
+    return res;
+}
+
 static napi_value Init(napi_env env, napi_value exports) {
     napi_property_descriptor counter_props[] = {
         { "increment", NULL, CounterIncrement, NULL, NULL, NULL, napi_default, NULL },
@@ -454,6 +466,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         { "asyncAdd", NULL, AsyncAdd, NULL, NULL, NULL, napi_default, NULL },
         { "threadsafeTest", NULL, ThreadsafeTest, NULL, NULL, NULL, napi_default, NULL },
         { "threadsafeAbortTest", NULL, ThreadsafeAbortTest, NULL, NULL, NULL, napi_default, NULL },
+        { "getVersion", NULL, GetVersion, NULL, NULL, NULL, napi_default, NULL },
         { "Counter", NULL, NULL, NULL, NULL, counter_ctor, napi_default, NULL },
     };
     napi_define_properties(env, exports, sizeof(props) / sizeof(props[0]), props);

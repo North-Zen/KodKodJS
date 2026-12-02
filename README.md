@@ -146,10 +146,33 @@ Status legend: `stable` = backed by passing differential tests against Node.js; 
 | `node:crypto` / WebCrypto | `partial` | Missing `sign`/`verify` asymmetric keys, `generateKeyPair`, `scrypt`, `ECDH` |
 | `node:child_process` | `partial` | `spawnSync` concurrency/bounds and Windows `.cmd`/`.bat` handling need fixes |
 | `node:assert` | `stub` | `deepStrictEqual` currently uses `JSON.stringify` (unreliable for Map/Set/NaN/prototypes) |
-| N-API (`process.dlopen`) | `experimental` | Subset of N-API; finalizers, refcounting, and ~65 N-API functions missing or incomplete |
+| N-API (`process.dlopen`) | `partial` | Core N-API v8 surface (90 functions) hardened with GC finalizers, weak refs, out-of-line views, per-TSFN queues, and bounded async pool; 56 Node v24 functions not yet implemented (see [Node-API Coverage](#node-api-n-api-coverage)) |
 | Package manager (`kod install` / `add`) | `experimental` | Integrity verification (`shasum`/`sha512`) and conflict resolution incomplete |
 | Auto-tuner (`kod_tuner`) | `stub` | Currently telemetry-only (`--stats`); heap limit and adaptive pool resizing not yet applied |
 | Windows support | `experimental` | Path handling, `.cmd` spawning, and socket options need hardening |
+
+### Node-API (N-API) Coverage
+
+`napi_get_version` reports **N-API version 8**. Native C/C++ addons compiled against official `<node_api.h>` (C-ABI only; V8 C++ headers / `nan` are not supported) can be loaded via `process.dlopen` / `require('./addon.node')`.
+
+**Implemented (90 functions):**
+- **Module & Version:** `napi_module_register`, `napi_get_version`
+- **Scopes & References:** `napi_open_handle_scope`, `napi_close_handle_scope`, `napi_open_escapable_handle_scope`, `napi_close_escapable_handle_scope`, `napi_escape_handle`, `napi_create_reference`, `napi_delete_reference`, `napi_reference_ref`, `napi_reference_unref`, `napi_get_reference_value`
+- **Primitives & Value Creation:** `napi_get_undefined`, `napi_get_null`, `napi_get_boolean`, `napi_get_global`, `napi_create_int32`, `napi_create_uint32`, `napi_create_int64`, `napi_create_double`, `napi_create_string_utf8`, `napi_create_object`, `napi_create_array`, `napi_create_array_with_length`, `napi_create_function`, `napi_create_error`, `napi_create_type_error`
+- **Value Inspection & Coercion:** `napi_typeof`, `napi_get_value_int32`, `napi_get_value_uint32`, `napi_get_value_int64`, `napi_get_value_double`, `napi_get_value_bool`, `napi_get_value_string_utf8`, `napi_coerce_to_bool`, `napi_coerce_to_number`, `napi_coerce_to_object`, `napi_coerce_to_string`, `napi_strict_equals`, `napi_instanceof`, `napi_is_array`
+- **Properties & Elements:** `napi_define_properties`, `napi_set_named_property`, `napi_get_named_property`, `napi_has_named_property`, `napi_set_property`, `napi_get_property`, `napi_has_property`, `napi_delete_property`, `napi_get_property_names`, `napi_set_element`, `napi_get_element`, `napi_get_array_length`
+- **Functions, Classes & Object Wrap:** `napi_get_cb_info`, `napi_call_function`, `napi_new_instance`, `napi_get_new_target`, `napi_define_class`, `napi_wrap`, `napi_unwrap`, `napi_remove_wrap`
+- **Errors & Exceptions:** `napi_throw`, `napi_throw_error`, `napi_throw_type_error`, `napi_is_exception_pending`, `napi_get_and_clear_last_exception`, `napi_get_last_error_info`
+- **Buffers, ArrayBuffers & TypedArrays:** `napi_is_buffer`, `napi_create_buffer`, `napi_create_buffer_copy`, `napi_get_buffer_info`, `napi_is_arraybuffer`, `napi_create_arraybuffer`, `napi_get_arraybuffer_info`, `napi_is_typedarray`, `napi_create_typedarray`, `napi_get_typedarray_info`
+- **Promises, Async Work & Threadsafe Functions:** `napi_create_promise`, `napi_resolve_deferred`, `napi_reject_deferred`, `napi_create_async_work`, `napi_delete_async_work`, `napi_queue_async_work`, `napi_cancel_async_work`, `napi_create_threadsafe_function`, `napi_call_threadsafe_function`, `napi_release_threadsafe_function`, `napi_acquire_threadsafe_function`, `napi_ref_threadsafe_function`, `napi_unref_threadsafe_function`
+
+**Not Yet Implemented (56 Node v24 N-API functions):**
+- **Strings:** `napi_create_string_latin1`, `napi_create_string_utf16`, `napi_get_value_string_latin1`, `napi_get_value_string_utf16`
+- **BigInt & Date:** `napi_create_bigint_int64`, `napi_create_bigint_uint64`, `napi_create_bigint_words`, `napi_get_value_bigint_int64`, `napi_get_value_bigint_uint64`, `napi_get_value_bigint_words`, `napi_create_date`, `napi_get_date_value`, `napi_is_date`
+- **External / DataView / ArrayBuffer Controls:** `napi_create_external`, `napi_get_value_external`, `napi_create_external_buffer`, `napi_create_external_arraybuffer`, `napi_create_dataview`, `napi_get_dataview_info`, `napi_is_dataview`, `napi_detach_arraybuffer`, `napi_is_detached_arraybuffer`, `napi_adjust_external_memory`
+- **Symbols, Prototypes, Type Tags, Freeze/Seal & Properties:** `napi_create_symbol`, `napi_get_prototype`, `napi_create_object_with_properties`, `napi_get_all_property_names`, `napi_has_own_property`, `napi_has_element`, `napi_delete_element`, `napi_type_tag_object`, `napi_check_object_type_tag`, `napi_object_freeze`, `napi_object_seal`, `napi_add_finalizer`
+- **Errors & Status:** `napi_create_range_error`, `napi_throw_range_error`, `napi_is_error`, `napi_is_promise`, `napi_fatal_error`, `napi_fatal_exception`
+- **Environment, Async Contexts & Event Loop Hooks:** `napi_get_node_version`, `napi_get_uv_event_loop`, `napi_set_instance_data`, `napi_get_instance_data`, `napi_add_env_cleanup_hook`, `napi_remove_env_cleanup_hook`, `napi_add_async_cleanup_hook`, `napi_remove_async_cleanup_hook`, `napi_async_init`, `napi_async_destroy`, `napi_make_callback`, `napi_open_callback_scope`, `napi_close_callback_scope`, `napi_get_threadsafe_function_context`, `napi_run_script`
 
 ---
 

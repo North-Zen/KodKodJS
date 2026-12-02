@@ -35,6 +35,7 @@ execFileSync(cc, ccArgs, { stdio: 'inherit' });
 
 const addon = require(nodeFile);
 
+assert.ok(addon.getVersion() >= 8);
 assert.strictEqual(addon.add(20, 22), 42);
 assert.strictEqual(addon.greet('KodKodJS'), 'Hello, KodKodJS!');
 
