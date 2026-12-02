@@ -62,6 +62,32 @@ Measured results (`5` trials × `1,000` requests, `concurrency = 25`, 2026-12-02
 
 ---
 
+## 2b. Scenario S2: Fixed-rate container run (Linux, cgroup-limited)
+
+`benchmarks/s2_container.py` runs each runtime in a Podman pod limited to
+`--memory 128m --cpus 2`, driven by `oha --latency-correction` at a fixed
+2000 req/s for 30 s (+5 s warmup), 3 repeats. Memory is read from cgroup v2
+(`memory.peak`, `memory.stat`). Same HTTP POST/JSON handler (`s2_app.js`) on both.
+
+| Runtime | idle MiB | peak MiB | p50 ms | p99 ms | p99.9 ms | OOM kills |
+|---|---|---|---|---|---|---|
+| KodKod (tuner, 4 MiB GC threshold) | 7.0-7.1 | 27.2 / 32.7 / 47.2 | 0.9 | 2.8-5.4 | 5.6-18.1 | 0 |
+| Node 24 | 10.8 | 25.7 / 27.4 / 27.0 | 0.53-0.57 | 1.3-1.4 | 2.9-4.1 | 0 |
+
+KodKod GC-threshold matrix (`KOD_GC_MALLOC_THRESHOLD_MB`):
+
+| Threshold | peak MiB | p99 ms | p99.9 ms |
+|---|---|---|---|
+| 38 (engine default) | 78.1-82.0 | ~1.9 | 10.7-12.2 |
+| 16 | 45.6-46.1 | ~2.0 | ~7.6 |
+| 4 (tuner default) | 27.3 / 32.3 / 27.4 | 2.6-3.0 | ~5.5 |
+
+**Honest reading:** the 4 MiB threshold cuts KodKod's peak by roughly 2.5-3x versus
+the engine default on Linux too, and KodKod is lower at idle (7 vs 10.8 MiB). Under
+sustained load, however, KodKod's peak is **not lower** than Node's (27-47 vs ~26-27 MiB)
+and its p99 is about 2x higher. Run-to-run variance is notable (one 47 MiB run).
+Single workload, single machine; do not generalize.
+
 ## 3. Native FFI Call Overhead Benchmark
 
 Evaluates the boundary crossing cost from JavaScript to native Rust functions in SpiderMonkey. Requires building with the `bench` feature enabled (`--features bench`) to expose `__kod_bench_noop` and `__kod_bench_add`:
