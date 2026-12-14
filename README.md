@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/archmage-io/KodKodJS/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/archmage-io/KodKodJS/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/archmageio/KodKodJS/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/archmageio/KodKodJS/actions/workflows/ci.yml/badge.svg" /></a>
   <img alt="Status: experimental, pre-1.0" src="https://img.shields.io/badge/status-experimental%20pre--1.0-orange" />
   <img alt="License: MIT OR Apache-2.0" src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue" />
 </p>
@@ -120,7 +120,7 @@ KodKodJS/
 
 ```bash
 # Clone the repository
-git clone git@github.com:archmage-io/KodKodJS.git
+git clone git@github.com:archmageio/KodKodJS.git
 cd KodKodJS
 
 # Check workspace compilation
